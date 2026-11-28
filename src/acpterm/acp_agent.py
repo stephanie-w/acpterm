@@ -360,7 +360,12 @@ class AgentClient:
                 _console.print("[dim]  Auto-approved (--yes)[/dim]")
             return self._permission_response(title, kind_str, options)
 
-        approved = Confirm.ask("  Allow?", default=True)
+        # A non-TTY stdin makes Confirm.ask raise EOFError; Ctrl-C raises
+        # KeyboardInterrupt. Both must fail closed inside the RPC handler.
+        try:
+            approved = Confirm.ask("  Allow?", default=True)
+        except (EOFError, KeyboardInterrupt):
+            approved = False
         if approved:
             return self._permission_response(title, kind_str, options)
         if self._recorder:

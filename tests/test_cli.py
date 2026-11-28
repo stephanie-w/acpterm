@@ -8,6 +8,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 from acp import schema as acp_schema
+from acp.exceptions import RequestError
 import pytest
 import typer
 from typer.testing import CliRunner
@@ -650,20 +651,30 @@ async def test_run_prompt_forwards_fork_and_persists_result(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start_error", "expected_fragment"),
+    [
+        (
+            RuntimeError("Agent 'fake-agent' does not support session/fork."),
+            "session/fork",
+        ),
+        (RequestError(-32000, "Authentication required"), "Authentication required"),
+        (OSError("Unable to spawn agent process"), "Unable to spawn agent process"),
+    ],
+    ids=["runtime-error", "request-error", "os-error"],
+)
 async def test_run_prompt_fork_start_error_exits_1_and_stops(
     cli_env: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    start_error: Exception,
+    expected_fragment: str,
 ) -> None:
     target = tmp_path / "target-repo"
     target.mkdir()
     created = _install_fork_agent(monkeypatch)
-    monkeypatch.setattr(
-        _FakeForkAgent,
-        "start_error",
-        RuntimeError("Agent 'fake-agent' does not support session/fork."),
-    )
+    monkeypatch.setattr(_FakeForkAgent, "start_error", start_error)
 
     with pytest.raises(typer.Exit) as exit_info:
         await _run_prompt(
@@ -677,7 +688,9 @@ async def test_run_prompt_fork_start_error_exits_1_and_stops(
     assert exit_info.value.exit_code == 1
     captured = capsys.readouterr().out
     assert "[error]" in captured
-    assert "session/fork" in captured
+    assert captured.count("[error]") == 1
+    assert expected_fragment in captured
+    assert "Traceback" not in captured
     assert created[0].stopped is True
 
 
