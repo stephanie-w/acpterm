@@ -21,6 +21,7 @@ Your policy script communicates its decision to `acpterm` via exit codes:
 | **`0`** | **Auto-Approve** | Instantly allows the action without prompting. |
 | **`1`** | **Auto-Deny** | Instantly cancels the action and notifies the agent. |
 | **`2`** | **Fallback** | Prompts the user interactively in the terminal (`Allow? [y/N]`). |
+| **Any other code / error** | **Fail Closed** | Auto-denies the action; a hook that crashes, cannot be launched, or exits unexpectedly is never treated as approval or fallback. |
 
 ---
 

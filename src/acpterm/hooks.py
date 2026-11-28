@@ -245,7 +245,8 @@ async def run_permission_hook(
     Returns:
         int | None: Exit code of the first matching hook with a defined policy
         (0 = allow, 1 = deny, 2 = fallback), or None if no matching hook produced
-        one. Hooks exiting with an unexpected code are logged and skipped.
+        one. Any other exit code, or a failure to launch/communicate with the
+        hook, is treated as a deny (1) so a broken policy fails closed.
     """
     matching_hooks = [h for h in hooks if h.on == "permission"]
     if not matching_hooks:
@@ -314,9 +315,14 @@ async def run_permission_hook(
                 _console.print(
                     f"[yellow][hook:warning][/yellow] Permission hook "
                     f"'{hook_label}' exited with unexpected code "
-                    f"{proc.returncode}; continuing to next hook"
+                    f"{proc.returncode}; denying (fail-closed)"
                 )
+                return 1
             except Exception as e:
-                _console.print(f"[red][hook:error][/red] Permission hook error: {e}")
+                _console.print(
+                    f"[red][hook:error][/red] Permission hook '{hook_label}' "
+                    f"failed: {type(e).__name__}: {e}; denying (fail-closed)"
+                )
+                return 1
 
     return None

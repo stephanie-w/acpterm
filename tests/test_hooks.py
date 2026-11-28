@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.console import Console
 
 from acpterm.hooks import HookDefinition, HookEvent, run_hooks, run_permission_hook
 
@@ -58,55 +60,43 @@ def _permission_hooks(*commands: str) -> list[HookDefinition]:
     ]
 
 
+def _capture_console(monkeypatch: pytest.MonkeyPatch) -> StringIO:
+    stream = StringIO()
+    console = Console(
+        file=stream,
+        width=200,
+        force_terminal=False,
+        color_system=None,
+        highlight=False,
+    )
+    monkeypatch.setattr("acpterm.hooks._console", console)
+    return stream
+
+
 @pytest.mark.asyncio
-async def test_unexpected_exit_continues_to_later_approving_hook(
-    tmp_path: Path,
+@pytest.mark.parametrize("command", ["exit 127", "exit 42", "kill -TERM $$"])
+async def test_unexpected_exit_fails_closed_and_stops_chain(
+    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A broken hook must not prevent a later hook from approving."""
-    hooks = _permission_hooks("exit 127", "exit 0")
-
-    result = await run_permission_hook(_permission_event(tmp_path), hooks)
-
-    assert result == 0
-
-
-@pytest.mark.asyncio
-async def test_unexpected_exit_continues_to_later_denying_hook(tmp_path: Path) -> None:
-    """A broken hook must not prevent a later hook from denying."""
-    hooks = _permission_hooks("exit 127", "exit 1")
+    """An undefined exit code denies immediately instead of skipping the hook."""
+    later_hook_ran = tmp_path / "later-hook-ran"
+    hooks = _permission_hooks(command, f"touch {later_hook_ran} && exit 0")
+    stream = _capture_console(monkeypatch)
 
     result = await run_permission_hook(_permission_event(tmp_path), hooks)
 
     assert result == 1
+    assert not later_hook_ran.exists()
+    output = stream.getvalue()
+    assert "exited with unexpected code" in output
+    assert "fail-closed" in output
 
 
 @pytest.mark.asyncio
-async def test_all_unexpected_exits_fall_through(tmp_path: Path) -> None:
-    """If every hook is broken, the caller keeps its normal fallback path."""
-    hooks = _permission_hooks("exit 127", "exit 42")
-
-    result = await run_permission_hook(_permission_event(tmp_path), hooks)
-
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_unexpected_exit_then_fallback_hook_returns_fallback(
-    tmp_path: Path,
-) -> None:
-    """A later hook's exit code still wins after a broken hook."""
-    hooks = _permission_hooks("exit 127", "exit 2")
-
-    result = await run_permission_hook(_permission_event(tmp_path), hooks)
-
-    assert result == 2
-
-
-@pytest.mark.asyncio
-async def test_launch_failure_continues_to_later_hook(
+async def test_launch_failure_fails_closed_and_stops_chain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A hook that cannot be launched is skipped like an unexpected exit."""
+    """A hook that cannot be launched denies immediately instead of being skipped."""
     real_create = asyncio.create_subprocess_shell
 
     async def flaky_create(command: str, **kwargs: Any) -> Any:
@@ -114,12 +104,24 @@ async def test_launch_failure_continues_to_later_hook(
             raise FileNotFoundError(command)
         return await real_create(command, **kwargs)
 
+    later_hook_ran = tmp_path / "later-hook-ran"
     monkeypatch.setattr("acpterm.hooks.asyncio.create_subprocess_shell", flaky_create)
-    hooks = _permission_hooks("cannot-launch", "exit 0")
+    hooks = [
+        HookDefinition(name="launcher", on="permission", run="cannot-launch"),
+        HookDefinition(
+            name="approve", on="permission", run=f"touch {later_hook_ran} && exit 0"
+        ),
+    ]
+    stream = _capture_console(monkeypatch)
 
     result = await run_permission_hook(_permission_event(tmp_path), hooks)
 
-    assert result == 0
+    assert result == 1
+    assert not later_hook_ran.exists()
+    output = stream.getvalue()
+    assert "launcher" in output
+    assert "FileNotFoundError" in output
+    assert "fail-closed" in output
 
 
 @pytest.mark.asyncio
@@ -140,6 +142,41 @@ async def test_defined_exit_codes_keep_their_meaning(
     )
 
     assert result == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hooks",
+    [
+        pytest.param([], id="no-hooks"),
+        pytest.param(
+            [HookDefinition(name="turn", on="turn_end", run="exit 1")],
+            id="no-permission-hooks",
+        ),
+        pytest.param(
+            [
+                HookDefinition(
+                    name="skipped",
+                    on="permission",
+                    condition="kind == 'never'",
+                    run="exit 1",
+                )
+            ],
+            id="condition-not-met",
+        ),
+        pytest.param(
+            [HookDefinition(name="empty", on="permission", run="")],
+            id="empty-run-command",
+        ),
+    ],
+)
+async def test_no_matching_hook_keeps_fallback(
+    hooks: list[HookDefinition], tmp_path: Path
+) -> None:
+    """Unmatched or skipped hooks still let the caller use its normal fallback."""
+    result = await run_permission_hook(_permission_event(tmp_path), hooks)
+
+    assert result is None
 
 
 @pytest.mark.asyncio
