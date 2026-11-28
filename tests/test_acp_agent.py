@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from io import StringIO
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -25,6 +26,7 @@ from acpterm.acp_agent import (
 from acpterm.cli import _fetch_and_cache_agent_info
 from acpterm.hooks import HookDefinition
 from acpterm.session_events import (
+    AvailableCommandsEvent,
     MessageChunkEvent,
     normalize_session_update,
     ThoughtChunkEvent,
@@ -251,6 +253,66 @@ async def test_start_advertises_terminal_false(
     assert call is not None
     capabilities = call.kwargs["client_capabilities"]
     assert capabilities.terminal is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [RequestError(-32000, "initialize failed"), asyncio.CancelledError()],
+    ids=["request_error", "cancelled"],
+)
+async def test_start_cleanup_on_initialize_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.side_effect = error
+    _install_start_harness(monkeypatch, conn)
+    transport = _FakeTransport()
+    monkeypatch.setattr(
+        "acpterm.acp_agent.spawn_stdio_transport", lambda *_a, **_k: transport
+    )
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    with pytest.raises(type(error)):
+        await agent.start(load_existing=False)
+
+    conn.new_session.assert_not_awaited()
+    conn.close.assert_awaited_once_with()
+    assert transport.exit_count == 1
+    assert agent._process is None
+    assert agent._conn is None
+    assert agent._transport_ctx is None
+    assert agent._session_id is None
+
+
+@pytest.mark.asyncio
+async def test_start_cleanup_on_new_session_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.side_effect = RuntimeError("new session failed")
+    _install_start_harness(monkeypatch, conn)
+    transport = _FakeTransport()
+    monkeypatch.setattr(
+        "acpterm.acp_agent.spawn_stdio_transport", lambda *_a, **_k: transport
+    )
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    with pytest.raises(RuntimeError, match="new session failed"):
+        await agent.start(load_existing=False)
+
+    conn.new_session.assert_awaited_once()
+    conn.close.assert_awaited_once_with()
+    assert transport.exit_count == 1
+    assert agent._process is None
+    assert agent._conn is None
+    assert agent._transport_ctx is None
+    assert agent._session_id is None
 
 
 class _FakeCachingConnection:
@@ -615,6 +677,40 @@ async def test_stop_escalates_to_kill_when_terminate_times_out(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+async def test_stop_logs_warning_when_kill_wait_times_out(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    agent = ACPAgent(project_root=tmp_path)
+    process = MagicMock()
+    process.pid = 4242
+    process.wait = AsyncMock(side_effect=[TimeoutError(), TimeoutError()])
+    conn = MagicMock()
+    conn.close = AsyncMock()
+    transport = MagicMock()
+    transport.__aexit__ = AsyncMock(return_value=None)
+    agent._process = cast(Any, process)
+    agent._conn = cast(Any, conn)
+    agent._transport_ctx = cast(Any, transport)
+    agent._session_id = "s1"
+
+    with caplog.at_level(logging.WARNING, logger="acpterm.acp_agent"):
+        await agent.stop()
+
+    assert process.kill.call_count == 1
+    assert "4242" in caplog.text
+    assert any(
+        record.levelno == logging.WARNING and "4242" in record.getMessage()
+        for record in caplog.records
+    )
+    conn.close.assert_awaited_once_with()
+    transport.__aexit__.assert_awaited_once_with(None, None, None)
+    assert agent._process is None
+    assert agent._conn is None
+    assert agent._transport_ctx is None
+    assert agent._session_id is None
+
+
+@pytest.mark.asyncio
 async def test_start_passes_project_root_as_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -637,15 +733,40 @@ async def test_start_passes_project_root_as_cwd(
     assert captured["cwd"] == str(tmp_path.absolute())
 
 
+@pytest.mark.asyncio
+async def test_start_spawns_with_devnull_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_spawn(*_args: object, **kwargs: object) -> None:
+        captured.update(kwargs)
+        raise _SpawnShortCircuit
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
+    monkeypatch.setattr(
+        "acpterm.acp_agent.resolve_agent_command", lambda _name: ["fake-agent"]
+    )
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    with pytest.raises(_SpawnShortCircuit):
+        await agent.start()
+
+    assert captured["stderr"] is asyncio.subprocess.DEVNULL
+
+
 class _FakeTransport:
     def __init__(self) -> None:
         self.exited = False
+        self.exit_count = 0
 
     async def __aenter__(self) -> tuple[object, object, None]:
         return object(), object(), None
 
     async def __aexit__(self, *_exc: object) -> bool:
         self.exited = True
+        self.exit_count += 1
         return False
 
 
@@ -908,6 +1029,39 @@ async def test_session_update_caches_available_commands_without_recorder(
     ]
 
 
+@pytest.mark.asyncio
+async def test_session_update_isolates_failing_observer(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    received: list[object] = []
+
+    def failing_observer(_event: object) -> None:
+        raise RuntimeError("render failed")
+
+    client = AgentClient(
+        project_root=tmp_path,
+        silent=True,
+        observers=[failing_observer, received.append],
+    )
+    update = acp_schema.AvailableCommandsUpdate(
+        session_update="available_commands_update",
+        available_commands=[
+            acp_schema.AvailableCommand(name="plan", description="Create a plan")
+        ],
+    )
+
+    with caplog.at_level(logging.ERROR, logger="acpterm.acp_agent"):
+        await client.session_update("sess-1", update)
+
+    assert len(received) == 1
+    event = received[0]
+    assert isinstance(event, AvailableCommandsEvent)
+    assert [command.name for command in event.commands] == ["plan"]
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert errors[0].exc_info is not None
+
+
 def test_is_method_not_found_matches_only_32601() -> None:
     assert _is_method_not_found(RequestError.method_not_found("x")) is True
     assert _is_method_not_found(RequestError(-32000, "auth required")) is False
@@ -980,7 +1134,9 @@ async def test_start_resumes_session_when_resume_is_advertised(
 
 @pytest.mark.asyncio
 async def test_start_falls_back_to_new_session_when_resume_raises(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     conn = _FakeConnection()
     conn.initialize.return_value = _init_response(
@@ -995,11 +1151,78 @@ async def test_start_falls_back_to_new_session_when_resume_raises(
     )
 
     agent = ACPAgent(project_root=tmp_path, silent=True)
-    await agent.start(target="saved-session")
+    with caplog.at_level(logging.WARNING, logger="acpterm.acp_agent"):
+        await agent.start(target="saved-session")
 
     conn.new_session.assert_awaited_once()
     assert agent.session_id == "fresh"
     assert removed == [("opencode", str(tmp_path.absolute()), "default")]
+    warnings = [
+        record for record in caplog.records if record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "saved-session" in warnings[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_start_keeps_session_store_when_fallback_new_session_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        resume=acp_schema.SessionResumeCapabilities()
+    )
+    conn.resume_session.side_effect = RequestError.method_not_found("session/resume")
+    conn.new_session.side_effect = RuntimeError("new session failed")
+    _install_start_harness(monkeypatch, conn)
+    transport = _FakeTransport()
+    monkeypatch.setattr(
+        "acpterm.acp_agent.spawn_stdio_transport", lambda *_a, **_k: transport
+    )
+    removed: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        "acpterm.session_store.remove", lambda *args: removed.append(args)
+    )
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    with pytest.raises(RuntimeError, match="new session failed"):
+        await agent.start(target="saved-session")
+
+    conn.new_session.assert_awaited_once()
+    assert removed == []
+    assert transport.exit_count == 1
+    assert agent._conn is None
+
+
+@pytest.mark.asyncio
+async def test_start_propagates_non_request_error_from_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        resume=acp_schema.SessionResumeCapabilities()
+    )
+    conn.resume_session.side_effect = RuntimeError("transport broke")
+    _install_start_harness(monkeypatch, conn)
+    transport = _FakeTransport()
+    monkeypatch.setattr(
+        "acpterm.acp_agent.spawn_stdio_transport", lambda *_a, **_k: transport
+    )
+    removed: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        "acpterm.session_store.remove", lambda *args: removed.append(args)
+    )
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    with pytest.raises(RuntimeError, match="transport broke"):
+        await agent.start(target="saved-session")
+
+    conn.new_session.assert_not_awaited()
+    assert removed == []
+    assert transport.exit_count == 1
+    assert agent._conn is None
 
 
 def _fork_response(
@@ -1079,6 +1302,7 @@ async def test_start_fork_unsupported_agent_raises_and_stops(
     conn.fork_session.assert_not_awaited()
     conn.new_session.assert_not_awaited()
     assert transport.exited is True
+    assert transport.exit_count == 1
 
 
 @pytest.mark.asyncio
@@ -1109,6 +1333,7 @@ async def test_start_fork_stale_or_error_fails_fast_and_stops(
     conn.new_session.assert_not_awaited()
     assert removed == []
     assert transport.exited is True
+    assert transport.exit_count == 1
 
 
 @pytest.mark.asyncio

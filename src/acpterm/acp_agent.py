@@ -256,7 +256,12 @@ class AgentClient:
         if event is None:
             return
         for observer in self._observers:
-            observer(event)
+            try:
+                observer(event)
+            except Exception:
+                # One broken observer (e.g. rendering) must not starve the rest
+                # (e.g. the transcript recorder) of the event.
+                logger.exception("Session event observer %r failed", observer)
 
     def _permission_response(
         self,
@@ -600,9 +605,44 @@ class ACPAgent:
             *cmd[1:],
             env=dict(os.environ),
             cwd=str(self.project_root_path.absolute()),
+            stderr=asyncio.subprocess.DEVNULL,
         )
         reader, writer, self._process = await self._transport_ctx.__aenter__()  # type: ignore[func-returns-value]
 
+        try:
+            await self._initialize_session(
+                client,
+                reader,
+                writer,
+                capabilities,
+                target=target,
+                load_existing=load_existing,
+                fork_from=fork_from,
+                model_override=model_override,
+                mode_override=mode_override,
+            )
+        except BaseException:
+            await self.stop()
+            raise
+
+    async def _initialize_session(
+        self,
+        client: AgentClient,
+        reader: Any,
+        writer: Any,
+        capabilities: acp_schema.ClientCapabilities,
+        *,
+        target: str | None,
+        load_existing: bool,
+        fork_from: str | None,
+        model_override: str | None,
+        mode_override: str | None,
+    ) -> None:
+        """Initialize the spawned connection and establish the session.
+
+        Any exception propagates to :meth:`start`, which tears down the
+        subprocess and transport exactly once.
+        """
         self._conn = ClientSideConnection(client, writer, reader)
 
         if self._verbose:
@@ -622,7 +662,6 @@ class ACPAgent:
         session_resp = None
         if fork_from is not None:
             if not _supports_fork(init_resp):
-                await self.stop()
                 raise RuntimeError(
                     f"Agent '{self.agent_binary}' does not support session/fork."
                 )
@@ -631,7 +670,6 @@ class ACPAgent:
                     session_id=fork_from, cwd=cwd
                 )
             except Exception as exc:
-                await self.stop()
                 raise RuntimeError(
                     f"Failed to fork session '{fork_from}': {exc}"
                 ) from exc
@@ -644,6 +682,7 @@ class ACPAgent:
                 if saved_session_id:
                     target = saved_session_id
 
+            stale_session = False
             if target:
                 if _supports_resume(init_resp):
                     restore = "resume"
@@ -670,20 +709,30 @@ class ACPAgent:
                                 cwd=cwd, session_id=target
                             )
                         self._session_id = target
-                    except Exception as e:
-                        from . import session_store
-
+                    except RequestError as e:
+                        logger.warning(
+                            "Could not %s session '%s' (%s); starting a new session",
+                            restore,
+                            target,
+                            e,
+                        )
                         if not self._silent:
                             _console.print(
                                 f"[yellow]Warning: Could not resume session '{target}' ({e}). Starting a new session...[/yellow]"
                             )
-                        session_store.remove(self.agent_binary, cwd, self.session_name)
                         target = None
                         session_resp = None
+                        stale_session = True
 
             if session_resp is None:
                 session_resp = await self._conn.new_session(cwd=cwd, mcp_servers=[])
                 self._session_id = session_resp.session_id if session_resp else None
+                if stale_session:
+                    # Only forget the saved mapping once a replacement session
+                    # exists, so a failed fallback leaves it intact for retry.
+                    from . import session_store
+
+                    session_store.remove(self.agent_binary, cwd, self.session_name)
 
         self._model_uses_config_option = (
             _has_model_config_option(session_resp) if session_resp is not None else None
@@ -925,7 +974,13 @@ class ACPAgent:
                     # terminate() was ignored; kill() is the last chance to
                     # avoid leaving an orphaned subprocess behind.
                     self._process.kill()
-                    await asyncio.wait_for(self._process.wait(), timeout=5.0)
+                    try:
+                        await asyncio.wait_for(self._process.wait(), timeout=5.0)
+                    except TimeoutError:
+                        logger.warning(
+                            "Agent subprocess pid=%s did not exit after kill()",
+                            self._process.pid,
+                        )
         if self._conn:
             with contextlib.suppress(Exception):
                 await self._conn.close()
