@@ -16,6 +16,7 @@ from acpterm import output
 from acpterm.acp_agent import (
     _has_model_config_option,
     _is_method_not_found,
+    _supports_fork,
     _supports_load_session,
     _supports_resume,
     ACPAgent,
@@ -637,10 +638,14 @@ async def test_start_passes_project_root_as_cwd(
 
 
 class _FakeTransport:
+    def __init__(self) -> None:
+        self.exited = False
+
     async def __aenter__(self) -> tuple[object, object, None]:
         return object(), object(), None
 
     async def __aexit__(self, *_exc: object) -> bool:
+        self.exited = True
         return False
 
 
@@ -649,9 +654,11 @@ class _FakeConnection:
         self.initialize = AsyncMock()
         self.resume_session = AsyncMock()
         self.load_session = AsyncMock()
+        self.fork_session = AsyncMock()
         self.new_session = AsyncMock()
         self.prompt = AsyncMock()
         self.set_config_option = AsyncMock()
+        self.close = AsyncMock()
         self._conn = SimpleNamespace(send_request=AsyncMock())
 
 
@@ -683,13 +690,16 @@ def _install_start_harness(
 def _init_response(
     *,
     resume: acp_schema.SessionResumeCapabilities | dict[str, Any] | None = None,
+    fork: acp_schema.SessionForkCapabilities | None = None,
     load_session: bool | None = None,
 ) -> acp_schema.InitializeResponse:
     return acp_schema.InitializeResponse(
         protocol_version=1,
         agent_capabilities=acp_schema.AgentCapabilities(
             load_session=load_session,
-            session_capabilities=acp_schema.SessionCapabilities(resume=resume),
+            session_capabilities=acp_schema.SessionCapabilities(
+                resume=resume, fork=fork
+            ),
         ),
     )
 
@@ -747,6 +757,27 @@ def test_supports_load_session_reads_agent_capabilities() -> None:
     assert _supports_load_session(_init_response(load_session=True)) is True
     assert _supports_load_session(_init_response(load_session=False)) is False
     assert _supports_load_session(None) is False
+
+
+def test_supports_fork_reads_session_capabilities() -> None:
+    assert _supports_fork(None) is False
+    assert _supports_fork(_init_response()) is False
+    assert (
+        _supports_fork(_init_response(fork=acp_schema.SessionForkCapabilities()))
+        is True
+    )
+    assert _supports_fork(cast(Any, SimpleNamespace(agent_capabilities=None))) is False
+    assert (
+        _supports_fork(
+            cast(
+                Any,
+                SimpleNamespace(
+                    agent_capabilities=SimpleNamespace(session_capabilities=None)
+                ),
+            )
+        )
+        is False
+    )
 
 
 def test_has_model_config_option_detects_model_entry() -> None:
@@ -969,6 +1000,136 @@ async def test_start_falls_back_to_new_session_when_resume_raises(
     conn.new_session.assert_awaited_once()
     assert agent.session_id == "fresh"
     assert removed == [("opencode", str(tmp_path.absolute()), "default")]
+
+
+def _fork_response(
+    session_id: str = "forked-session",
+    *,
+    modes: acp_schema.SessionModeState | None = None,
+    config_options: list[Any] | None = None,
+) -> acp_schema.ForkSessionResponse:
+    return acp_schema.ForkSessionResponse(
+        session_id=session_id, modes=modes, config_options=config_options or []
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_fork_session_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        fork=acp_schema.SessionForkCapabilities()
+    )
+    modes = acp_schema.SessionModeState(
+        current_mode_id="build",
+        available_modes=[acp_schema.SessionMode(id="build", name="Build")],
+    )
+    config_options = [_select_option("model", current_value="gpt-4")]
+    response = _fork_response(modes=modes, config_options=config_options)
+    conn.fork_session.return_value = response
+    _install_start_harness(monkeypatch, conn)
+    displayed: list[acp_schema.ForkSessionResponse] = []
+    monkeypatch.setattr(
+        "acpterm.acp_agent.display_initial_session_info", displayed.append
+    )
+    stored: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "acpterm.agent_cache.store", lambda *_a, **kwargs: stored.append(kwargs)
+    )
+    monkeypatch.setattr("acpterm.agent_cache.get_config_options", lambda _binary: [])
+    monkeypatch.setattr(
+        "acpterm.acp_agent.get_saved_session",
+        lambda *_args: pytest.fail("saved-session lookup must be skipped"),
+    )
+
+    agent = ACPAgent(project_root=tmp_path)
+    await agent.start(fork_from="src-1", model_override="gpt-5")
+
+    conn.fork_session.assert_awaited_once_with(
+        session_id="src-1", cwd=str(tmp_path.absolute())
+    )
+    conn.new_session.assert_not_awaited()
+    conn.resume_session.assert_not_awaited()
+    conn.load_session.assert_not_awaited()
+    assert agent.session_id == "forked-session"
+    assert displayed == [response]
+    assert stored == [{"config_options": config_options, "modes": modes}]
+    conn.set_config_option.assert_awaited_once_with(
+        config_id="model", session_id="forked-session", value="gpt-5"
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_fork_unsupported_agent_raises_and_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    _install_start_harness(monkeypatch, conn)
+    transport = _FakeTransport()
+    monkeypatch.setattr(
+        "acpterm.acp_agent.spawn_stdio_transport", lambda *_a, **_k: transport
+    )
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+    with pytest.raises(RuntimeError, match="session/fork"):
+        await agent.start(fork_from="src-1")
+
+    conn.fork_session.assert_not_awaited()
+    conn.new_session.assert_not_awaited()
+    assert transport.exited is True
+
+
+@pytest.mark.asyncio
+async def test_start_fork_stale_or_error_fails_fast_and_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        fork=acp_schema.SessionForkCapabilities()
+    )
+    error = RequestError(-32002, "Session not found")
+    conn.fork_session.side_effect = error
+    _install_start_harness(monkeypatch, conn)
+    transport = _FakeTransport()
+    monkeypatch.setattr(
+        "acpterm.acp_agent.spawn_stdio_transport", lambda *_a, **_k: transport
+    )
+    removed: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        "acpterm.session_store.remove", lambda *args: removed.append(args)
+    )
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+    with pytest.raises(RuntimeError, match="stale-id") as exc_info:
+        await agent.start(fork_from="stale-id")
+
+    assert exc_info.value.__cause__ is error
+    conn.new_session.assert_not_awaited()
+    assert removed == []
+    assert transport.exited is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"target": "s1", "fork_from": "s2"}, {"fork_from": "   "}],
+    ids=["target_and_fork", "blank_fork"],
+)
+async def test_start_fork_invalid_args(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kwargs: dict[str, Any],
+) -> None:
+    spawn = MagicMock()
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", spawn)
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+    with pytest.raises(ValueError):
+        await agent.start(**kwargs)
+
+    spawn.assert_not_called()
 
 
 @pytest.mark.asyncio

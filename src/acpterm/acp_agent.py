@@ -106,6 +106,15 @@ def _supports_load_session(init_resp: acp_schema.InitializeResponse | None) -> b
     return bool(agent_caps.load_session)
 
 
+def _supports_fork(init_resp: acp_schema.InitializeResponse | None) -> bool:
+    """Return whether the agent advertises support for ``session/fork``."""
+    agent_caps = _agent_capabilities(init_resp)
+    if agent_caps is None:
+        return False
+    session_caps = agent_caps.session_capabilities
+    return session_caps is not None and session_caps.fork is not None
+
+
 def _has_model_config_option(session_resp: SessionResponse | None) -> bool:
     """Return whether the session handshake exposes a ``model`` config option."""
     if session_resp is None:
@@ -544,9 +553,15 @@ class ACPAgent:
         target: str | None = None,
         *,
         load_existing: bool = True,
+        fork_from: str | None = None,
         model_override: str | None = None,
         mode_override: str | None = None,
     ) -> None:
+        if fork_from is not None:
+            if target is not None:
+                raise ValueError("Cannot specify both 'target' and 'fork_from'.")
+            if not fork_from.strip():
+                raise ValueError("fork_from must be a non-empty session ID.")
         if not self._silent:
             reset_state()
         capabilities = acp_schema.ClientCapabilities(
@@ -604,54 +619,71 @@ class ACPAgent:
             ),
         )
 
-        if target is None and load_existing:
-            saved_session_id = get_saved_session(
-                self.agent_binary, cwd, self.session_name
-            )
-            if saved_session_id:
-                target = saved_session_id
-
         session_resp = None
-        if target:
-            if _supports_resume(init_resp):
-                restore = "resume"
-            elif _supports_load_session(init_resp):
-                restore = "load"
-            else:
-                restore = None
+        if fork_from is not None:
+            if not _supports_fork(init_resp):
+                await self.stop()
+                raise RuntimeError(
+                    f"Agent '{self.agent_binary}' does not support session/fork."
+                )
+            try:
+                session_resp = await self._conn.fork_session(
+                    session_id=fork_from, cwd=cwd
+                )
+            except Exception as exc:
+                await self.stop()
+                raise RuntimeError(
+                    f"Failed to fork session '{fork_from}': {exc}"
+                ) from exc
+            self._session_id = session_resp.session_id
+        else:
+            if target is None and load_existing:
+                saved_session_id = get_saved_session(
+                    self.agent_binary, cwd, self.session_name
+                )
+                if saved_session_id:
+                    target = saved_session_id
 
-            if restore is None:
-                # The agent cannot restore saved sessions, so forget the stale
-                # entry instead of calling an unsupported optional method.
-                from . import session_store
+            if target:
+                if _supports_resume(init_resp):
+                    restore = "resume"
+                elif _supports_load_session(init_resp):
+                    restore = "load"
+                else:
+                    restore = None
 
-                session_store.remove(self.agent_binary, cwd, self.session_name)
-                target = None
-            else:
-                try:
-                    if restore == "resume":
-                        session_resp = await self._conn.resume_session(
-                            session_id=target, cwd=cwd
-                        )
-                    else:
-                        session_resp = await self._conn.load_session(
-                            cwd=cwd, session_id=target
-                        )
-                    self._session_id = target
-                except Exception as e:
+                if restore is None:
+                    # The agent cannot restore saved sessions, so forget the stale
+                    # entry instead of calling an unsupported optional method.
                     from . import session_store
 
-                    if not self._silent:
-                        _console.print(
-                            f"[yellow]Warning: Could not resume session '{target}' ({e}). Starting a new session...[/yellow]"
-                        )
                     session_store.remove(self.agent_binary, cwd, self.session_name)
                     target = None
-                    session_resp = None
+                else:
+                    try:
+                        if restore == "resume":
+                            session_resp = await self._conn.resume_session(
+                                session_id=target, cwd=cwd
+                            )
+                        else:
+                            session_resp = await self._conn.load_session(
+                                cwd=cwd, session_id=target
+                            )
+                        self._session_id = target
+                    except Exception as e:
+                        from . import session_store
 
-        if session_resp is None:
-            session_resp = await self._conn.new_session(cwd=cwd, mcp_servers=[])
-            self._session_id = session_resp.session_id if session_resp else None
+                        if not self._silent:
+                            _console.print(
+                                f"[yellow]Warning: Could not resume session '{target}' ({e}). Starting a new session...[/yellow]"
+                            )
+                        session_store.remove(self.agent_binary, cwd, self.session_name)
+                        target = None
+                        session_resp = None
+
+            if session_resp is None:
+                session_resp = await self._conn.new_session(cwd=cwd, mcp_servers=[])
+                self._session_id = session_resp.session_id if session_resp else None
 
         self._model_uses_config_option = (
             _has_model_config_option(session_resp) if session_resp is not None else None
