@@ -764,6 +764,37 @@ async def test_interactive_confirmation_still_allows_mutating_kind_without_read_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "prompt_exception",
+    [EOFError(), KeyboardInterrupt()],
+    ids=["eof", "keyboard-interrupt"],
+)
+async def test_interactive_prompt_failure_denies_and_records(
+    prompt_exception: BaseException, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A closed or interrupted stdin prompt denies instead of erroring the RPC."""
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        read_only=False, silent=False, recorder=recorder, project_root=tmp_path
+    )
+    tool_call = _make_tool_call("edit", title="Edit File src/foo.py")
+
+    def fail_prompt(*_args: object, **_kwargs: object) -> bool:
+        raise prompt_exception
+
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fail_prompt)
+
+    resp = await client.request_permission(
+        session_id="s1", tool_call=tool_call, options=[_make_option("allow")]
+    )
+
+    assert resp.outcome.outcome == "cancelled"
+    assert recorder.permissions == [
+        {"title": "Edit File src/foo.py", "kind": "edit", "outcome": "denied"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("method_name", "kwargs", "acp_method"),
     [
         ("create_terminal", {"command": "echo"}, "terminal/create"),

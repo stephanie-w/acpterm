@@ -5,6 +5,7 @@ import contextlib
 from pathlib import Path
 from typing import Annotated, Any
 
+from acp.exceptions import RequestError
 from rich.console import Console
 from rich.table import Table
 import typer
@@ -294,7 +295,7 @@ async def _run_prompt(
                 model_override=model_override,
                 mode_override=mode_override,
             )
-        except (ValueError, FileNotFoundError, RuntimeError) as e:
+        except (ValueError, RuntimeError, RequestError, OSError) as e:
             _console.print(f"[red]\\[error][/red] {e}")
             raise typer.Exit(code=1) from None
 
