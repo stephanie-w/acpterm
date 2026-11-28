@@ -106,6 +106,17 @@ def _supports_fork(init_resp: acp_schema.InitializeResponse | None) -> bool:
     return session_caps is not None and session_caps.fork is not None
 
 
+def _supports_additional_directories(
+    init_resp: acp_schema.InitializeResponse | None,
+) -> bool:
+    """Return whether the agent accepts ``additionalDirectories`` on sessions."""
+    agent_caps = _agent_capabilities(init_resp)
+    if agent_caps is None:
+        return False
+    session_caps = agent_caps.session_capabilities
+    return session_caps is not None and session_caps.additional_directories is not None
+
+
 def _has_model_config_option(session_resp: SessionResponse | None) -> bool:
     """Return whether the session handshake exposes a ``model`` config option."""
     if session_resp is None:
@@ -209,6 +220,7 @@ class AgentClient:
         project_root: Path | None = None,
         max_read_lines: int | None = 2000,
         observers: Sequence[SessionEventObserver] | None = None,
+        additional_directories: Sequence[Path] | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._auto_approve = auto_approve
@@ -219,6 +231,7 @@ class AgentClient:
         self._permission_hooks = permission_hooks or []
         self._project_root = project_root or Path.cwd()
         self._max_read_lines = max_read_lines
+        self._additional_directories = tuple(additional_directories or ())
 
         if observers is None:
             default_observers: list[SessionEventObserver] = []
@@ -370,21 +383,29 @@ class AgentClient:
             outcome=acp_schema.DeniedOutcome(outcome="cancelled")
         )
 
-    def _resolve_workspace_path(self, path: str) -> Path:
-        """Resolve an agent-supplied path and ensure it stays inside the workspace.
+    def _resolve_workspace_path(
+        self, path: str, *, allow_additional: bool = False
+    ) -> Path:
+        """Resolve an agent-supplied path and ensure it stays inside allowed roots.
 
         Args:
             path: Relative or absolute path supplied by the ACP agent.
+            allow_additional: Whether configured additional directories are
+                valid roots in addition to the project root.
 
         Returns:
-            The resolved path guaranteed to live under the project root.
+            The resolved path guaranteed to live under an allowed root.
 
         Raises:
-            RequestError: If the resolved path escapes the project root.
+            RequestError: If the resolved path escapes all allowed roots.
         """
-        root = self._project_root.resolve()
         resolved = (self._project_root / path).resolve()
-        if not resolved.is_relative_to(root):
+        allowed_roots = [self._project_root.resolve()]
+        if allow_additional:
+            allowed_roots.extend(
+                directory.resolve() for directory in self._additional_directories
+            )
+        if not any(resolved.is_relative_to(root) for root in allowed_roots):
             raise RequestError.invalid_params(
                 {"path": path, "reason": "Path escapes workspace root"}
             )
@@ -428,7 +449,7 @@ class AgentClient:
         selected: list[str] = []
         total = 0
         try:
-            file_path = self._resolve_workspace_path(path)
+            file_path = self._resolve_workspace_path(path, allow_additional=True)
         except PermissionError as exc:
             raise RequestError.invalid_params(
                 {"path": path, "reason": str(exc)}
@@ -579,6 +600,7 @@ class ACPAgent:
         transcript_recorder: TranscriptRecorder | None = None,
         permission_hooks: list[HookDefinition] | None = None,
         max_read_lines: int | None = 2000,
+        additional_directories: Sequence[Path] | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self.project_root_path = project_root
@@ -591,6 +613,11 @@ class ACPAgent:
         self._transcript_recorder = transcript_recorder
         self._permission_hooks = permission_hooks or []
         self._max_read_lines = max_read_lines
+        self._additional_directories = tuple(
+            dict.fromkeys(
+                directory.resolve() for directory in (additional_directories or ())
+            )
+        )
 
         self._conn: ClientSideConnection | None = None
         self._process: asyncio.subprocess.Process | None = None
@@ -641,6 +668,7 @@ class ACPAgent:
             permission_hooks=self._permission_hooks,
             project_root=self.project_root_path,
             max_read_lines=self._max_read_lines,
+            additional_directories=self._additional_directories,
         )
         import os
 
@@ -704,6 +732,21 @@ class ACPAgent:
             ),
         )
 
+        additional_kwargs: dict[str, Any] = {}
+        if self._additional_directories:
+            if _supports_additional_directories(init_resp):
+                additional_kwargs["additional_directories"] = [
+                    str(directory) for directory in self._additional_directories
+                ]
+            else:
+                message = (
+                    f"Agent '{self.agent_binary}' does not support "
+                    "additionalDirectories; ignoring --add-dir paths."
+                )
+                logger.warning(message)
+                if not self._silent:
+                    _console.print(f"[yellow]Warning: {message}[/yellow]")
+
         session_resp = None
         if fork_from is not None:
             if not _supports_fork(init_resp):
@@ -712,7 +755,7 @@ class ACPAgent:
                 )
             try:
                 session_resp = await self._conn.fork_session(
-                    session_id=fork_from, cwd=cwd
+                    session_id=fork_from, cwd=cwd, **additional_kwargs
                 )
             except Exception as exc:
                 raise RuntimeError(
@@ -747,11 +790,11 @@ class ACPAgent:
                     try:
                         if restore == "resume":
                             session_resp = await self._conn.resume_session(
-                                session_id=target, cwd=cwd
+                                session_id=target, cwd=cwd, **additional_kwargs
                             )
                         else:
                             session_resp = await self._conn.load_session(
-                                cwd=cwd, session_id=target
+                                cwd=cwd, session_id=target, **additional_kwargs
                             )
                         self._session_id = target
                     except RequestError as e:
@@ -770,7 +813,9 @@ class ACPAgent:
                         stale_session = True
 
             if session_resp is None:
-                session_resp = await self._conn.new_session(cwd=cwd, mcp_servers=[])
+                session_resp = await self._conn.new_session(
+                    cwd=cwd, mcp_servers=[], **additional_kwargs
+                )
                 self._session_id = session_resp.session_id if session_resp else None
                 if stale_session:
                     # Only forget the saved mapping once a replacement session

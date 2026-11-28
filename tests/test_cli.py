@@ -211,7 +211,12 @@ def test_models_set_forwards_cwd(
 
     assert result.exit_code == 0
     set_model.assert_awaited_once_with(
-        "fake-agent", str(target.resolve()), "default", "gpt-test", False
+        "fake-agent",
+        str(target.resolve()),
+        "default",
+        "gpt-test",
+        False,
+        additional_directories=None,
     )
 
 
@@ -227,7 +232,12 @@ def test_modes_set_forwards_cwd(
 
     assert result.exit_code == 0
     set_mode.assert_awaited_once_with(
-        "fake-agent", str(target.resolve()), "default", "code", False
+        "fake-agent",
+        str(target.resolve()),
+        "default",
+        "code",
+        False,
+        additional_directories=None,
     )
 
 
@@ -986,3 +996,183 @@ async def test_run_prompt_export_includes_chained_prompt_turns(
     final_markdown = export_path.read_text(encoding="utf-8")
     assert "Reply to: first prompt" in final_markdown
     assert "Reply to: follow up" in final_markdown
+
+
+def test_help_lists_add_dir_option(cli_env: Path) -> None:
+    result = _invoke(["--help"])
+
+    assert result.exit_code == 0
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--add-dir" in plain_output
+    assert "Additional" in plain_output
+
+
+@pytest.mark.parametrize("bad_target", ["missing", "file"])
+def test_invalid_add_dir_exits_2(
+    cli_env: Path, tmp_path: Path, bad_target: str
+) -> None:
+    target = tmp_path / "not-a-directory"
+    if bad_target == "file":
+        target.write_text("data")
+    else:
+        target = tmp_path / "missing-dir"
+
+    result = _invoke(["-a", "fake-agent", "--add-dir", str(target), "prompt", "hi"])
+
+    assert result.exit_code == 2
+    assert "Invalid value" in result.output
+
+
+def test_add_dir_is_repeatable_resolved_and_deduplicated(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    docs = tmp_path / "docs"
+    shared = tmp_path / "shared"
+    for directory in (target, docs, shared):
+        directory.mkdir()
+    monkeypatch.chdir(tmp_path)
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--add-dir",
+            "docs",
+            "--add-dir",
+            "./docs",
+            "--add-dir",
+            "shared",
+            "prompt",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["additional_directories"] == [
+        docs.resolve(),
+        shared.resolve(),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("command", "forwarder", "expected_args"),
+    [
+        (
+            ["models", "set", "gpt-test"],
+            "_set_model_on_agent",
+            ("fake-agent", "", "default", "gpt-test", False),
+        ),
+        (
+            ["modes", "set", "code"],
+            "_set_mode_on_agent",
+            ("fake-agent", "", "default", "code", False),
+        ),
+    ],
+)
+def test_add_dir_forwarded_to_model_and_mode_commands(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+    forwarder: str,
+    expected_args: tuple[str, ...],
+) -> None:
+    target = tmp_path / "target-repo"
+    docs = tmp_path / "docs"
+    target.mkdir()
+    docs.mkdir()
+    forwarded = AsyncMock(return_value=True)
+    monkeypatch.setattr(f"acpterm.cli.{forwarder}", forwarded)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--add-dir",
+            str(docs),
+            *command,
+        ]
+    )
+
+    assert result.exit_code == 0
+    resolved_args = (
+        expected_args[0],
+        str(target.resolve()),
+        *expected_args[2:],
+    )
+    forwarded.assert_awaited_once_with(
+        *resolved_args, additional_directories=[docs.resolve()]
+    )
+
+
+def test_add_dir_forwarded_to_sessions_close(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    docs = tmp_path / "docs"
+    target.mkdir()
+    docs.mkdir()
+    _save_session("fake-agent", target, "target-session", "sid-target")
+    created: list[dict[str, object]] = []
+
+    def factory(**kwargs: object) -> _FakeAgent:
+        created.append(kwargs)
+        return _FakeAgent()
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--add-dir",
+            str(docs),
+            "sessions",
+            "close",
+            "target-session",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert created[0]["additional_directories"] == [docs.resolve()]
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_forwards_additional_directories_to_agent(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    docs = tmp_path / "docs"
+    target.mkdir()
+    docs.mkdir()
+    created: list[dict[str, object]] = []
+
+    def factory(**kwargs: object) -> _FakePromptAgent:
+        created.append(kwargs)
+        return _FakePromptAgent()
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        project_root=target,
+        additional_directories=[docs],
+    )
+
+    assert created[0]["additional_directories"] == [docs]
+
+
+def test_readme_documents_add_dir_option(cli_env: Path) -> None:
+    readme = Path(__file__).parent.parent / "README.md"
+    assert "--add-dir <path>" in readme.read_text(encoding="utf-8")
