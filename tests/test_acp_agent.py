@@ -64,6 +64,13 @@ def _make_option(
 _APPROVAL_PATHS = ("read_only", "hook", "auto_approve", "interactive")
 
 
+def _error_data(exc: BaseException) -> dict[str, Any]:
+    """Return the structured data payload of a RequestError."""
+    assert isinstance(exc, RequestError)
+    assert isinstance(exc.data, dict)
+    return exc.data
+
+
 def _approval_client(
     path: str,
     recorder: TranscriptRecorder,
@@ -238,6 +245,125 @@ async def test_read_text_file_zero_limit_returns_empty(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative", "absolute"])
+@pytest.mark.parametrize("operation", ["read", "write"])
+async def test_file_rpc_allows_in_root_paths(
+    tmp_path: Path, absolute: bool, operation: str
+) -> None:
+    client = AgentClient(project_root=tmp_path)
+    target = tmp_path / "sub" / "file.txt"
+    target.parent.mkdir(parents=True)
+    path = str(target) if absolute else "sub/file.txt"
+
+    if operation == "write":
+        await client.write_text_file(session_id="session", path=path, content="written")
+        assert target.read_text() == "written"
+    else:
+        target.write_text("existing")
+        resp = await client.read_text_file(session_id="session", path=path)
+        assert resp.content == "existing"
+
+
+def _escaped_targets(root: Path) -> list[str]:
+    outside = root.parent / f"{root.name}-escape.txt"
+    return ["../escape.txt", "sub/../../escape.txt", str(outside)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "write"])
+async def test_file_rpc_rejects_traversal_and_escaping_paths(
+    tmp_path: Path, operation: str
+) -> None:
+    outside = tmp_path.parent / f"{tmp_path.name}-escape.txt"
+    outside.write_text("secret")
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(project_root=tmp_path, recorder=recorder)
+
+    for path in _escaped_targets(tmp_path):
+        with pytest.raises(RequestError) as info:
+            if operation == "write":
+                await client.write_text_file(
+                    session_id="session", path=path, content="pwned"
+                )
+            else:
+                await client.read_text_file(session_id="session", path=path)
+
+        assert info.value.code == -32602
+        data = _error_data(info.value)
+        assert data["path"] == path
+        assert "escapes workspace root" in data["reason"].lower()
+
+    assert outside.read_text() == "secret"
+    assert recorder.file_operations == []
+
+
+@pytest.mark.asyncio
+async def test_file_rpc_rejects_symlink_that_escapes_workspace(tmp_path: Path) -> None:
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+    outside.write_text("secret")
+    (tmp_path / "link.txt").symlink_to(outside)
+    client = AgentClient(project_root=tmp_path)
+
+    for operation in ("read", "write"):
+        with pytest.raises(RequestError) as info:
+            if operation == "write":
+                await client.write_text_file(
+                    session_id="session", path="link.txt", content="pwned"
+                )
+            else:
+                await client.read_text_file(session_id="session", path="link.txt")
+
+        assert info.value.code == -32602
+        assert _error_data(info.value)["path"] == "link.txt"
+
+    assert outside.read_text() == "secret"
+
+
+@pytest.mark.asyncio
+async def test_read_text_file_missing_path_maps_to_resource_not_found(
+    tmp_path: Path,
+) -> None:
+    client = AgentClient(project_root=tmp_path)
+
+    with pytest.raises(RequestError) as info:
+        await client.read_text_file(session_id="session", path="missing.txt")
+
+    assert info.value.code == -32002
+    assert info.value.data == {"uri": str((tmp_path / "missing.txt").resolve())}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "write", "mkdir"])
+async def test_file_rpc_maps_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    (tmp_path / "file.txt").write_text("existing")
+    client = AgentClient(project_root=tmp_path)
+
+    def deny(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("permission denied by test")
+
+    if operation == "read":
+        monkeypatch.setattr(Path, "open", deny)
+        coro = client.read_text_file(session_id="session", path="file.txt")
+    else:
+        monkeypatch.setattr(
+            Path, "write_text" if operation == "write" else "mkdir", deny
+        )
+        coro = client.write_text_file(
+            session_id="session", path="file.txt", content="new"
+        )
+
+    with pytest.raises(RequestError) as info:
+        await coro
+
+    assert info.value.code == -32602
+    data = _error_data(info.value)
+    assert data["path"] == "file.txt"
+    assert data["reason"]
+
+
+@pytest.mark.asyncio
 async def test_start_advertises_terminal_false(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -373,11 +499,17 @@ async def test_read_only_auto_approves_read_kind(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_read_only_blocks_write_kind(tmp_path: Path) -> None:
-    """In read_only mode, write_text_file raises RuntimeError."""
+    """In read_only mode, write_text_file raises a structured RequestError."""
     client = AgentClient(read_only=True, silent=True, project_root=tmp_path)
 
-    with pytest.raises(RuntimeError, match="read-only mode"):
+    with pytest.raises(RequestError) as info:
         await client.write_text_file(session_id="s1", path="src/foo.py", content="oops")
+
+    assert info.value.code == -32602
+    data = _error_data(info.value)
+    assert data["path"] == "src/foo.py"
+    assert "read-only mode" in data["reason"]
+    assert not (tmp_path / "src" / "foo.py").exists()
 
 
 @pytest.mark.asyncio
