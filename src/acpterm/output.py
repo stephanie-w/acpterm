@@ -49,6 +49,7 @@ SessionResponse = (
     acp_schema.NewSessionResponse
     | acp_schema.LoadSessionResponse
     | acp_schema.ResumeSessionResponse
+    | acp_schema.ForkSessionResponse
 )
 
 _PLAN_STATUS_ICONS: dict[str, str] = {

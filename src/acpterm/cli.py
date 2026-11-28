@@ -88,6 +88,12 @@ def complete_session(ctx: typer.Context, incomplete: str) -> list[str]:
     return [n for n in names if n.startswith(incomplete)]
 
 
+def _resolve_fork_source(agent_binary: str, cwd: str, source: str) -> str:
+    """Resolve ``--fork`` to a session ID, preferring a saved session name."""
+    saved_id = session_store.get(agent_binary, cwd, source)
+    return saved_id or source
+
+
 def complete_model(ctx: typer.Context, incomplete: str) -> list[str]:
     agent_binary = _resolve_agent(ctx.params.get("agent"))
     if not agent_binary:
@@ -236,6 +242,7 @@ async def _run_prompt(
     session_name: str = "default",
     auto_yes: bool = False,
     target_session_id: str | None = None,
+    fork_from: str | None = None,
     persist: bool = False,
     verbose: bool = False,
     read_only: bool = False,
@@ -278,28 +285,29 @@ async def _run_prompt(
         permission_hooks=permission_hooks,
     )
     try:
-        await agent.start(
-            target=target_session_id,
-            load_existing=persist,
-            model_override=model_override,
-            mode_override=mode_override,
-        )
-    except (ValueError, FileNotFoundError) as e:
-        _console.print(f"[red][error][/red] {e}")
-        raise typer.Exit(code=1) from None
+        try:
+            await agent.start(
+                target=target_session_id,
+                load_existing=persist,
+                fork_from=fork_from,
+                model_override=model_override,
+                mode_override=mode_override,
+            )
+        except (ValueError, FileNotFoundError, RuntimeError) as e:
+            _console.print(f"[red]\\[error][/red] {e}")
+            raise typer.Exit(code=1) from None
 
-    # Persist before the first turn so an interrupted or failed prompt keeps the session.
-    if persist and agent.session_id:
-        session_store.save(
-            agent_binary,
-            str(project_root.absolute()),
-            agent.session_id,
-            session_name,
-        )
+        # Persist before the first turn so an interrupted or failed prompt keeps the session.
+        if persist and agent.session_id:
+            session_store.save(
+                agent_binary,
+                str(project_root.absolute()),
+                agent.session_id,
+                session_name,
+            )
 
-    import time
+        import time
 
-    try:
         start_time = time.monotonic()
         stop_reason = await agent.send_prompt(prompt_text, resources=resources)
         duration_seconds = time.monotonic() - start_time
@@ -1069,6 +1077,14 @@ def prompt(
             autocompletion=complete_session,
         ),
     ] = None,
+    fork: Annotated[
+        str | None,
+        typer.Option(
+            "--fork",
+            help="Fork from a saved session name or raw session ID",
+            autocompletion=complete_session,
+        ),
+    ] = None,
     on_permission: Annotated[
         str | None,
         typer.Option(
@@ -1082,6 +1098,18 @@ def prompt(
     agent_binary = _require_agent(ctx)
     prompt_text = _resolve_prompt_text(prompt, file)
     session_name = session or ctx.obj["session_name"]
+    fork_from = fork
+    if fork_from is not None:
+        if not fork_from.strip():
+            _console.print(
+                "[red]\\[error][/red] --fork requires a session name or raw session ID."
+            )
+            raise typer.Exit(code=1)
+        fork_from = _resolve_fork_source(
+            agent_binary,
+            str(Path(ctx.obj["cwd"]).absolute()),
+            fork_from,
+        )
     _run_async(
         _run_prompt(
             agent_binary=agent_binary,
@@ -1089,6 +1117,7 @@ def prompt(
             session_name=session_name,
             auto_yes=ctx.obj["auto_yes"],
             persist=not ephemeral,
+            fork_from=fork_from,
             verbose=ctx.obj.get("verbose", False),
             read_only=ctx.obj.get("read_only", False),
             resources=resource,

@@ -68,11 +68,15 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 
 Send a prompt to an agent. Automatically creates or resumes the session (unless `-E/--ephemeral` is passed).
 
+Use `--fork <session-or-id>` to branch an existing session (either a saved session name or a raw ACP session ID) and inherit its context without re-exploring the codebase. The agent must advertise `session/fork`; otherwise the command fails without creating a blank session.
+
 ```bash
 acpterm -a opencode prompt "refactor the auth module"
 acpterm -a opencode prompt -s api-session "implement token pagination"
 acpterm -a opencode -r prompt "continue implementation"
 acpterm -a opencode prompt -E "explain this codebase in one sentence"  # one-shot ephemeral run
+acpterm -a opencode prompt --fork api-session -s review-pass "review error handling"  # branch into a new saved session
+acpterm -a opencode prompt --fork <session-id> -E "try an alternative approach"       # one-shot branch from a raw session ID
 acpterm -a opencode prompt -y "do stuff"                              # auto-approve permissions
 echo "explain this repo" | acpterm -a opencode prompt                  # pipe prompt from stdin
 printf "def add(a, b): return a + b\n" | acpterm -a opencode prompt "Review this function"  # combine stdin with an argument

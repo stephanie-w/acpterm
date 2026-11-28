@@ -358,6 +358,19 @@ def test_readme_documents_cwd_option(cli_env: Path) -> None:
     assert "`-C, --cwd <path>`" in readme.read_text(encoding="utf-8")
 
 
+def test_prompt_help_lists_fork_option(cli_env: Path) -> None:
+    result = _invoke(["prompt", "--help"])
+
+    assert result.exit_code == 0
+    assert "--fork" in result.output
+
+
+def test_readme_documents_fork_option(cli_env: Path) -> None:
+    readme = Path(__file__).parent.parent / "README.md"
+
+    assert "--fork" in readme.read_text(encoding="utf-8")
+
+
 class _FakePromptAgent:
     """Minimal agent double whose prompt turn can fail on demand."""
 
@@ -420,6 +433,185 @@ async def test_prompt_failure_still_persists_session(
     assert (
         session_store.get("fake-agent", str(target.absolute()), "default") == "sid-new"
     )
+
+
+class _FakeForkAgent:
+    """Agent double that records the arguments forwarded to start()."""
+
+    start_error: BaseException | None = None
+    forked_session_id: str | None = "forked-sid"
+
+    def __init__(self, **_kwargs: object) -> None:
+        self.start_kwargs: dict[str, object] | None = None
+        self.session_id: str | None = None
+        self.stopped = False
+
+    async def start(self, **kwargs: object) -> None:
+        self.start_kwargs = kwargs
+        if self.start_error is not None:
+            raise self.start_error
+        self.session_id = self.forked_session_id
+
+    async def send_prompt(self, _prompt_text: str, **_kwargs: object) -> None:
+        pass
+
+    async def cancel(self) -> None:
+        pass
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+
+def _install_fork_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[_FakeForkAgent]:
+    created: list[_FakeForkAgent] = []
+
+    def factory(**kwargs: object) -> _FakeForkAgent:
+        agent = _FakeForkAgent(**kwargs)
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+    return created
+
+
+def test_prompt_fork_resolves_saved_name_and_persists_under_new_name(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "base", "base-sid")
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "prompt",
+            "--fork",
+            "base",
+            "-s",
+            "review-pass",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    kwargs = run_prompt.await_args.kwargs
+    assert kwargs["fork_from"] == "base-sid"
+    assert kwargs["session_name"] == "review-pass"
+    assert kwargs["persist"] is True
+
+
+def test_prompt_fork_raw_id_with_ephemeral(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "prompt",
+            "--fork",
+            "raw-session-id",
+            "-E",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    kwargs = run_prompt.await_args.kwargs
+    assert kwargs["fork_from"] == "raw-session-id"
+    assert kwargs["persist"] is False
+
+
+def test_prompt_blank_fork_exits_1_without_spawning(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        ["-a", "fake-agent", "-C", str(target), "prompt", "--fork", "   ", "hello"]
+    )
+
+    assert result.exit_code == 1
+    assert "[error]" in result.output
+    run_prompt.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persist", [True, False], ids=["persisted", "ephemeral"])
+async def test_run_prompt_forwards_fork_and_persists_result(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    persist: bool,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    created = _install_fork_agent(monkeypatch)
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        session_name="branch",
+        persist=persist,
+        fork_from="src-sid",
+        project_root=target,
+    )
+
+    assert created[0].start_kwargs is not None
+    assert created[0].start_kwargs["fork_from"] == "src-sid"
+    assert created[0].start_kwargs["load_existing"] is persist
+    stored = session_store.get("fake-agent", str(target.absolute()), "branch")
+    assert stored == ("forked-sid" if persist else None)
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_fork_start_error_exits_1_and_stops(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    created = _install_fork_agent(monkeypatch)
+    monkeypatch.setattr(
+        _FakeForkAgent,
+        "start_error",
+        RuntimeError("Agent 'fake-agent' does not support session/fork."),
+    )
+
+    with pytest.raises(typer.Exit) as exit_info:
+        await _run_prompt(
+            "fake-agent",
+            "hello",
+            persist=False,
+            fork_from="base-sid",
+            project_root=target,
+        )
+
+    assert exit_info.value.exit_code == 1
+    captured = capsys.readouterr().out
+    assert "[error]" in captured
+    assert "session/fork" in captured
+    assert created[0].stopped is True
 
 
 class _FakeSetModelAgent:
