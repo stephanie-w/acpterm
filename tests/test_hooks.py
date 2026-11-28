@@ -35,6 +35,18 @@ async def _expand(cwd: Path, template: str, **overrides: Any) -> str:
     return prompts[0]
 
 
+async def _condition_matches(cwd: Path, condition: str, **overrides: Any) -> bool:
+    hooks = [
+        HookDefinition(
+            name="conditional", on="turn_end", condition=condition, chain_prompt="run"
+        )
+    ]
+
+    prompts = await run_hooks(_chain_event(cwd, **overrides), hooks)
+
+    return prompts == ["run"]
+
+
 def _permission_event(cwd: Path) -> HookEvent:
     return HookEvent(event_type="permission", cwd=cwd)
 
@@ -128,6 +140,87 @@ async def test_defined_exit_codes_keep_their_meaning(
     )
 
     assert result == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("condition", "overrides", "expected"),
+    [
+        ("session_id == ''", {"session_id": None}, True),
+        ("session_id != ''", {"session_id": None}, False),
+        ("stop_reason == ''", {"stop_reason": None}, True),
+        ("stop_reason != ''", {"stop_reason": None}, False),
+        ("prompt == ''", {"prompt_text": None}, True),
+        ("prompt != ''", {"prompt_text": None}, False),
+        ("stop_reason == 'end_turn'", {}, True),
+        ("stop_reason == 'end_turn'", {"stop_reason": None}, False),
+        ("agent != 'opencode'", {}, False),
+        ("session_id", {}, True),
+        ("session_id", {"session_id": None}, False),
+    ],
+)
+async def test_equality_conditions_treat_none_as_empty_string(
+    tmp_path: Path,
+    condition: str,
+    overrides: dict[str, Any],
+    expected: bool,
+) -> None:
+    """Unset optional fields compare as empty strings, not the literal "None"."""
+    assert await _condition_matches(tmp_path, condition, **overrides) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("condition", "duration_seconds", "expected"),
+    [
+        ("duration > 10.0", 10.5, True),
+        ("duration > 10.0", 10.0, False),
+        ("duration > 10.0", 5.0, False),
+        ("duration >= 10.0", 10.0, True),
+        ("duration >= 10", 10.0, True),
+        ("duration < 10.0", 9.5, True),
+        ("duration < 10.0", 10.0, False),
+        ("duration <= 10.0", 10.0, True),
+        ("duration<=10.0", 10.0, True),
+        ("duration>=10.5", 10.5, True),
+        ("duration>=10.5", 10.4, False),
+    ],
+)
+async def test_numeric_relational_conditions(
+    tmp_path: Path,
+    condition: str,
+    duration_seconds: float,
+    expected: bool,
+) -> None:
+    """Relational operators compare durations numerically."""
+    assert (
+        await _condition_matches(tmp_path, condition, duration_seconds=duration_seconds)
+        is expected
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("condition", "overrides"),
+    [
+        ("duration > 10.0", {"duration_seconds": None}),
+        ("duration >= 10.0", {"duration_seconds": None}),
+        ("duration < 10.0", {"duration_seconds": None}),
+        ("duration <= 10.0", {"duration_seconds": None}),
+        ("duration > 10.0", {"duration_seconds": float("nan")}),
+        ("agent > 10.0", {}),
+        ("agent >= 10.0", {}),
+        ("duration >", {}),
+        ("missing_field > 10.0", {}),
+    ],
+)
+async def test_relational_conditions_without_numeric_operands_do_not_match(
+    tmp_path: Path,
+    condition: str,
+    overrides: dict[str, Any],
+) -> None:
+    """Missing, malformed, or non-numeric operands evaluate to False, not raise."""
+    assert await _condition_matches(tmp_path, condition, **overrides) is False
 
 
 @pytest.mark.asyncio

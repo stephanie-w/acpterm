@@ -50,23 +50,55 @@ class HookEvent(BaseModel):
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
+def _stringify(value: Any) -> str:
+    """Render a context value for string comparison, treating ``None`` as empty."""
+    return "" if value is None else str(value)
+
+
+def _to_float(value: Any) -> float | None:
+    """Convert a condition operand to a float, or ``None`` when not numeric."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _eval_condition(condition: str, context: dict[str, Any]) -> bool:
-    """Evaluate a simple condition expression against the context."""
+    """Evaluate a simple condition expression against the context.
+
+    Supports string equality (``==``/``!=``), numeric relational comparisons
+    (``>``, ``>=``, ``<``, ``<=``), and boolean presence checks. Unset values
+    compare as empty strings, and malformed numeric operands never match.
+    """
     cond = condition.strip()
     # Simple equality check: var == 'value' or var == "value"
     if "==" in cond:
         left, right = cond.split("==", 1)
         var_name = left.strip()
         expected = right.strip().strip("'\"")
-        actual = str(context.get(var_name, ""))
-        return actual == expected
+        return _stringify(context.get(var_name)) == expected
     # Simple inequality check: var != 'value'
     if "!=" in cond:
         left, right = cond.split("!=", 1)
         var_name = left.strip()
         expected = right.strip().strip("'\"")
-        actual = str(context.get(var_name, ""))
-        return actual != expected
+        return _stringify(context.get(var_name)) != expected
+    # Numeric comparison: var > 10.0, var >= 10.0, var < 10.0, var <= 10.0
+    # Longer operators must be tried first so ">=" is not read as ">".
+    for operator in (">=", "<=", ">", "<"):
+        if operator in cond:
+            left, right = cond.split(operator, 1)
+            actual = _to_float(context.get(left.strip()))
+            expected = _to_float(right.strip().strip("'\""))
+            if actual is None or expected is None:
+                return False
+            if operator == ">=":
+                return actual >= expected
+            if operator == "<=":
+                return actual <= expected
+            if operator == ">":
+                return actual > expected
+            return actual < expected
     # Fallback to checking boolean presence
     return bool(context.get(cond))
 
