@@ -554,6 +554,73 @@ def test_prompt_blank_fork_exits_1_without_spawning(
     run_prompt.assert_not_awaited()
 
 
+def test_prompt_fork_with_resume_exits_1_without_spawning(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "base", "base-sid")
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "-r",
+            "prompt",
+            "--fork",
+            "base",
+            "-s",
+            "branch",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == 1
+    assert "--resume" in result.output
+    run_prompt.assert_not_awaited()
+
+
+def test_prompt_fork_same_session_name_without_ephemeral_exits_1(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "default", "default-sid")
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        ["-a", "fake-agent", "-C", str(target), "prompt", "--fork", "default", "hello"]
+    )
+
+    assert result.exit_code == 1
+    assert "same session name" in result.output
+    run_prompt.assert_not_awaited()
+
+    ephemeral_result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "prompt",
+            "--fork",
+            "default",
+            "-E",
+            "hello",
+        ]
+    )
+
+    assert ephemeral_result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["fork_from"] == "default-sid"
+    assert run_prompt.await_args.kwargs["persist"] is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("persist", [True, False], ids=["persisted", "ephemeral"])
 async def test_run_prompt_forwards_fork_and_persists_result(

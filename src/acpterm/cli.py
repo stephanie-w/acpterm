@@ -208,6 +208,7 @@ def callback(
     ctx.ensure_object(dict)
     ctx.obj["agent"] = resolved_agent
     ctx.obj["session_name"] = resolved_session or "default"
+    ctx.obj["resume"] = resume
     ctx.obj["cwd"] = project_root
     ctx.obj["auto_yes"] = auto_yes
     ctx.obj["verbose"] = verbose
@@ -1100,9 +1101,18 @@ def prompt(
     session_name = session or ctx.obj["session_name"]
     fork_from = fork
     if fork_from is not None:
+        if ctx.obj.get("resume"):
+            _console.print("[red]\\[error][/red] Cannot combine --resume with --fork.")
+            raise typer.Exit(code=1)
         if not fork_from.strip():
             _console.print(
                 "[red]\\[error][/red] --fork requires a session name or raw session ID."
+            )
+            raise typer.Exit(code=1)
+        if not ephemeral and session_name == fork_from:
+            _console.print(
+                f"[red]\\[error][/red] Cannot fork '{fork_from}' into the same session name. "
+                "Pass -s <new-name> or -E/--ephemeral."
             )
             raise typer.Exit(code=1)
         fork_from = _resolve_fork_source(
