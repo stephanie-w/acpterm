@@ -367,14 +367,44 @@ class AgentClient:
             outcome=acp_schema.DeniedOutcome(outcome="cancelled")
         )
 
+    def _resolve_workspace_path(self, path: str) -> Path:
+        """Resolve an agent-supplied path and ensure it stays inside the workspace.
+
+        Args:
+            path: Relative or absolute path supplied by the ACP agent.
+
+        Returns:
+            The resolved path guaranteed to live under the project root.
+
+        Raises:
+            RequestError: If the resolved path escapes the project root.
+        """
+        root = self._project_root.resolve()
+        resolved = (self._project_root / path).resolve()
+        if not resolved.is_relative_to(root):
+            raise RequestError.invalid_params(
+                {"path": path, "reason": "Path escapes workspace root"}
+            )
+        return resolved
+
     async def write_text_file(
         self, session_id: str, path: str, content: str, **kwargs: Any
     ) -> acp_schema.WriteTextFileResponse:
         if self._read_only:
-            raise RuntimeError("File modifications are disabled in read-only mode")
-        file_path = self._project_root / path
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_text(content)
+            raise RequestError.invalid_params(
+                {
+                    "path": path,
+                    "reason": "File modifications are disabled in read-only mode",
+                }
+            )
+        try:
+            file_path = self._resolve_workspace_path(path)
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_path.write_text(content)
+        except PermissionError as exc:
+            raise RequestError.invalid_params(
+                {"path": path, "reason": str(exc)}
+            ) from exc
         if self._recorder:
             self._recorder.add_file_operation("write", path)
         return acp_schema.WriteTextFileResponse()
@@ -389,21 +419,33 @@ class AgentClient:
     ) -> acp_schema.ReadTextFileResponse:
         if limit is not None and limit < 0:
             raise ValueError("limit must be non-negative")
-        file_path = self._project_root / path
         start = max(0, line - 1) if line else 0
         cap = limit if limit is not None else self._max_read_lines
 
         selected: list[str] = []
         total = 0
-        with file_path.open(encoding="utf-8") as f:
-            for idx, raw_line in enumerate(f):
-                if idx < start:
-                    continue
-                total += 1
-                if cap is None or len(selected) < cap:
-                    selected.append(raw_line.removesuffix("\n"))
-                elif limit is not None:
-                    break
+        try:
+            file_path = self._resolve_workspace_path(path)
+        except PermissionError as exc:
+            raise RequestError.invalid_params(
+                {"path": path, "reason": str(exc)}
+            ) from exc
+        try:
+            with file_path.open(encoding="utf-8") as f:
+                for idx, raw_line in enumerate(f):
+                    if idx < start:
+                        continue
+                    total += 1
+                    if cap is None or len(selected) < cap:
+                        selected.append(raw_line.removesuffix("\n"))
+                    elif limit is not None:
+                        break
+        except FileNotFoundError as exc:
+            raise RequestError.resource_not_found(str(file_path)) from exc
+        except PermissionError as exc:
+            raise RequestError.invalid_params(
+                {"path": path, "reason": str(exc)}
+            ) from exc
 
         truncated = (
             limit is None
