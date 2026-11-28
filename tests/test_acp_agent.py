@@ -4,22 +4,30 @@ import asyncio
 from io import StringIO
 import logging
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
+import warnings
 
 from acp import schema as acp_schema
+from acp.connection import StreamDirection, StreamEvent
 from acp.exceptions import RequestError
 import pytest
 from rich.console import Console
 
-from acpterm import output
+from acpterm import (
+    cli as cli_module,
+    output,
+)
 from acpterm.acp_agent import (
     _has_model_config_option,
     _is_method_not_found,
     _supports_fork,
     _supports_load_session,
     _supports_resume,
+    _verbose_stream_observer,
     ACPAgent,
     AgentClient,
 )
@@ -1023,6 +1031,7 @@ class _FakeConnection:
         self.new_session = AsyncMock()
         self.prompt = AsyncMock()
         self.set_config_option = AsyncMock()
+        self.set_session_mode = AsyncMock()
         self.close = AsyncMock()
         self._conn = SimpleNamespace(send_request=AsyncMock())
 
@@ -1092,6 +1101,229 @@ def _select_option(
         name=option_id.title(),
         current_value=current_value,
         options=options or [],
+    )
+
+
+def _capture_agent_console(monkeypatch: pytest.MonkeyPatch) -> StringIO:
+    stream = StringIO()
+    monkeypatch.setattr(
+        "acpterm.acp_agent._console",
+        Console(
+            file=stream,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+    return stream
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_body"),
+    [
+        pytest.param(None, "None", id="none"),
+        pytest.param(["chunk"], '[\n  "chunk"\n]', id="list"),
+        pytest.param("raw", "'raw'", id="str"),
+        pytest.param(42, "42", id="int"),
+    ],
+)
+def test_verbose_stream_observer_handles_non_dict_params(
+    monkeypatch: pytest.MonkeyPatch, params: object, expected_body: str
+) -> None:
+    stream = _capture_agent_console(monkeypatch)
+
+    _verbose_stream_observer(
+        StreamEvent(
+            direction=StreamDirection.INCOMING,
+            message={
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": params,
+            },
+        )
+    )
+
+    text = stream.getvalue()
+    assert "session/update" in text
+    assert expected_body in text
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_body"),
+    [
+        pytest.param(
+            {"id": 1, "result": {}, "params": {"sentinel": "params"}},
+            "{}",
+            id="empty_result",
+        ),
+        pytest.param(
+            {"id": 1, "result": 0, "params": {"sentinel": "params"}},
+            "0",
+            id="zero_result",
+        ),
+        pytest.param(
+            {"id": 1, "result": False, "params": {"sentinel": "params"}},
+            "False",
+            id="false_result",
+        ),
+        pytest.param(
+            {"id": 1, "result": None, "params": {"sentinel": "params"}},
+            "None",
+            id="none_result",
+        ),
+        pytest.param(
+            {"id": 1, "result": [], "params": {"sentinel": "params"}},
+            "[]",
+            id="empty_list_result",
+        ),
+        pytest.param(
+            {"id": 1, "error": {}, "params": {"sentinel": "params"}},
+            "{}",
+            id="empty_error",
+        ),
+    ],
+)
+def test_verbose_stream_observer_preserves_falsy_result_and_error(
+    monkeypatch: pytest.MonkeyPatch,
+    message: dict[str, Any],
+    expected_body: str,
+) -> None:
+    stream = _capture_agent_console(monkeypatch)
+
+    _verbose_stream_observer(
+        StreamEvent(
+            direction=StreamDirection.INCOMING,
+            message={"jsonrpc": "2.0", **message},
+        )
+    )
+
+    text = stream.getvalue()
+    assert expected_body in text
+    assert "sentinel" not in text
+
+
+def _prepare_auto_apply_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[ACPAgent, _FakeConnection, _FakeTransport, StringIO]:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    monkeypatch.setattr(
+        "acpterm.agent_cache.get_config_options",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "acpterm.agent_cache.get_modes",
+        lambda *_args, **_kwargs: None,
+    )
+    transport = _FakeTransport()
+    monkeypatch.setattr(
+        "acpterm.acp_agent.spawn_stdio_transport", lambda *_a, **_k: transport
+    )
+    stream = _capture_agent_console(monkeypatch)
+    agent = ACPAgent(project_root=tmp_path, silent=False)
+    return agent, conn, transport, stream
+
+
+def _fail_auto_apply(conn: _FakeConnection, kind: str, error: BaseException) -> None:
+    if kind == "model":
+        conn._conn.send_request.side_effect = error
+    else:
+        conn.set_session_mode.side_effect = error
+
+
+def _auto_apply_kwargs(kind: str) -> dict[str, str]:
+    return (
+        {"model_override": "gpt-5"} if kind == "model" else {"mode_override": "build"}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "expected_warning"),
+    [
+        pytest.param("model", "Failed to auto-set model 'gpt-5'", id="auto_set_model"),
+        pytest.param("mode", "Failed to auto-set mode 'build'", id="auto_set_mode"),
+    ],
+)
+async def test_start_auto_apply_request_error_warns_and_keeps_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    expected_warning: str,
+) -> None:
+    agent, conn, transport, stream = _prepare_auto_apply_start(monkeypatch, tmp_path)
+    _fail_auto_apply(conn, kind, RequestError(-32000, "auth required"))
+
+    await agent.start(load_existing=False, **_auto_apply_kwargs(kind))
+
+    assert expected_warning in stream.getvalue()
+    assert agent.session_id == "fresh"
+    conn.close.assert_not_awaited()
+    assert transport.exit_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind",
+    [
+        pytest.param("model", id="auto_set_model"),
+        pytest.param("mode", id="auto_set_mode"),
+    ],
+)
+async def test_start_auto_apply_unexpected_error_propagates_and_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    agent, conn, transport, stream = _prepare_auto_apply_start(monkeypatch, tmp_path)
+    _fail_auto_apply(conn, kind, AttributeError("boom"))
+
+    with pytest.raises(AttributeError, match="boom"):
+        await agent.start(load_existing=False, **_auto_apply_kwargs(kind))
+
+    assert "Failed to auto-set" not in stream.getvalue()
+    conn.close.assert_awaited_once_with()
+    assert transport.exit_count == 1
+    assert agent.session_id is None
+    assert agent._conn is None
+    assert agent._transport_ctx is None
+
+
+def test_import_does_not_modify_warning_filters() -> None:
+    code = (
+        "import warnings\n"
+        "before = list(warnings.filters)\n"
+        "import acpterm, acpterm.acp_agent, acpterm.cli\n"
+        "after = list(warnings.filters)\n"
+        "print(after == before)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "True"
+
+
+def test_cli_main_installs_pydantic_warning_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[tuple[Any, ...]] = []
+
+    def fake_app() -> None:
+        captured.extend(warnings.filters)
+
+    monkeypatch.setattr(cli_module, "app", fake_app)
+
+    with warnings.catch_warnings():
+        cli_module.main()
+
+    assert any(
+        action == "ignore"
+        and category is UserWarning
+        and getattr(module, "pattern", module) == "pydantic"
+        for action, _message, category, module, _lineno in captured
     )
 
 

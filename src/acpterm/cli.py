@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 from pathlib import Path
 from typing import Annotated, Any
+import warnings
 
 from acp.exceptions import RequestError
 from rich.console import Console
@@ -1144,4 +1145,7 @@ def prompt(
 
 
 def main() -> None:
+    # Silence Pydantic serialization warnings for experimental ACP extension
+    # fields (e.g. auth) in the CLI without mutating library-wide filters.
+    warnings.filterwarnings("ignore", category=UserWarning, module="pydantic")
     app()

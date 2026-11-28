@@ -7,7 +7,6 @@ from contextlib import AbstractAsyncContextManager
 import logging
 from pathlib import Path
 from typing import Any
-import warnings
 
 from acp import schema as acp_schema
 from acp.client.connection import ClientSideConnection
@@ -40,14 +39,6 @@ from .session_events import (
 )
 from .session_store import get as get_saved_session
 from .transcript import TranscriptRecorder
-
-
-# Suppress serialization UserWarnings emitted by Pydantic for experimental ACP extension fields (e.g. auth)
-warnings.filterwarnings("ignore", category=UserWarning, module="pydantic")
-
-
-if False:  # TYPE_CHECKING
-    from .hooks import HookDefinition
 
 
 PROTOCOL_VERSION = 1
@@ -174,8 +165,8 @@ def _verbose_stream_observer(event: StreamEvent) -> None:
     # Streaming notifications: compact single-line summary, no body dump
     is_notification = method and not has_id
     if is_notification and method == "session/update":
-        params = msg.get("params", {})
-        update = params.get("update", params)
+        params = msg.get("params")
+        update = params.get("update", params) if isinstance(params, dict) else None
         # Raw JSON-RPC notifications use the camelCase wire key before decoding.
         update_type = (
             update.get("sessionUpdate", "?") if isinstance(update, dict) else "?"
@@ -186,7 +177,12 @@ def _verbose_stream_observer(event: StreamEvent) -> None:
             return
 
     _console.print(f"\n[dim]--- {label} ---[/dim]")
-    body = msg.get("result") or msg.get("error") or msg.get("params", {})
+    if "result" in msg:
+        body = msg["result"]
+    elif "error" in msg:
+        body = msg["error"]
+    else:
+        body = msg.get("params", {})
     rendered = (
         json.dumps(body, indent=2) if isinstance(body, (dict, list)) else repr(body)
     )
@@ -838,7 +834,7 @@ class ACPAgent:
                     await self.set_model(model_to_set)
                     if not self._silent:
                         render_session_event(ModelConfigEvent(model=model_to_set))
-                except Exception as e:
+                except RequestError as e:
                     # Do not fail start if setting the model fails (e.g. unsupported option/method)
                     if not self._silent:
                         _console.print(
@@ -881,7 +877,7 @@ class ACPAgent:
                         render_session_event(
                             CurrentModeEvent(current_mode_id=mode_to_set)
                         )
-                except Exception as e:
+                except RequestError as e:
                     # Do not fail start if setting the mode fails (e.g. unsupported option/method)
                     if not self._silent:
                         _console.print(
