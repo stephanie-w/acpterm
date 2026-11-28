@@ -526,7 +526,12 @@ async def test_permission_hook_launch_failure_denies_without_interactive_prompt(
 async def test_permission_hook_undefined_code_denies_without_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Any code outside None/0/2 denies, even if it is not the deny code 1."""
+    """Guard the defensive branch: any code outside None/0/2 denies.
+
+    The real hook runner only returns 0, 1, 2, or None, so this monkeypatched
+    value covers the caller's defensive handling rather than subprocess
+    behaviour; 127/42 and spawn failures are exercised end-to-end above.
+    """
 
     async def undefined(*_args: object, **_kwargs: object) -> int:
         return 7
