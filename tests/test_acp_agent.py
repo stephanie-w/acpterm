@@ -294,6 +294,8 @@ async def test_file_rpc_rejects_traversal_and_escaping_paths(
         assert "escapes workspace root" in data["reason"].lower()
 
     assert outside.read_text() == "secret"
+    # Both `..` traversal cases resolve to <tmp_path.parent>/escape.txt.
+    assert not (tmp_path.parent / "escape.txt").exists()
     assert recorder.file_operations == []
 
 
