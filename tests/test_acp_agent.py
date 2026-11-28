@@ -24,6 +24,7 @@ from acpterm import (
 from acpterm.acp_agent import (
     _has_model_config_option,
     _is_method_not_found,
+    _supports_additional_directories,
     _supports_fork,
     _supports_load_session,
     _supports_resume,
@@ -1066,13 +1067,18 @@ def _init_response(
     resume: acp_schema.SessionResumeCapabilities | dict[str, Any] | None = None,
     fork: acp_schema.SessionForkCapabilities | None = None,
     load_session: bool | None = None,
+    additional_directories: (
+        acp_schema.SessionAdditionalDirectoriesCapabilities | None
+    ) = None,
 ) -> acp_schema.InitializeResponse:
     return acp_schema.InitializeResponse(
         protocol_version=1,
         agent_capabilities=acp_schema.AgentCapabilities(
             load_session=load_session,
             session_capabilities=acp_schema.SessionCapabilities(
-                resume=resume, fork=fork
+                resume=resume,
+                fork=fork,
+                additional_directories=additional_directories,
             ),
         ),
     )
@@ -2680,3 +2686,288 @@ async def test_ext_method_raises_method_not_found() -> None:
     with pytest.raises(RequestError) as exc_info:
         await client.ext_method("_custom/method", {})
     assert exc_info.value.code == -32601
+
+
+def test_supports_additional_directories_reads_session_capabilities() -> None:
+    assert _supports_additional_directories(None) is False
+    assert (
+        _supports_additional_directories(
+            cast(Any, SimpleNamespace(agent_capabilities=None))
+        )
+        is False
+    )
+    assert (
+        _supports_additional_directories(
+            cast(
+                Any,
+                SimpleNamespace(
+                    agent_capabilities=SimpleNamespace(session_capabilities=None)
+                ),
+            )
+        )
+        is False
+    )
+    assert _supports_additional_directories(_init_response()) is False
+    assert (
+        _supports_additional_directories(
+            _init_response(
+                additional_directories=acp_schema.SessionAdditionalDirectoriesCapabilities()
+            )
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_forwards_resolved_deduplicated_additional_directories_to_new_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        additional_directories=acp_schema.SessionAdditionalDirectoriesCapabilities()
+    )
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    docs = tmp_path / "docs"
+    tests = tmp_path / "tests"
+    docs.mkdir()
+    tests.mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=True,
+        additional_directories=[Path("docs"), Path("./docs"), Path("tests")],
+    )
+    await agent.start(load_existing=False)
+
+    conn.new_session.assert_awaited_once_with(
+        cwd=str(tmp_path.absolute()),
+        mcp_servers=[],
+        additional_directories=[str(docs.resolve()), str(tests.resolve())],
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_omits_additional_directories_when_not_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        additional_directories=acp_schema.SessionAdditionalDirectoriesCapabilities()
+    )
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+    await agent.start(load_existing=False)
+
+    assert conn.new_session.await_args is not None
+    assert "additional_directories" not in conn.new_session.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_start_forwards_additional_directories_to_fork_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        fork=acp_schema.SessionForkCapabilities(),
+        additional_directories=acp_schema.SessionAdditionalDirectoriesCapabilities(),
+    )
+    conn.fork_session.return_value = _fork_response()
+    _install_start_harness(monkeypatch, conn)
+    docs = tmp_path / "docs"
+    docs.mkdir()
+
+    agent = ACPAgent(project_root=tmp_path, silent=True, additional_directories=[docs])
+    await agent.start(fork_from="src-1")
+
+    conn.fork_session.assert_awaited_once_with(
+        session_id="src-1",
+        cwd=str(tmp_path.absolute()),
+        additional_directories=[str(docs.resolve())],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("restore_method", "capability_kwargs"),
+    [
+        pytest.param(
+            "resume_session",
+            {"resume": acp_schema.SessionResumeCapabilities()},
+            id="resume",
+        ),
+        pytest.param("load_session", {"load_session": True}, id="load"),
+    ],
+)
+async def test_start_forwards_additional_directories_to_restored_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restore_method: str,
+    capability_kwargs: dict[str, Any],
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        additional_directories=acp_schema.SessionAdditionalDirectoriesCapabilities(),
+        **capability_kwargs,
+    )
+    restore = getattr(conn, restore_method)
+    restore.return_value = _session_response("saved-session")
+    _install_start_harness(monkeypatch, conn)
+    docs = tmp_path / "docs"
+    docs.mkdir()
+
+    agent = ACPAgent(project_root=tmp_path, silent=True, additional_directories=[docs])
+    await agent.start(target="saved-session")
+
+    restore.assert_awaited_once_with(
+        session_id="saved-session",
+        cwd=str(tmp_path.absolute()),
+        additional_directories=[str(docs.resolve())],
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_forwards_additional_directories_after_stale_resume_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        resume=acp_schema.SessionResumeCapabilities(),
+        additional_directories=acp_schema.SessionAdditionalDirectoriesCapabilities(),
+    )
+    conn.resume_session.side_effect = RequestError.method_not_found("session/resume")
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    monkeypatch.setattr("acpterm.session_store.remove", lambda *_args: None)
+    docs = tmp_path / "docs"
+    docs.mkdir()
+
+    agent = ACPAgent(project_root=tmp_path, silent=True, additional_directories=[docs])
+    await agent.start(target="saved-session")
+
+    conn.new_session.assert_awaited_once_with(
+        cwd=str(tmp_path.absolute()),
+        mcp_servers=[],
+        additional_directories=[str(docs.resolve())],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("silent", [True, False], ids=["silent", "verbose"])
+async def test_unsupported_additional_directories_warns_and_omits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    silent: bool,
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    stream = _capture_agent_console(monkeypatch)
+    docs = tmp_path / "docs"
+    docs.mkdir()
+
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=silent,
+        additional_directories=[docs],
+    )
+    with caplog.at_level(logging.WARNING, logger="acpterm.acp_agent"):
+        await agent.start(load_existing=False)
+
+    conn.new_session.assert_awaited_once_with(
+        cwd=str(tmp_path.absolute()), mcp_servers=[]
+    )
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+    assert any("additionalDirectories" in message for message in warnings)
+    if not silent:
+        assert "additionalDirectories" in stream.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_read_text_file_allows_configured_additional_directories(
+    tmp_path: Path,
+) -> None:
+    project_root = tmp_path / "repo"
+    shared = tmp_path / "shared"
+    project_root.mkdir()
+    shared.mkdir()
+    (shared / "spec.md").write_text("shared spec")
+    client = AgentClient(project_root=project_root, additional_directories=[shared])
+
+    resp = await client.read_text_file(
+        session_id="session", path=str(shared / "spec.md")
+    )
+
+    assert resp.content == "shared spec"
+
+
+@pytest.mark.asyncio
+async def test_read_text_file_rejects_path_outside_project_and_additional_dirs(
+    tmp_path: Path,
+) -> None:
+    project_root = tmp_path / "repo"
+    shared = tmp_path / "shared"
+    outside = tmp_path / "outside"
+    project_root.mkdir()
+    shared.mkdir()
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret")
+    client = AgentClient(project_root=project_root, additional_directories=[shared])
+
+    with pytest.raises(RequestError) as info:
+        await client.read_text_file(
+            session_id="session", path=str(outside / "secret.txt")
+        )
+
+    assert info.value.code == -32602
+    assert _error_data(info.value)["path"] == str(outside / "secret.txt")
+
+
+@pytest.mark.asyncio
+async def test_read_text_file_rejects_symlink_escaping_additional_directories(
+    tmp_path: Path,
+) -> None:
+    project_root = tmp_path / "repo"
+    shared = tmp_path / "shared"
+    outside = tmp_path / "outside.txt"
+    project_root.mkdir()
+    shared.mkdir()
+    outside.write_text("secret")
+    (shared / "link.txt").symlink_to(outside)
+    client = AgentClient(project_root=project_root, additional_directories=[shared])
+
+    with pytest.raises(RequestError) as info:
+        await client.read_text_file(session_id="session", path=str(shared / "link.txt"))
+
+    assert info.value.code == -32602
+    assert outside.read_text() == "secret"
+
+
+@pytest.mark.asyncio
+async def test_write_text_file_rejects_configured_additional_directories(
+    tmp_path: Path,
+) -> None:
+    project_root = tmp_path / "repo"
+    shared = tmp_path / "shared"
+    project_root.mkdir()
+    shared.mkdir()
+    client = AgentClient(project_root=project_root, additional_directories=[shared])
+
+    with pytest.raises(RequestError) as info:
+        await client.write_text_file(
+            session_id="session",
+            path=str(shared / "written.txt"),
+            content="nope",
+        )
+
+    assert info.value.code == -32602
+    assert not (shared / "written.txt").exists()

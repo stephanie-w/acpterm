@@ -168,6 +168,17 @@ def callback(
             resolve_path=True,
         ),
     ] = None,
+    add_dir: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--add-dir",
+            help="Additional workspace directory the agent may read (repeatable)",
+            exists=True,
+            file_okay=False,
+            dir_okay=True,
+            resolve_path=True,
+        ),
+    ] = None,
     read_only: Annotated[
         bool,
         typer.Option(
@@ -194,6 +205,9 @@ def callback(
     ] = None,
 ) -> None:
     project_root = cwd.resolve() if cwd is not None else Path.cwd()
+    additional_directories = (
+        list(dict.fromkeys(add_dir)) if add_dir is not None else None
+    )
     resolved_agent = _resolve_agent(agent)
     resolved_session = session
     if resume and resolved_agent:
@@ -212,6 +226,7 @@ def callback(
     ctx.obj["session_name"] = resolved_session or "default"
     ctx.obj["resume"] = resume
     ctx.obj["cwd"] = project_root
+    ctx.obj["additional_directories"] = additional_directories
     ctx.obj["auto_yes"] = auto_yes
     ctx.obj["verbose"] = verbose
     ctx.obj["read_only"] = read_only
@@ -257,6 +272,7 @@ async def _run_prompt(
     chain_prompt: str | None = None,
     on_permission: str | None = None,
     project_root: Path | None = None,
+    additional_directories: list[Path] | None = None,
 ) -> None:
     from .config import Config
     from .hooks import HookDefinition, HookEvent, run_hooks
@@ -286,6 +302,7 @@ async def _run_prompt(
         read_only=read_only,
         transcript_recorder=recorder,
         permission_hooks=permission_hooks,
+        additional_directories=additional_directories,
     )
     try:
         try:
@@ -518,6 +535,7 @@ async def _set_model_on_agent(
     session_name: str,
     model_id: str,
     verbose: bool = False,
+    additional_directories: list[Path] | None = None,
 ) -> bool | None:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
@@ -532,6 +550,7 @@ async def _set_model_on_agent(
         session_name=session_name,
         verbose=verbose,
         silent=True,
+        additional_directories=additional_directories,
     )
     try:
         await agent_obj.start(target=session_id, load_existing=True)
@@ -570,7 +589,12 @@ def set_model(
     async def run() -> None:
         nonlocal success
         success = await _set_model_on_agent(
-            agent_binary, cwd, session_name, model_id, verbose
+            agent_binary,
+            cwd,
+            session_name,
+            model_id,
+            verbose,
+            additional_directories=ctx.obj.get("additional_directories"),
         )
 
     _run_async(run())
@@ -650,6 +674,7 @@ async def _set_mode_on_agent(
     session_name: str,
     mode_id: str,
     verbose: bool = False,
+    additional_directories: list[Path] | None = None,
 ) -> bool | None:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
@@ -664,6 +689,7 @@ async def _set_mode_on_agent(
         session_name=session_name,
         verbose=verbose,
         silent=True,
+        additional_directories=additional_directories,
     )
     try:
         await agent_obj.start(target=session_id, load_existing=True)
@@ -702,7 +728,12 @@ def set_mode(
     async def run() -> None:
         nonlocal success
         success = await _set_mode_on_agent(
-            agent_binary, cwd, session_name, mode_id, verbose
+            agent_binary,
+            cwd,
+            session_name,
+            mode_id,
+            verbose,
+            additional_directories=ctx.obj.get("additional_directories"),
         )
 
     _run_async(run())
@@ -907,6 +938,7 @@ async def _close_session_on_agent(
     cwd: str,
     session_name: str,
     verbose: bool = False,
+    additional_directories: list[Path] | None = None,
 ) -> bool:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
@@ -919,6 +951,7 @@ async def _close_session_on_agent(
             session_name=session_name,
             verbose=verbose,
             silent=True,
+            additional_directories=additional_directories,
         )
         try:
             with contextlib.suppress(Exception):
@@ -948,7 +981,11 @@ def close_session(
     async def run() -> None:
         nonlocal removed
         removed = await _close_session_on_agent(
-            agent_binary, cwd, session_name, verbose
+            agent_binary,
+            cwd,
+            session_name,
+            verbose,
+            additional_directories=ctx.obj.get("additional_directories"),
         )
 
     _run_async(run())
@@ -1140,6 +1177,7 @@ def prompt(
             chain_prompt=chain_prompt,
             on_permission=on_permission,
             project_root=ctx.obj["cwd"],
+            additional_directories=ctx.obj.get("additional_directories"),
         )
     )
 

@@ -55,12 +55,21 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 |------|-------------|
 | `-a, --agent <name>` | ACP agent binary to spawn (falls back to `default_agent` in config) |
 | `-C, --cwd <path>` | Working directory for the agent and session lookup (default: current directory) |
+| `--add-dir <path>` | Additional workspace directory the agent may read; repeat the flag for multiple roots |
 | `-s, --session <name>` | Session name for `prompt` (default: `default`) |
 | `-r, --resume` | Resume the most recently used session for this project |
 | `-m, --model <id>` | Override or set the active model for the session |
 | `--mode <id>` | Override or set the active mode for the session |
 | `-y, --yes` | Auto-approve all permission requests without prompting |
 | `--read-only` | Run the agent in read-only mode (disables file modifications) |
+
+Pass `--add-dir` repeatedly to expose directories outside `--cwd` without changing
+the session working directory. Reads are allowed from every added root, while
+writes stay confined to `--cwd`:
+
+```bash
+acpterm -a opencode -C . --add-dir ../shared-specs --add-dir docs prompt "list the specs"
+```
 
 ### Commands
 
