@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -12,6 +14,8 @@ from rich.console import Console
 
 
 _console = Console(highlight=False)
+
+_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 
 
 class HookDefinition(BaseModel):
@@ -67,6 +71,25 @@ def _eval_condition(condition: str, context: dict[str, Any]) -> bool:
     return bool(context.get(cond))
 
 
+def _expand_chain_prompt(template: str, variables: Mapping[str, str]) -> str:
+    """Expand known ``{placeholder}`` tokens without touching other braces.
+
+    A single regex pass keeps literal braces (JSON, code, f-strings) and
+    unknown placeholders intact, and prevents substituted values from being
+    expanded again.
+
+    Args:
+        template: The configured ``chain_prompt`` text.
+        variables: Mapping of placeholder name to replacement value.
+
+    Returns:
+        str: The template with supported placeholders substituted.
+    """
+    return _PLACEHOLDER_RE.sub(
+        lambda match: variables.get(match.group(1), match.group(0)), template
+    )
+
+
 async def run_hooks(
     event: HookEvent,
     hooks: list[HookDefinition],
@@ -102,6 +125,18 @@ async def run_hooks(
         f"{event.duration_seconds:.2f}" if event.duration_seconds is not None else ""
     )
     env["ACPTERM_CWD"] = str(event.cwd.absolute())
+
+    prompt_variables = {
+        "event": env["ACPTERM_EVENT"],
+        "session_id": env["ACPTERM_SESSION_ID"],
+        "agent": env["ACPTERM_AGENT"],
+        "stop_reason": env["ACPTERM_STOP_REASON"],
+        "transcript_path": env["ACPTERM_TRANSCRIPT"],
+        "transcript": env["ACPTERM_TRANSCRIPT"],
+        "prompt": env["ACPTERM_PROMPT"],
+        "duration": env["ACPTERM_DURATION_SECONDS"],
+        "cwd": env["ACPTERM_CWD"],
+    }
 
     context = {
         "event": event.event_type,
@@ -155,14 +190,9 @@ async def run_hooks(
                 )
 
         if hook.chain_prompt:
-            # Expand simple variables in chained prompt
-            prompt_str = hook.chain_prompt.format(
-                transcript_path=env["ACPTERM_TRANSCRIPT"],
-                stop_reason=env["ACPTERM_STOP_REASON"],
-                session_id=env["ACPTERM_SESSION_ID"],
-                agent=env["ACPTERM_AGENT"],
+            chained_prompts.append(
+                _expand_chain_prompt(hook.chain_prompt, prompt_variables)
             )
-            chained_prompts.append(prompt_str)
 
     return chained_prompts
 

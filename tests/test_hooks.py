@@ -8,7 +8,31 @@ from typing import Any
 
 import pytest
 
-from acpterm.hooks import HookDefinition, HookEvent, run_permission_hook
+from acpterm.hooks import HookDefinition, HookEvent, run_hooks, run_permission_hook
+
+
+def _chain_event(cwd: Path, **overrides: Any) -> HookEvent:
+    fields: dict[str, Any] = {
+        "event_type": "turn_end",
+        "session_id": "sess-1",
+        "agent_name": "opencode",
+        "stop_reason": "end_turn",
+        "transcript_path": cwd / "transcript.md",
+        "prompt_text": "fix the tests",
+        "duration_seconds": 1.234,
+        "cwd": cwd,
+    }
+    fields.update(overrides)
+    return HookEvent(**fields)
+
+
+async def _expand(cwd: Path, template: str, **overrides: Any) -> str:
+    hooks = [HookDefinition(name="chain", on="turn_end", chain_prompt=template)]
+
+    prompts = await run_hooks(_chain_event(cwd, **overrides), hooks)
+
+    assert len(prompts) == 1
+    return prompts[0]
 
 
 def _permission_event(cwd: Path) -> HookEvent:
@@ -104,3 +128,104 @@ async def test_defined_exit_codes_keep_their_meaning(
     )
 
     assert result == expected
+
+
+@pytest.mark.asyncio
+async def test_chain_prompt_expands_supported_placeholders(tmp_path: Path) -> None:
+    """Every documented placeholder resolves to its turn-context value."""
+    transcript = (tmp_path / "transcript.md").absolute()
+    template = (
+        "{event}|{session_id}|{agent}|{stop_reason}|{transcript_path}|"
+        "{transcript}|{prompt}|{duration}|{cwd}"
+    )
+
+    result = await _expand(tmp_path, template)
+
+    assert result == (
+        f"turn_end|sess-1|opencode|end_turn|{transcript}|{transcript}|"
+        f"fix the tests|1.23|{tmp_path.absolute()}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_chain_prompt_substitutes_empty_string_for_none_fields(
+    tmp_path: Path,
+) -> None:
+    """Unset optional turn fields expand to an empty string."""
+    template = (
+        "{session_id}|{stop_reason}|{transcript_path}|{transcript}|{prompt}|{duration}"
+    )
+
+    result = await _expand(
+        tmp_path,
+        template,
+        session_id=None,
+        stop_reason=None,
+        transcript_path=None,
+        prompt_text=None,
+        duration_seconds=None,
+    )
+
+    assert result == "|||||"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "template",
+    [
+        '{"a": 1}',
+        '{"ok": true, "count": 1}',
+        "def f(): return {1, 2}",
+        'f"{val}"',
+        "{}",
+        "{0}",
+        "stray { brace",
+        "stray } brace",
+        "{duration:.1f}",
+        "{agent.name}",
+        "{agent[0]}",
+    ],
+)
+async def test_chain_prompt_preserves_literal_braces(
+    template: str, tmp_path: Path
+) -> None:
+    """Literal braces never raise and are left exactly as written."""
+    assert await _expand(tmp_path, template) == template
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        ("{unknown}", "{unknown}"),
+        ("{exit_code}", "{exit_code}"),
+        ("{agent} {unknown}", "opencode {unknown}"),
+    ],
+)
+async def test_chain_prompt_preserves_unknown_placeholders(
+    template: str, expected: str, tmp_path: Path
+) -> None:
+    """Unknown placeholders stay verbatim instead of raising KeyError."""
+    assert await _expand(tmp_path, template) == expected
+
+
+@pytest.mark.asyncio
+async def test_chain_prompt_expansion_is_single_pass(tmp_path: Path) -> None:
+    """Placeholder-like text inside a substituted value is not expanded again."""
+    result = await _expand(
+        tmp_path, "Prompt={prompt}", prompt_text="check {agent} and {cwd}"
+    )
+
+    assert result == "Prompt=check {agent} and {cwd}"
+
+
+@pytest.mark.asyncio
+async def test_chain_prompt_mixes_placeholders_with_literal_json(
+    tmp_path: Path,
+) -> None:
+    """Placeholders inside a JSON template expand without disturbing the braces."""
+    template = 'Agent {agent} finished ({stop_reason}). Return JSON: {"ok": true}'
+
+    result = await _expand(tmp_path, template)
+
+    assert result == 'Agent opencode finished (end_turn). Return JSON: {"ok": true}'

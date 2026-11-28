@@ -242,7 +242,25 @@ When a hook script runs, `acpterm` populates turn context as environment variabl
 | `ACPTERM_PERMISSION_PATH` | Path of file/resource affected by permission request |
 | `ACPTERM_CWD` | Absolute path to project working directory |
 
-### 3. Global Configuration
+### 3. Chain Prompt Placeholders
+
+`--chain-prompt` and the `chain_prompt` config field support the following placeholders, expanded once from the completed turn:
+
+| Placeholder | Value |
+| :--- | :--- |
+| `{event}` | Event trigger type (`turn_end`, `tool_call`) |
+| `{session_id}` | Active session ID |
+| `{agent}` | Agent binary name (`opencode`, `kiro`, etc.) |
+| `{stop_reason}` | Turn stop reason (`end_turn`, `max_tokens`, `refusal`) |
+| `{transcript_path}` | Absolute path to the exported Markdown transcript |
+| `{transcript}` | Alias for `{transcript_path}` |
+| `{prompt}` | Original prompt text sent in the turn |
+| `{duration}` | Turn execution time in seconds, formatted to two decimals |
+| `{cwd}` | Absolute path to the project working directory |
+
+Optional values that are unset expand to an empty string. Expansion is a single pass: literal braces (JSON objects, code snippets, Python f-strings, `{}`, `{0}`, or stray `{` / `}`) and unknown placeholders such as `{exit_code}` are preserved verbatim instead of raising an error.
+
+### 4. Global Configuration
 
 Define permanent default hooks in `~/.acpterm/config.json`:
 

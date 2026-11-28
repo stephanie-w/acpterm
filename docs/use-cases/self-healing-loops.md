@@ -19,7 +19,7 @@ When an agent completes a turn:
 ```bash
 acpterm -a opencode prompt -E "Refactor src/auth.py to use modern async/await patterns" \
   -k "uv run pytest tests/test_auth.py" \
-  --chain-prompt "The test suite run completed with exit code {exit_code}. If any tests failed, analyze the failure and update the implementation to fix it."
+  --chain-prompt "The test suite has finished. If any tests failed, analyze the failure and update the implementation to fix it."
 ```
 
 ---
