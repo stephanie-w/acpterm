@@ -458,46 +458,19 @@ async def test_read_only_does_not_run_permission_hooks_for_mutating_kinds(
 
 
 @pytest.mark.asyncio
-async def test_permission_hook_chain_survives_unexpected_exit_and_approves(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("exit_code", [127, 42])
+async def test_permission_hook_failure_denies_and_records_denied(
+    exit_code: int, tmp_path: Path
 ) -> None:
-    """An earlier broken hook cannot prevent a later hook from approving."""
-
-    def fail_prompt(*_args: object, **_kwargs: object) -> bool:
-        raise AssertionError("interactive prompt must not run after hook approval")
-
-    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fail_prompt)
-    client = AgentClient(
-        silent=False,
-        permission_hooks=[
-            HookDefinition(name="broken", on="permission", run="exit 127"),
-            HookDefinition(name="approve", on="permission", run="exit 0"),
-        ],
-        project_root=tmp_path,
-    )
-
-    resp = await client.request_permission(
-        session_id="s1",
-        tool_call=_make_tool_call("edit"),
-        options=[_make_option("allow")],
-    )
-
-    assert resp.outcome.outcome == "selected"
-    assert resp.outcome.option_id == "allow"
-
-
-@pytest.mark.asyncio
-async def test_permission_hook_chain_survives_unexpected_exit_and_denies(
-    tmp_path: Path,
-) -> None:
-    """An earlier broken hook cannot prevent a later hook from denying."""
+    """An unexpected hook exit denies even when --yes/silent would auto-approve."""
     recorder = TranscriptRecorder("prompt")
     client = AgentClient(
         silent=True,
+        auto_approve=True,
         recorder=recorder,
         permission_hooks=[
-            HookDefinition(name="broken", on="permission", run="exit 127"),
-            HookDefinition(name="deny", on="permission", run="exit 1"),
+            HookDefinition(name="broken", on="permission", run=f"exit {exit_code}"),
+            HookDefinition(name="approve", on="permission", run="exit 0"),
         ],
         project_root=tmp_path,
     )
@@ -510,6 +483,107 @@ async def test_permission_hook_chain_survives_unexpected_exit_and_denies(
 
     assert resp.outcome.outcome == "cancelled"
     assert recorder.permissions[-1]["outcome"] == "denied"
+
+
+@pytest.mark.asyncio
+async def test_permission_hook_launch_failure_denies_without_interactive_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hook that cannot be spawned denies instead of reaching Confirm.ask."""
+    real_create = asyncio.create_subprocess_shell
+
+    async def flaky_create(command: str, **kwargs: Any) -> Any:
+        if command == "cannot-launch":
+            raise OSError(command)
+        return await real_create(command, **kwargs)
+
+    def fail_prompt(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("interactive prompt must not run after hook failure")
+
+    monkeypatch.setattr("acpterm.hooks.asyncio.create_subprocess_shell", flaky_create)
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fail_prompt)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        silent=False,
+        recorder=recorder,
+        permission_hooks=[
+            HookDefinition(name="broken", on="permission", run="cannot-launch")
+        ],
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit"),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "cancelled"
+    assert recorder.permissions[-1]["outcome"] == "denied"
+
+
+@pytest.mark.asyncio
+async def test_permission_hook_undefined_code_denies_without_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any code outside None/0/2 denies, even if it is not the deny code 1."""
+
+    async def undefined(*_args: object, **_kwargs: object) -> int:
+        return 7
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", undefined)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        silent=True,
+        auto_approve=True,
+        recorder=recorder,
+        permission_hooks=[HookDefinition(name="broken", on="permission")],
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit"),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "cancelled"
+    assert recorder.permissions[-1]["outcome"] == "denied"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "permission_hooks",
+    [
+        pytest.param(
+            [HookDefinition(name="fallback", on="permission", run="exit 2")],
+            id="exit-2",
+        ),
+        pytest.param(
+            [HookDefinition(name="turn", on="turn_end", run="exit 1")],
+            id="no-matching-hook",
+        ),
+    ],
+)
+async def test_permission_hook_fallback_still_reaches_auto_approval(
+    permission_hooks: list[HookDefinition], tmp_path: Path
+) -> None:
+    """Explicit fallback and unmatched hooks keep their --yes/silent path."""
+    client = AgentClient(
+        silent=True,
+        auto_approve=True,
+        permission_hooks=permission_hooks,
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit"),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "allow"
 
 
 @pytest.mark.asyncio

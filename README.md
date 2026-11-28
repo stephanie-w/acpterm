@@ -219,6 +219,7 @@ acpterm -a opencode prompt -E "refactor code" -p "python3 scripts/permission_pol
 * **Exit Code 0**: Auto-Approve (Allowed)
 * **Exit Code 1**: Auto-Deny (Cancelled)
 * **Exit Code 2**: Fallback (Interactive terminal prompt)
+* **Any Other Exit Code or Execution Error**: Fail-closed (Auto-Deny) — a hook that crashes, cannot be launched, or exits unexpectedly never falls through to `--yes`, silent auto-approval, or an interactive prompt.
 
 Combine transcript export with performance monitoring:
 

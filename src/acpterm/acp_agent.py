@@ -346,7 +346,9 @@ class AgentClient:
             )
             if hook_code == 0:
                 return self._permission_response(title, kind_str, options)
-            if hook_code == 1:
+            # A broken hook now returns 1 too, so anything but an explicit
+            # fallback must deny rather than silently reach --yes or the prompt.
+            if hook_code not in (None, 2):
                 if self._recorder:
                     self._recorder.add_permission(title, kind_str, "denied")
                 return acp_schema.RequestPermissionResponse(
