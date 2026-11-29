@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 import warnings
 
 from acp.exceptions import RequestError
@@ -939,11 +939,12 @@ async def _close_session_on_agent(
     session_name: str,
     verbose: bool = False,
     additional_directories: list[Path] | None = None,
-) -> bool:
+) -> Literal["closed", "stale", "missing"]:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
-        return False
+        return "missing"
     session_id = entry.get("session_id")
+    closed_on_agent = False
     if session_id:
         agent_obj = ACPAgent(
             project_root=Path(cwd),
@@ -955,12 +956,20 @@ async def _close_session_on_agent(
         )
         try:
             with contextlib.suppress(Exception):
-                await agent_obj.start(target=session_id, load_existing=True)
-                await agent_obj.close_session()
+                # Never let close spawn a replacement session; the entry may
+                # already be dead on the agent side.
+                await agent_obj.start(
+                    target=session_id,
+                    load_existing=True,
+                    create_if_missing=False,
+                )
+                if agent_obj.session_id is not None:
+                    await agent_obj.close_session()
+                    closed_on_agent = True
         finally:
             await agent_obj.stop()
     session_store.remove(agent_binary, cwd, session_name)
-    return True
+    return "closed" if closed_on_agent else "stale"
 
 
 @sessions_app.command(name="close")
@@ -976,11 +985,11 @@ def close_session(
     cwd = str(ctx.obj["cwd"].absolute())
     verbose = ctx.obj.get("verbose", False)
 
-    removed = False
+    status: Literal["closed", "stale", "missing"] = "missing"
 
     async def run() -> None:
-        nonlocal removed
-        removed = await _close_session_on_agent(
+        nonlocal status
+        status = await _close_session_on_agent(
             agent_binary,
             cwd,
             session_name,
@@ -990,8 +999,10 @@ def close_session(
 
     _run_async(run())
 
-    if removed:
+    if status == "closed":
         typer.echo(f"Session '{session_name}' closed and removed.")
+    elif status == "stale":
+        typer.echo(f"Session '{session_name}' stale entry removed.")
     else:
         typer.echo(f"Session '{session_name}' not found for {agent_binary} in {cwd}")
         raise typer.Exit(code=1)

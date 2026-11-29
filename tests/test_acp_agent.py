@@ -1240,7 +1240,7 @@ def _fail_auto_apply(conn: _FakeConnection, kind: str, error: BaseException) -> 
         conn.set_session_mode.side_effect = error
 
 
-def _auto_apply_kwargs(kind: str) -> dict[str, str]:
+def _auto_apply_kwargs(kind: str) -> dict[str, Any]:
     return (
         {"model_override": "gpt-5"} if kind == "model" else {"mode_override": "build"}
     )
@@ -1705,6 +1705,129 @@ async def test_start_propagates_non_request_error_from_resume(
     assert removed == []
     assert transport.exit_count == 1
     assert agent._conn is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "capabilities",
+    [
+        {"resume": acp_schema.SessionResumeCapabilities()},
+        {"load_session": True},
+    ],
+    ids=["resume", "load"],
+)
+async def test_start_create_if_missing_false_leaves_dead_session_unset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capabilities: dict[str, Any],
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(**capabilities)
+    restore_method = "resume_session" if "resume" in capabilities else "load_session"
+    getattr(conn, restore_method).side_effect = RequestError(
+        -32602, "session not found"
+    )
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    removed: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        "acpterm.session_store.remove", lambda *args: removed.append(args)
+    )
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+    with caplog.at_level(logging.DEBUG, logger="acpterm.acp_agent"):
+        await agent.start(
+            target="dead-session", load_existing=True, create_if_missing=False
+        )
+
+    assert agent.session_id is None
+    conn.new_session.assert_not_awaited()
+    assert removed == []
+    assert _agent_warnings(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_start_create_if_missing_false_without_restore_support(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    removed: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        "acpterm.session_store.remove", lambda *args: removed.append(args)
+    )
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+    with caplog.at_level(logging.DEBUG, logger="acpterm.acp_agent"):
+        await agent.start(
+            target="saved-session", load_existing=True, create_if_missing=False
+        )
+
+    assert agent.session_id is None
+    conn.resume_session.assert_not_awaited()
+    conn.load_session.assert_not_awaited()
+    conn.new_session.assert_not_awaited()
+    assert removed == []
+    assert _agent_warnings(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_start_create_if_missing_false_without_target_skips_new_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    _install_start_harness(monkeypatch, conn)
+    monkeypatch.setattr("acpterm.acp_agent.get_saved_session", lambda *_args: None)
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+    await agent.start(load_existing=True, create_if_missing=False)
+
+    assert agent.session_id is None
+    conn.resume_session.assert_not_awaited()
+    conn.load_session.assert_not_awaited()
+    conn.new_session.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_start_create_if_missing_false_propagates_transport_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        resume=acp_schema.SessionResumeCapabilities()
+    )
+    conn.resume_session.side_effect = RuntimeError("transport broke")
+    _install_start_harness(monkeypatch, conn)
+    transport = _FakeTransport()
+    monkeypatch.setattr(
+        "acpterm.acp_agent.spawn_stdio_transport", lambda *_a, **_k: transport
+    )
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    with pytest.raises(RuntimeError, match="transport broke"):
+        await agent.start(
+            target="saved-session", load_existing=True, create_if_missing=False
+        )
+
+    conn.new_session.assert_not_awaited()
+    assert transport.exit_count == 1
+    assert agent._conn is None
+    assert agent.session_id is None
+
+
+def _agent_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.WARNING and record.name == "acpterm.acp_agent"
+    ]
 
 
 def _fork_response(

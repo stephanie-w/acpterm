@@ -630,6 +630,7 @@ class ACPAgent:
         target: str | None = None,
         *,
         load_existing: bool = True,
+        create_if_missing: bool = True,
         fork_from: str | None = None,
         model_override: str | None = None,
         mode_override: str | None = None,
@@ -690,6 +691,7 @@ class ACPAgent:
                 capabilities,
                 target=target,
                 load_existing=load_existing,
+                create_if_missing=create_if_missing,
                 fork_from=fork_from,
                 model_override=model_override,
                 mode_override=mode_override,
@@ -707,11 +709,16 @@ class ACPAgent:
         *,
         target: str | None,
         load_existing: bool,
+        create_if_missing: bool,
         fork_from: str | None,
         model_override: str | None,
         mode_override: str | None,
     ) -> None:
         """Initialize the spawned connection and establish the session.
+
+        When ``create_if_missing`` is ``False`` and no existing session can be
+        restored, the session id stays ``None`` instead of creating a new
+        session, so callers can operate on existing sessions only.
 
         Any exception propagates to :meth:`start`, which tears down the
         subprocess and transport exactly once.
@@ -780,6 +787,16 @@ class ACPAgent:
                     restore = None
 
                 if restore is None:
+                    if not create_if_missing:
+                        # Callers that only want to act on an existing session
+                        # (e.g. `sessions close`) must not spawn a replacement.
+                        logger.debug(
+                            "Agent '%s' cannot restore session '%s'; not creating a new session",
+                            self.agent_binary,
+                            target,
+                        )
+                        self._session_id = None
+                        return
                     # The agent cannot restore saved sessions, so forget the stale
                     # entry instead of calling an unsupported optional method.
                     from . import session_store
@@ -798,6 +815,15 @@ class ACPAgent:
                             )
                         self._session_id = target
                     except RequestError as e:
+                        if not create_if_missing:
+                            logger.debug(
+                                "Could not %s session '%s' (%s); not creating a new session",
+                                restore,
+                                target,
+                                e,
+                            )
+                            self._session_id = None
+                            return
                         logger.warning(
                             "Could not %s session '%s' (%s); starting a new session",
                             restore,
@@ -813,6 +839,9 @@ class ACPAgent:
                         stale_session = True
 
             if session_resp is None:
+                if not create_if_missing:
+                    self._session_id = None
+                    return
                 session_resp = await self._conn.new_session(
                     cwd=cwd, mcp_servers=[], **additional_kwargs
                 )
