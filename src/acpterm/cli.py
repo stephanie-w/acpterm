@@ -382,6 +382,8 @@ async def _run_prompt(
             _console.print(f"[red]Failed to send cancel notification: {e}[/red]")
         raise typer.Exit(code=130) from None
     finally:
+        if not persist and agent.session_id is not None:
+            await agent.delete_session()
         await agent.stop()
 
 
@@ -939,12 +941,14 @@ async def _close_session_on_agent(
     session_name: str,
     verbose: bool = False,
     additional_directories: list[Path] | None = None,
-) -> Literal["closed", "stale", "missing"]:
+    delete: bool = False,
+) -> Literal["deleted", "closed", "stale", "missing"]:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
         return "missing"
     session_id = entry.get("session_id")
     closed_on_agent = False
+    deleted_on_agent = False
     if session_id:
         agent_obj = ACPAgent(
             project_root=Path(cwd),
@@ -966,9 +970,15 @@ async def _close_session_on_agent(
                 if agent_obj.session_id is not None:
                     await agent_obj.close_session()
                     closed_on_agent = True
+            if delete:
+                # session/delete only needs the stored id, so it can still
+                # clean up when the agent cannot restore the session.
+                deleted_on_agent = await agent_obj.delete_session(session_id)
         finally:
             await agent_obj.stop()
     session_store.remove(agent_binary, cwd, session_name)
+    if deleted_on_agent:
+        return "deleted"
     return "closed" if closed_on_agent else "stale"
 
 
@@ -978,6 +988,13 @@ def close_session(
     name: Annotated[
         str | None, typer.Argument(help="Session name (defaults to current)")
     ] = None,
+    delete: Annotated[
+        bool,
+        typer.Option(
+            "--delete",
+            help="Also delete the session on the agent if supported",
+        ),
+    ] = False,
 ) -> None:
     """Close a session (notifies the agent and removes local metadata)."""
     agent_binary = _require_agent(ctx)
@@ -985,7 +1002,7 @@ def close_session(
     cwd = str(ctx.obj["cwd"].absolute())
     verbose = ctx.obj.get("verbose", False)
 
-    status: Literal["closed", "stale", "missing"] = "missing"
+    status: Literal["deleted", "closed", "stale", "missing"] = "missing"
 
     async def run() -> None:
         nonlocal status
@@ -995,12 +1012,21 @@ def close_session(
             session_name,
             verbose,
             additional_directories=ctx.obj.get("additional_directories"),
+            delete=delete,
         )
 
     _run_async(run())
 
-    if status == "closed":
-        typer.echo(f"Session '{session_name}' closed and removed.")
+    if status == "deleted":
+        typer.echo(f"Session '{session_name}' deleted and removed.")
+    elif status == "closed":
+        if delete:
+            typer.echo(
+                f"Session '{session_name}' closed and removed "
+                "(server-side delete not supported or failed)."
+            )
+        else:
+            typer.echo(f"Session '{session_name}' closed and removed.")
     elif status == "stale":
         typer.echo(f"Session '{session_name}' stale entry removed.")
     else:

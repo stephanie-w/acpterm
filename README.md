@@ -77,6 +77,8 @@ acpterm -a opencode -C . --add-dir ../shared-specs --add-dir docs prompt "list t
 
 Send a prompt to an agent. Automatically creates or resumes the session (unless `-E/--ephemeral` is passed).
 
+Ephemeral runs also request server-side deletion (`session/delete`) before disconnecting when the agent advertises `session_capabilities.delete`; agents without that capability are left untouched.
+
 Use `--fork <session-or-id>` to branch an existing session (either a saved session name or a raw ACP session ID) and inherit its context without re-exploring the codebase. The agent must advertise `session/fork`; otherwise the command fails without creating a blank session.
 
 ```bash
@@ -318,6 +320,11 @@ Define permanent default hooks in `~/.acpterm/config.json`:
 
 Sessions are persisted in `~/.acpterm/sessions.json`, keyed by agent name, working
 directory, and session name. This lets you resume sessions across CLI invocations.
+
+Use `acpterm sessions close <name> --delete` to also request server-side session
+deletion (`session/delete`) when the agent advertises `session_capabilities.delete`.
+Without `--delete`, closing only notifies the agent and removes local metadata, so
+the session may remain visible in the agent's own UI.
 
 ## Rejected / Questionable Features
 

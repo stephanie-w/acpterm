@@ -25,6 +25,7 @@ from acpterm.acp_agent import (
     _has_model_config_option,
     _is_method_not_found,
     _supports_additional_directories,
+    _supports_delete_session,
     _supports_fork,
     _supports_load_session,
     _supports_resume,
@@ -1033,6 +1034,7 @@ class _FakeConnection:
         self.prompt = AsyncMock()
         self.set_config_option = AsyncMock()
         self.set_session_mode = AsyncMock()
+        self.delete_session = AsyncMock()
         self.close = AsyncMock()
         self._conn = SimpleNamespace(send_request=AsyncMock())
 
@@ -1070,6 +1072,7 @@ def _init_response(
     additional_directories: (
         acp_schema.SessionAdditionalDirectoriesCapabilities | None
     ) = None,
+    delete: acp_schema.SessionDeleteCapabilities | None = None,
 ) -> acp_schema.InitializeResponse:
     return acp_schema.InitializeResponse(
         protocol_version=1,
@@ -1079,6 +1082,7 @@ def _init_response(
                 resume=resume,
                 fork=fork,
                 additional_directories=additional_directories,
+                delete=delete,
             ),
         ),
     )
@@ -1381,6 +1385,152 @@ def test_supports_fork_reads_session_capabilities() -> None:
         )
         is False
     )
+
+
+def test_supports_delete_session_reads_session_capabilities() -> None:
+    assert _supports_delete_session(None) is False
+    assert _supports_delete_session(_init_response()) is False
+    assert (
+        _supports_delete_session(
+            _init_response(delete=acp_schema.SessionDeleteCapabilities())
+        )
+        is True
+    )
+    assert (
+        _supports_delete_session(cast(Any, SimpleNamespace(agent_capabilities=None)))
+        is False
+    )
+    assert (
+        _supports_delete_session(
+            cast(
+                Any,
+                SimpleNamespace(
+                    agent_capabilities=SimpleNamespace(session_capabilities=None)
+                ),
+            )
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_retains_delete_capability_and_stop_resets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        delete=acp_schema.SessionDeleteCapabilities()
+    )
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    await agent.start(load_existing=False)
+
+    assert agent.supports_delete_session is True
+
+    await agent.stop()
+
+    assert agent.supports_delete_session is False
+
+
+@pytest.mark.asyncio
+async def test_start_retains_delete_capability_without_creating_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        delete=acp_schema.SessionDeleteCapabilities()
+    )
+    _install_start_harness(monkeypatch, conn)
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    await agent.start(target="existing", load_existing=True, create_if_missing=False)
+
+    assert agent.session_id is None
+    assert agent.supports_delete_session is True
+
+
+@pytest.mark.asyncio
+async def test_delete_session_deletes_active_session() -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_delete = True
+
+    assert await agent.delete_session() is True
+
+    conn.delete_session.assert_awaited_once_with(session_id="session-1")
+    assert agent.session_id is None
+
+
+@pytest.mark.asyncio
+async def test_delete_session_explicit_id_keeps_active_session() -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_delete = True
+
+    assert await agent.delete_session("other-session") is True
+
+    conn.delete_session.assert_awaited_once_with(session_id="other-session")
+    assert agent.session_id == "session-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "session_id", [None, "", "   "], ids=["missing", "empty", "whitespace"]
+)
+async def test_delete_session_without_target_does_not_call_agent(
+    session_id: str | None,
+) -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_delete = True
+    agent._session_id = session_id
+
+    assert await agent.delete_session() is False
+
+    conn.delete_session.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conn_present", [True, False], ids=["connected", "detached"])
+async def test_delete_session_requires_delete_capability(
+    conn_present: bool,
+) -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_delete = False
+    if not conn_present:
+        agent._conn = None
+
+    assert await agent.delete_session() is False
+
+    conn.delete_session.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delete_session_explicit_blank_id_does_not_delete_active_session() -> (
+    None
+):
+    agent, conn = _agent_with_conn()
+    agent._supports_delete = True
+
+    assert await agent.delete_session("  ") is False
+
+    conn.delete_session.assert_not_awaited()
+    assert agent.session_id == "session-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [RequestError(-32601, "Method not found"), OSError("broken pipe")],
+    ids=["request-error", "transport-error"],
+)
+async def test_delete_session_returns_false_on_error(error: Exception) -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_delete = True
+    conn.delete_session.side_effect = error
+
+    assert await agent.delete_session() is False
+
+    assert agent.session_id == "session-1"
 
 
 def test_has_model_config_option_detects_model_entry() -> None:

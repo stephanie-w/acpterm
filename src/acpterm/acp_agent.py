@@ -106,6 +106,19 @@ def _supports_fork(init_resp: acp_schema.InitializeResponse | None) -> bool:
     return session_caps is not None and session_caps.fork is not None
 
 
+def _supports_delete_session(
+    init_resp: acp_schema.InitializeResponse | None,
+) -> bool:
+    """Return whether the agent advertises support for ``session/delete``."""
+    agent_caps = _agent_capabilities(init_resp)
+    if agent_caps is None:
+        return False
+    session_caps = getattr(agent_caps, "session_capabilities", None)
+    return (
+        session_caps is not None and getattr(session_caps, "delete", None) is not None
+    )
+
+
 def _supports_additional_directories(
     init_resp: acp_schema.InitializeResponse | None,
 ) -> bool:
@@ -624,6 +637,7 @@ class ACPAgent:
         self._transport_ctx: AbstractAsyncContextManager | None = None
         self._session_id: str | None = None
         self._model_uses_config_option: bool | None = None
+        self._supports_delete: bool = False
 
     async def start(
         self,
@@ -729,6 +743,7 @@ class ACPAgent:
             self._conn._conn.add_observer(_verbose_stream_observer)
 
         cwd = str(self.project_root_path.absolute())
+        self._supports_delete = False
         init_resp = await self._conn.initialize(
             protocol_version=PROTOCOL_VERSION,
             client_capabilities=capabilities,
@@ -738,6 +753,7 @@ class ACPAgent:
                 version="0.1.0",
             ),
         )
+        self._supports_delete = _supports_delete_session(init_resp)
 
         additional_kwargs: dict[str, Any] = {}
         if self._additional_directories:
@@ -1076,10 +1092,48 @@ class ACPAgent:
     def session_id(self) -> str | None:
         return self._session_id
 
+    @property
+    def supports_delete_session(self) -> bool:
+        """Return whether the current agent connection supports ``session/delete``."""
+        return self._supports_delete
+
     async def close_session(self) -> None:
         if self._conn is not None and self._session_id is not None:
             with contextlib.suppress(Exception):
                 await self._conn.close_session(session_id=self._session_id)
+
+    async def delete_session(self, session_id: str | None = None) -> bool:
+        """Delete a session on the agent when the agent advertises support.
+
+        Args:
+            session_id: Session to delete. Defaults to the active session.
+
+        Returns:
+            ``True`` when the agent deleted the session, otherwise ``False``.
+            Unsupported agents, missing connections, blank ids, and RPC
+            failures are treated as no-ops so callers can always run cleanup.
+        """
+        target_id = session_id if session_id is not None else self._session_id
+        if (
+            self._conn is None
+            or not target_id
+            or not target_id.strip()
+            or not self._supports_delete
+        ):
+            return False
+
+        try:
+            await self._conn.delete_session(session_id=target_id)
+        except RequestError as exc:
+            logger.debug("session/delete failed for '%s': %s", target_id, exc)
+            return False
+        except Exception as exc:
+            logger.debug("session/delete transport error for '%s': %s", target_id, exc)
+            return False
+
+        if target_id == self._session_id:
+            self._session_id = None
+        return True
 
     async def stop(self) -> None:
         # Terminate the subprocess first so the receive loop exits
@@ -1110,3 +1164,4 @@ class ACPAgent:
             self._transport_ctx = None
         self._process = None
         self._session_id = None
+        self._supports_delete = False

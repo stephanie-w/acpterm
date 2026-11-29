@@ -124,10 +124,13 @@ def test_sessions_show_scopes_to_cwd(cli_env: Path, tmp_path: Path) -> None:
 
 
 class _FakeAgent:
+    delete_result: bool = True
+
     def __init__(self, **_kwargs: object) -> None:
         self.session_id: str | None = None
         self.start_kwargs: dict[str, object] = {}
         self.close_session_calls = 0
+        self.deleted_session_ids: list[str | None] = []
 
     async def start(self, **kwargs: object) -> None:
         self.start_kwargs = kwargs
@@ -136,6 +139,10 @@ class _FakeAgent:
 
     async def close_session(self) -> None:
         self.close_session_calls += 1
+
+    async def delete_session(self, session_id: str | None = None) -> bool:
+        self.deleted_session_ids.append(session_id)
+        return self.delete_result
 
     async def stop(self) -> None:
         pass
@@ -147,6 +154,12 @@ class _StaleAgent(_FakeAgent):
     async def start(self, **kwargs: object) -> None:
         self.start_kwargs = kwargs
         self.session_id = None
+
+
+class _UndeletableAgent(_FakeAgent):
+    """Fake agent that does not support session/delete."""
+
+    delete_result = False
 
 
 def test_sessions_close_scopes_lookup_and_removal(
@@ -172,6 +185,7 @@ def test_sessions_close_scopes_lookup_and_removal(
     assert "closed and removed" in result.output
     assert created[0].start_kwargs["create_if_missing"] is False
     assert created[0].close_session_calls == 1
+    assert created[0].deleted_session_ids == []
     assert (
         session_store.get_entry("fake-agent", str(target.resolve()), "target-session")
         is None
@@ -230,6 +244,129 @@ def test_sessions_close_stale_entry_skips_agent_close(
         session_store.get_entry("fake-agent", str(target.resolve()), "target-session")
         is None
     )
+
+
+def test_sessions_close_delete_removes_session_on_agent(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "target-session", "sid-target")
+    created: list[_FakeAgent] = []
+
+    def factory(**_kwargs: object) -> _FakeAgent:
+        agent = _FakeAgent()
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "sessions",
+            "close",
+            "--delete",
+            "target-session",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert "deleted and removed" in result.output
+    assert created[0].deleted_session_ids == ["sid-target"]
+    assert (
+        session_store.get_entry("fake-agent", str(target.resolve()), "target-session")
+        is None
+    )
+
+
+def test_sessions_close_delete_falls_back_when_unsupported(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "target-session", "sid-target")
+    created: list[_UndeletableAgent] = []
+
+    def factory(**_kwargs: object) -> _UndeletableAgent:
+        agent = _UndeletableAgent()
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "sessions",
+            "close",
+            "--delete",
+            "target-session",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert "closed and removed (server-side delete not supported or failed)" in (
+        result.output
+    )
+    assert created[0].deleted_session_ids == ["sid-target"]
+    assert (
+        session_store.get_entry("fake-agent", str(target.resolve()), "target-session")
+        is None
+    )
+
+
+def test_sessions_close_delete_stale_entry_still_deletes_on_agent(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "target-session", "sid-dead")
+    created: list[_StaleAgent] = []
+
+    def factory(**_kwargs: object) -> _StaleAgent:
+        agent = _StaleAgent()
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "sessions",
+            "close",
+            "--delete",
+            "target-session",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert "deleted and removed" in result.output
+    assert created[0].close_session_calls == 0
+    assert created[0].deleted_session_ids == ["sid-dead"]
+    assert (
+        session_store.get_entry("fake-agent", str(target.resolve()), "target-session")
+        is None
+    )
+
+
+def test_sessions_close_help_lists_delete(cli_env: Path) -> None:
+    result = _invoke(["sessions", "close", "--help"])
+
+    assert result.exit_code == 0
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--delete" in plain_output
+    assert "delete the session on the agent" in plain_output
 
 
 def test_resume_uses_cwd_for_latest_lookup(
@@ -478,8 +615,107 @@ class _FakePromptAgent:
     async def cancel(self) -> None:
         self.cancelled = True
 
+    async def delete_session(self, _session_id: str | None = None) -> bool:
+        return True
+
     async def stop(self) -> None:
         self.stopped = True
+
+
+class _FakeCleanupAgent:
+    """Agent double recording delete/stop order for ephemeral cleanup tests."""
+
+    prompt_exception: BaseException | None = None
+    delete_result: bool = True
+
+    def __init__(self, **_kwargs: object) -> None:
+        self.session_id: str | None = None
+        self.calls: list[tuple[str, str | None]] = []
+
+    async def start(self, **_kwargs: object) -> None:
+        self.session_id = "sid-cleanup"
+
+    async def send_prompt(self, _prompt_text: str, **_kwargs: object) -> None:
+        if self.prompt_exception is not None:
+            raise self.prompt_exception
+
+    async def cancel(self) -> None:
+        self.calls.append(("cancel", None))
+
+    async def delete_session(self, session_id: str | None = None) -> bool:
+        self.calls.append(("delete", session_id))
+        return self.delete_result
+
+    async def stop(self) -> None:
+        self.calls.append(("stop", None))
+
+
+def _install_cleanup_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[_FakeCleanupAgent]:
+    created: list[_FakeCleanupAgent] = []
+
+    def factory(**_kwargs: object) -> _FakeCleanupAgent:
+        agent = _FakeCleanupAgent()
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+    return created
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delete_result", [True, False], ids=["supported", "unsupported"]
+)
+async def test_run_prompt_ephemeral_deletes_session_before_stop(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    delete_result: bool,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    created = _install_cleanup_agent(monkeypatch)
+    monkeypatch.setattr(_FakeCleanupAgent, "delete_result", delete_result)
+
+    await _run_prompt("fake-agent", "hello", persist=False, project_root=target)
+
+    assert created[0].calls == [("delete", None), ("stop", None)]
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_persisted_does_not_delete_session(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    created = _install_cleanup_agent(monkeypatch)
+
+    await _run_prompt("fake-agent", "hello", persist=True, project_root=target)
+
+    assert created[0].calls == [("stop", None)]
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_ephemeral_deletes_session_on_interrupt(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    created = _install_cleanup_agent(monkeypatch)
+    monkeypatch.setattr(_FakeCleanupAgent, "prompt_exception", KeyboardInterrupt())
+    monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())
+
+    with pytest.raises(typer.Exit) as exit_info:
+        await _run_prompt("fake-agent", "hello", persist=False, project_root=target)
+
+    assert exit_info.value.exit_code == 130
+    assert created[0].calls == [
+        ("cancel", None),
+        ("delete", None),
+        ("stop", None),
+    ]
 
 
 @pytest.mark.asyncio
@@ -543,6 +779,9 @@ class _FakeForkAgent:
 
     async def cancel(self) -> None:
         pass
+
+    async def delete_session(self, _session_id: str | None = None) -> bool:
+        return True
 
     async def stop(self) -> None:
         self.stopped = True
@@ -994,6 +1233,9 @@ async def test_run_prompt_passes_actual_stop_reason_to_hooks_without_export(
         async def send_prompt(self, _prompt: str, **_kwargs: Any) -> str:
             return "max_tokens"
 
+        async def delete_session(self, _session_id: str | None = None) -> bool:
+            return True
+
         async def stop(self) -> None:
             pass
 
@@ -1041,6 +1283,9 @@ async def test_run_prompt_export_includes_chained_prompt_turns(
                 self._recorder.add_message(f"Reply to: {prompt}\n")
                 self._recorder.set_stop_reason("end_turn")
             return "end_turn"
+
+        async def delete_session(self, _session_id: str | None = None) -> bool:
+            return True
 
         async def stop(self) -> None:
             pass
