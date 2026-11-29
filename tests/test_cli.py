@@ -125,16 +125,28 @@ def test_sessions_show_scopes_to_cwd(cli_env: Path, tmp_path: Path) -> None:
 
 class _FakeAgent:
     def __init__(self, **_kwargs: object) -> None:
-        pass
+        self.session_id: str | None = None
+        self.start_kwargs: dict[str, object] = {}
+        self.close_session_calls = 0
 
-    async def start(self, **_kwargs: object) -> None:
-        pass
+    async def start(self, **kwargs: object) -> None:
+        self.start_kwargs = kwargs
+        target = kwargs.get("target")
+        self.session_id = target if isinstance(target, str) else None
 
     async def close_session(self) -> None:
-        pass
+        self.close_session_calls += 1
 
     async def stop(self) -> None:
         pass
+
+
+class _StaleAgent(_FakeAgent):
+    """Fake agent whose stored session no longer exists agent-side."""
+
+    async def start(self, **kwargs: object) -> None:
+        self.start_kwargs = kwargs
+        self.session_id = None
 
 
 def test_sessions_close_scopes_lookup_and_removal(
@@ -143,7 +155,14 @@ def test_sessions_close_scopes_lookup_and_removal(
     target = tmp_path / "target-repo"
     target.mkdir()
     _save_session("fake-agent", target, "target-session", "sid-target")
-    monkeypatch.setattr("acpterm.cli.ACPAgent", _FakeAgent)
+    created: list[_FakeAgent] = []
+
+    def factory(**_kwargs: object) -> _FakeAgent:
+        agent = _FakeAgent()
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
 
     result = _invoke(
         ["-a", "fake-agent", "-C", str(target), "sessions", "close", "target-session"]
@@ -151,6 +170,62 @@ def test_sessions_close_scopes_lookup_and_removal(
 
     assert result.exit_code == 0
     assert "closed and removed" in result.output
+    assert created[0].start_kwargs["create_if_missing"] is False
+    assert created[0].close_session_calls == 1
+    assert (
+        session_store.get_entry("fake-agent", str(target.resolve()), "target-session")
+        is None
+    )
+
+
+def test_sessions_close_entry_without_session_id_removes_entry_without_agent(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "target-session", "")
+    monkeypatch.setattr(
+        "acpterm.cli.ACPAgent",
+        lambda **_kwargs: pytest.fail("close must not spawn an agent"),
+    )
+
+    result = _invoke(
+        ["-a", "fake-agent", "-C", str(target), "sessions", "close", "target-session"]
+    )
+
+    assert result.exit_code == 0
+    assert "stale entry removed" in result.output
+    assert (
+        session_store.get_entry("fake-agent", str(target.resolve()), "target-session")
+        is None
+    )
+
+
+def test_sessions_close_stale_entry_skips_agent_close(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "target-session", "sid-dead")
+    created: list[_StaleAgent] = []
+
+    def factory(**_kwargs: object) -> _StaleAgent:
+        agent = _StaleAgent()
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+
+    result = _invoke(
+        ["-a", "fake-agent", "-C", str(target), "sessions", "close", "target-session"]
+    )
+
+    assert result.exit_code == 0
+    assert "stale entry removed" in result.output
+    assert "closed and removed" not in result.output
+    assert "Could not resume" not in result.output
+    assert created[0].start_kwargs["create_if_missing"] is False
+    assert created[0].close_session_calls == 0
     assert (
         session_store.get_entry("fake-agent", str(target.resolve()), "target-session")
         is None
