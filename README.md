@@ -326,6 +326,11 @@ deletion (`session/delete`) when the agent advertises `session_capabilities.dele
 Without `--delete`, closing only notifies the agent and removes local metadata, so
 the session may remain visible in the agent's own UI.
 
+`acpterm sessions close` sends `session/close` only when the agent advertises
+`session_capabilities.close`. If the capability is missing or the request fails,
+the local metadata is still removed and the command reports that the server-side
+close was not supported or failed.
+
 ## Rejected / Questionable Features
 
 *   ~~**Background Execution (`--no-wait`)**~~: Planned to allow enqueuing prompts without waiting for the response. Rejected because unattended background execution requires blind auto-approval of all agent actions (such as file modifications and shell commands), which presents significant safety risks, alongside process management complexity.
