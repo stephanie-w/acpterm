@@ -12,7 +12,7 @@ from rich.table import Table
 import typer
 
 from . import agent_cache, session_store
-from .acp_agent import ACPAgent, AgentClient
+from .acp_agent import _supports_close_session, ACPAgent, AgentClient
 from .output import SessionUpdate
 from .transcript import TranscriptRecorder
 
@@ -440,7 +440,9 @@ async def _fetch_and_cache_agent_info(
     reader, writer, _process = await transport_ctx.__aenter__()  # type: ignore[func-returns-value]
     conn = ClientSideConnection(CachingClient(silent=True), writer, reader)
     try:
-        await conn.initialize(protocol_version=1, client_capabilities=capabilities)
+        init_resp = await conn.initialize(
+            protocol_version=1, client_capabilities=capabilities
+        )
         resp = await conn.new_session(cwd=cwd_str)
         # Give the agent a moment to emit available commands notifications
         await asyncio.sleep(0.5)
@@ -452,7 +454,7 @@ async def _fetch_and_cache_agent_info(
         modes = resp.modes
         agent_cache.store(agent_binary, co, modes, commands_received or None)
         sid = resp.session_id
-        if sid:
+        if sid and _supports_close_session(init_resp):
             with contextlib.suppress(Exception):
                 await conn.close_session(session_id=sid)
     finally:
@@ -942,11 +944,12 @@ async def _close_session_on_agent(
     verbose: bool = False,
     additional_directories: list[Path] | None = None,
     delete: bool = False,
-) -> Literal["deleted", "closed", "stale", "missing"]:
+) -> Literal["deleted", "closed", "local_only", "stale", "missing"]:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
         return "missing"
     session_id = entry.get("session_id")
+    restored_on_agent = False
     closed_on_agent = False
     deleted_on_agent = False
     if session_id:
@@ -967,9 +970,9 @@ async def _close_session_on_agent(
                     load_existing=True,
                     create_if_missing=False,
                 )
-                if agent_obj.session_id is not None:
-                    await agent_obj.close_session()
-                    closed_on_agent = True
+                restored_on_agent = agent_obj.session_id is not None
+                if restored_on_agent:
+                    closed_on_agent = await agent_obj.close_session()
             if delete:
                 # session/delete only needs the stored id, so it can still
                 # clean up when the agent cannot restore the session.
@@ -979,7 +982,11 @@ async def _close_session_on_agent(
     session_store.remove(agent_binary, cwd, session_name)
     if deleted_on_agent:
         return "deleted"
-    return "closed" if closed_on_agent else "stale"
+    if closed_on_agent:
+        return "closed"
+    if restored_on_agent:
+        return "local_only"
+    return "stale"
 
 
 @sessions_app.command(name="close")
@@ -1002,7 +1009,7 @@ def close_session(
     cwd = str(ctx.obj["cwd"].absolute())
     verbose = ctx.obj.get("verbose", False)
 
-    status: Literal["deleted", "closed", "stale", "missing"] = "missing"
+    status: Literal["deleted", "closed", "local_only", "stale", "missing"] = "missing"
 
     async def run() -> None:
         nonlocal status
@@ -1027,6 +1034,17 @@ def close_session(
             )
         else:
             typer.echo(f"Session '{session_name}' closed and removed.")
+    elif status == "local_only":
+        if delete:
+            typer.echo(
+                f"Session '{session_name}' local entry removed "
+                "(server-side close and delete not supported or failed)."
+            )
+        else:
+            typer.echo(
+                f"Session '{session_name}' local entry removed "
+                "(server-side close not supported or failed)."
+            )
     elif status == "stale":
         typer.echo(f"Session '{session_name}' stale entry removed.")
     else:

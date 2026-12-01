@@ -125,6 +125,7 @@ def test_sessions_show_scopes_to_cwd(cli_env: Path, tmp_path: Path) -> None:
 
 class _FakeAgent:
     delete_result: bool = True
+    close_result: bool = True
 
     def __init__(self, **_kwargs: object) -> None:
         self.session_id: str | None = None
@@ -137,8 +138,9 @@ class _FakeAgent:
         target = kwargs.get("target")
         self.session_id = target if isinstance(target, str) else None
 
-    async def close_session(self) -> None:
+    async def close_session(self) -> bool:
         self.close_session_calls += 1
+        return self.close_result
 
     async def delete_session(self, session_id: str | None = None) -> bool:
         self.deleted_session_ids.append(session_id)
@@ -158,6 +160,18 @@ class _StaleAgent(_FakeAgent):
 
 class _UndeletableAgent(_FakeAgent):
     """Fake agent that does not support session/delete."""
+
+    delete_result = False
+
+
+class _UnclosableAgent(_FakeAgent):
+    """Fake agent that does not support session/close."""
+
+    close_result = False
+
+
+class _LocalOnlyAgent(_UnclosableAgent):
+    """Fake agent that supports neither session/close nor session/delete."""
 
     delete_result = False
 
@@ -186,6 +200,78 @@ def test_sessions_close_scopes_lookup_and_removal(
     assert created[0].start_kwargs["create_if_missing"] is False
     assert created[0].close_session_calls == 1
     assert created[0].deleted_session_ids == []
+    assert (
+        session_store.get_entry("fake-agent", str(target.resolve()), "target-session")
+        is None
+    )
+
+
+def test_sessions_close_unsupported_removes_local_entry(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "target-session", "sid-target")
+    created: list[_UnclosableAgent] = []
+
+    def factory(**_kwargs: object) -> _UnclosableAgent:
+        agent = _UnclosableAgent()
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+
+    result = _invoke(
+        ["-a", "fake-agent", "-C", str(target), "sessions", "close", "target-session"]
+    )
+
+    assert result.exit_code == 0
+    assert (
+        "local entry removed (server-side close not supported or failed)"
+        in result.output
+    )
+    assert created[0].close_session_calls == 1
+    assert (
+        session_store.get_entry("fake-agent", str(target.resolve()), "target-session")
+        is None
+    )
+
+
+def test_sessions_close_delete_unsupported_reports_local_only(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "target-session", "sid-target")
+    created: list[_LocalOnlyAgent] = []
+
+    def factory(**_kwargs: object) -> _LocalOnlyAgent:
+        agent = _LocalOnlyAgent()
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "sessions",
+            "close",
+            "--delete",
+            "target-session",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert (
+        "local entry removed "
+        "(server-side close and delete not supported or failed)" in result.output
+    )
+    assert created[0].close_session_calls == 1
+    assert created[0].deleted_session_ids == ["sid-target"]
     assert (
         session_store.get_entry("fake-agent", str(target.resolve()), "target-session")
         is None
@@ -526,6 +612,50 @@ async def test_fetch_and_cache_forwards_cwd_to_transport_and_session(
     assert spawn.call_args.kwargs["cwd"] == str(target.resolve())
     assert conn.new_session.await_args is not None
     assert conn.new_session.await_args.kwargs["cwd"] == str(target.resolve())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("close", "expect_close"),
+    [(acp_schema.SessionCloseCapabilities(), True), (None, False)],
+    ids=["supported", "unsupported"],
+)
+async def test_fetch_and_cache_gates_close_on_session_capability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    close: acp_schema.SessionCloseCapabilities | None,
+    expect_close: bool,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    conn = _FakeCachingConnection()
+    conn.initialize.return_value = acp_schema.InitializeResponse(
+        protocol_version=1,
+        agent_capabilities=acp_schema.AgentCapabilities(
+            session_capabilities=acp_schema.SessionCapabilities(close=close),
+        ),
+    )
+    conn.new_session.return_value = SimpleNamespace(
+        session_id="sid-cache", config_options=[], modes=None
+    )
+    monkeypatch.setattr(
+        "acp.client.connection.ClientSideConnection", lambda *_a, **_k: conn
+    )
+    monkeypatch.setattr(
+        "acp.transports.spawn_stdio_transport", lambda *_a, **_k: _FakeTransport()
+    )
+    monkeypatch.setattr(
+        "acpterm.config.resolve_agent_command", lambda _name: ["fake-agent"]
+    )
+    monkeypatch.setattr("acpterm.cli.agent_cache.store", lambda *_a, **_k: None)
+    monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())
+
+    await _fetch_and_cache_agent_info("fake-agent", cwd=target)
+
+    if expect_close:
+        conn.close_session.assert_awaited_once_with(session_id="sid-cache")
+    else:
+        conn.close_session.assert_not_awaited()
 
 
 def _context(params: dict[str, Any], parent: Any = None) -> Any:

@@ -119,6 +119,19 @@ def _supports_delete_session(
     )
 
 
+def _supports_close_session(
+    init_resp: acp_schema.InitializeResponse | None,
+) -> bool:
+    """Return whether the agent advertises support for ``session/close``."""
+    if init_resp is None:
+        return False
+    agent_caps = getattr(init_resp, "agent_capabilities", None)
+    if agent_caps is None:
+        return False
+    session_caps = getattr(agent_caps, "session_capabilities", None)
+    return session_caps is not None and getattr(session_caps, "close", None) is not None
+
+
 def _supports_additional_directories(
     init_resp: acp_schema.InitializeResponse | None,
 ) -> bool:
@@ -638,6 +651,7 @@ class ACPAgent:
         self._session_id: str | None = None
         self._model_uses_config_option: bool | None = None
         self._supports_delete: bool = False
+        self._supports_close: bool = False
 
     async def start(
         self,
@@ -744,6 +758,7 @@ class ACPAgent:
 
         cwd = str(self.project_root_path.absolute())
         self._supports_delete = False
+        self._supports_close = False
         init_resp = await self._conn.initialize(
             protocol_version=PROTOCOL_VERSION,
             client_capabilities=capabilities,
@@ -754,6 +769,7 @@ class ACPAgent:
             ),
         )
         self._supports_delete = _supports_delete_session(init_resp)
+        self._supports_close = _supports_close_session(init_resp)
 
         additional_kwargs: dict[str, Any] = {}
         if self._additional_directories:
@@ -1097,10 +1113,40 @@ class ACPAgent:
         """Return whether the current agent connection supports ``session/delete``."""
         return self._supports_delete
 
-    async def close_session(self) -> None:
-        if self._conn is not None and self._session_id is not None:
-            with contextlib.suppress(Exception):
-                await self._conn.close_session(session_id=self._session_id)
+    @property
+    def supports_close_session(self) -> bool:
+        """Return whether the current agent connection supports ``session/close``."""
+        return self._supports_close
+
+    async def close_session(self) -> bool:
+        """Close the active session when the agent advertises support.
+
+        Returns:
+            ``True`` when the agent closed the session, otherwise ``False``.
+            Unsupported agents, missing connections, blank ids, and RPC
+            failures are treated as no-ops so callers can always run cleanup.
+        """
+        if (
+            self._conn is None
+            or not self._session_id
+            or not self._session_id.strip()
+            or not self._supports_close
+        ):
+            return False
+
+        try:
+            await self._conn.close_session(session_id=self._session_id)
+        except RequestError as exc:
+            logger.debug("session/close failed for '%s': %s", self._session_id, exc)
+            return False
+        except Exception as exc:
+            logger.debug(
+                "session/close transport error for '%s': %s", self._session_id, exc
+            )
+            return False
+
+        self._session_id = None
+        return True
 
     async def delete_session(self, session_id: str | None = None) -> bool:
         """Delete a session on the agent when the agent advertises support.
@@ -1165,3 +1211,4 @@ class ACPAgent:
         self._process = None
         self._session_id = None
         self._supports_delete = False
+        self._supports_close = False
