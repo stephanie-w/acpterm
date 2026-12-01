@@ -15,6 +15,7 @@ from acpterm import agent_cache, output
 from acpterm.acp_agent import AgentClient
 from acpterm.session_events import (
     AvailableCommandsEvent,
+    ConfigOptionsEvent,
     CurrentModeEvent,
     extract_diff_operations,
     extract_text,
@@ -640,3 +641,63 @@ def test_render_session_event_escapes_rich_markup_in_content_text(
 
     assert "/repo/notes[red].txt" in terminal
     assert "+[bold]x[/bold]" in terminal
+
+
+def _thought_level_option(
+    current_value: str = "medium",
+) -> acp_schema.SessionConfigOptionSelect:
+    return acp_schema.SessionConfigOptionSelect(
+        id="thought_level",
+        name="Thought Level",
+        current_value=current_value,
+        options=[
+            acp_schema.SessionConfigSelectOption(value="low", name="Low"),
+            acp_schema.SessionConfigSelectOption(value="medium", name="Medium"),
+            acp_schema.SessionConfigSelectOption(value="high", name="High"),
+        ],
+    )
+
+
+def test_normalize_non_model_config_option_update() -> None:
+    update = acp_schema.ConfigOptionUpdate(
+        config_options=[_thought_level_option("high")]
+    )
+
+    assert normalize_session_update(update) == ConfigOptionsEvent(
+        options=(("thought_level", "high"),)
+    )
+
+
+def test_normalize_mixed_config_option_update_keeps_all_non_null_options() -> None:
+    update = acp_schema.ConfigOptionUpdate(
+        config_options=[
+            _thought_level_option("low"),
+            acp_schema.SessionConfigOptionBoolean(
+                id="auto_approve", name="Auto Approve", current_value=False
+            ),
+            _select_option_model(),
+        ]
+    )
+
+    assert normalize_session_update(update) == ConfigOptionsEvent(
+        options=(
+            ("thought_level", "low"),
+            ("auto_approve", False),
+            ("model", "gpt-5"),
+        )
+    )
+
+
+def _select_option_model() -> acp_schema.SessionConfigOptionSelect:
+    return acp_schema.SessionConfigOptionSelect(
+        id="model",
+        name="Model",
+        current_value="gpt-5",
+        options=[acp_schema.SessionConfigSelectOption(value="gpt-5", name="GPT-5")],
+    )
+
+
+def test_normalize_empty_config_option_update_returns_none() -> None:
+    update = acp_schema.ConfigOptionUpdate(config_options=[])
+
+    assert normalize_session_update(update) is None

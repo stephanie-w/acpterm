@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import contextlib
 from contextlib import AbstractAsyncContextManager
 import logging
@@ -30,6 +30,7 @@ from .output import (
 )
 from .session_events import (
     AvailableCommandsEvent,
+    ConfigOptionsEvent,
     CurrentModeEvent,
     ModelConfigEvent,
     normalize_session_update,
@@ -662,6 +663,7 @@ class ACPAgent:
         fork_from: str | None = None,
         model_override: str | None = None,
         mode_override: str | None = None,
+        config_overrides: Mapping[str, str | bool] | None = None,
     ) -> None:
         if fork_from is not None:
             if target is not None:
@@ -723,6 +725,7 @@ class ACPAgent:
                 fork_from=fork_from,
                 model_override=model_override,
                 mode_override=mode_override,
+                config_overrides=config_overrides,
             )
         except BaseException:
             await self.stop()
@@ -741,6 +744,7 @@ class ACPAgent:
         fork_from: str | None,
         model_override: str | None,
         mode_override: str | None,
+        config_overrides: Mapping[str, str | bool] | None = None,
     ) -> None:
         """Initialize the spawned connection and establish the session.
 
@@ -991,6 +995,92 @@ class ACPAgent:
                             f" '{mode_to_set}': {e}[/yellow]"
                         )
 
+        # Apply arbitrary config overrides last so they can target any advertised
+        # option, including ones that were not explicitly modelled above.
+        if config_overrides:
+            known_options = agent_cache.get_config_options(self.agent_binary) or []
+            known_by_id = {opt["id"]: opt for opt in known_options if opt.get("id")}
+            for config_id, raw_value in config_overrides.items():
+                coerced: str | bool = raw_value
+                if known_by_id:
+                    option = known_by_id.get(config_id)
+                    if option is None:
+                        if not self._silent:
+                            matches = difflib.get_close_matches(
+                                config_id, list(known_by_id), n=1, cutoff=0.5
+                            )
+                            if matches:
+                                _console.print(
+                                    f"[yellow]Warning: Config option '{config_id}' is not recognized for agent '{self.agent_binary}'. Did you mean '{matches[0]}'?[/yellow]"
+                                )
+                            else:
+                                _console.print(
+                                    f"[yellow]Warning: Config option '{config_id}' is not recognized for agent '{self.agent_binary}'. Available options: {', '.join(known_by_id)}[/yellow]"
+                                )
+                        continue
+
+                    option_type = option.get("type")
+                    if option_type == "boolean":
+                        if isinstance(raw_value, bool):
+                            coerced = raw_value
+                        elif isinstance(raw_value, str) and raw_value.lower() in (
+                            "true",
+                            "false",
+                        ):
+                            coerced = raw_value.lower() == "true"
+                        else:
+                            if not self._silent:
+                                _console.print(
+                                    f"[yellow]Warning: Boolean option '{config_id}' expects 'true' or 'false', got '{raw_value}'.[/yellow]"
+                                )
+                            continue
+                    elif option_type == "select":
+                        coerced = (
+                            "true"
+                            if raw_value is True
+                            else "false"
+                            if raw_value is False
+                            else str(raw_value)
+                        )
+                        allowed_values = [
+                            opt.get("id")
+                            for opt in option.get("options", [])
+                            if isinstance(opt, dict) and opt.get("id")
+                        ]
+                        if (
+                            allowed_values
+                            and isinstance(coerced, str)
+                            and coerced not in allowed_values
+                        ):
+                            if not self._silent:
+                                matches = difflib.get_close_matches(
+                                    coerced, allowed_values, n=1, cutoff=0.5
+                                )
+                                if matches:
+                                    _console.print(
+                                        f"[yellow]Warning: Config option '{config_id}' value '{coerced}' is not recognized for agent '{self.agent_binary}'. Did you mean '{matches[0]}'?[/yellow]"
+                                    )
+                                else:
+                                    _console.print(
+                                        f"[yellow]Warning: Config option '{config_id}' value '{coerced}' is not recognized for agent '{self.agent_binary}'. Available values: {', '.join(allowed_values)}[/yellow]"
+                                    )
+                            continue
+
+                try:
+                    await self.set_config_option(config_id, coerced)
+                    if not self._silent:
+                        if config_id == "model":
+                            render_session_event(ModelConfigEvent(model=str(coerced)))
+                        else:
+                            render_session_event(
+                                ConfigOptionsEvent(options=((config_id, coerced),))
+                            )
+                except RequestError as e:
+                    if not self._silent:
+                        _console.print(
+                            f"[yellow]Warning: Failed to set config option '{config_id}' to '{coerced}': {e}[/yellow]"
+                        )
+
     async def send_prompt(
         self, prompt: str, resources: list[Path] | None = None
     ) -> str | None:
@@ -1043,6 +1133,24 @@ class ACPAgent:
             return False
         await self._conn.cancel(session_id=self._session_id)
         return True
+
+    async def set_config_option(
+        self, config_id: str, value: str | bool
+    ) -> acp_schema.SetSessionConfigOptionResponse | None:
+        """Set a session config option and refresh the cached options."""
+        conn = self._conn
+        session_id = self._session_id
+        if conn is None or session_id is None:
+            raise RuntimeError("Agent not started")
+        resp = await conn.set_config_option(
+            config_id=config_id, session_id=session_id, value=value
+        )
+        if resp is not None and resp.config_options is not None:
+            from . import agent_cache
+
+            with contextlib.suppress(Exception):
+                agent_cache.store(self.agent_binary, config_options=resp.config_options)
+        return resp
 
     async def set_mode(self, mode_id: str) -> str | None:
         if self._conn is None or self._session_id is None:

@@ -128,6 +128,13 @@ class ModelConfigEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class ConfigOptionsEvent:
+    """Updated values for one or more session config options."""
+
+    options: tuple[tuple[str, str | bool], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class PlanEvent:
     """A full snapshot of the agent's plan."""
 
@@ -149,6 +156,7 @@ type SessionEvent = (
     | UsageEvent
     | CurrentModeEvent
     | ModelConfigEvent
+    | ConfigOptionsEvent
     | PlanEvent
     | AvailableCommandsEvent
 )
@@ -376,15 +384,18 @@ def normalize_session_update(update: SessionUpdate) -> SessionEvent | None:
 
     if session_update == "config_option_update":
         config_options = cast(acp_schema.ConfigOptionUpdate, update).config_options
-        model: str | None = None
-        if config_options:
-            for opt in config_options:
-                if opt.id == "model":
-                    current_value = opt.current_value
-                    if current_value:
-                        model = str(current_value)
-                    break
-        return ModelConfigEvent(model=model)
+        if not config_options:
+            return None
+        pairs = tuple(
+            (opt.id, opt.current_value)
+            for opt in config_options
+            if opt.current_value is not None
+        )
+        if not pairs:
+            return None
+        if all(config_id == "model" for config_id, _value in pairs):
+            return ModelConfigEvent(model=str(pairs[0][1]))
+        return ConfigOptionsEvent(options=pairs)
 
     if session_update == "plan":
         entries = cast(acp_schema.AgentPlanUpdate, update).entries or []

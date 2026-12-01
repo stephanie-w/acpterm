@@ -43,6 +43,24 @@ def _run_async(coro: Any) -> None:
     asyncio.run(coro)
 
 
+def _parse_config_overrides(config: list[str] | None) -> dict[str, str] | None:
+    """Parse repeatable ``--config key=value`` entries into a mapping."""
+    if not config:
+        return None
+    overrides: dict[str, str] = {}
+    for raw in config:
+        key, separator, value = raw.partition("=")
+        key = key.strip()
+        if not separator or not key:
+            _console.print(
+                f"[red]\\[error][/red] Invalid --config value '{raw}'. "
+                "Expected key=value."
+            )
+            raise typer.Exit(code=1)
+        overrides[key] = value
+    return overrides
+
+
 def _pick_agent(agent: str | None, default_agent: str | None) -> str | None:
     """Return agent or configured default; None if unspecified."""
     return agent or default_agent
@@ -276,6 +294,7 @@ async def _run_prompt(
     on_permission: str | None = None,
     project_root: Path | None = None,
     additional_directories: list[Path] | None = None,
+    config_overrides: dict[str, str] | None = None,
 ) -> None:
     from .config import Config
     from .hooks import HookDefinition, HookEvent, run_hooks
@@ -315,6 +334,7 @@ async def _run_prompt(
                 fork_from=fork_from,
                 model_override=model_override,
                 mode_override=mode_override,
+                config_overrides=config_overrides,
             )
         except (ValueError, RuntimeError, RequestError, OSError) as e:
             _console.print(f"[red]\\[error][/red] {e}")
@@ -1249,10 +1269,19 @@ def prompt(
             help="Policy hook command to evaluate permission requests (exit 0=allow, 1=deny, 2=fallback)",
         ),
     ] = None,
+    config: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--config",
+            metavar="KEY=VALUE",
+            help="Set a session config option (repeatable), e.g. --config thought_level=medium",
+        ),
+    ] = None,
 ) -> None:
     """Send a prompt to the agent (saves session for subsequent prompts unless --ephemeral is used)."""
     agent_binary = _require_agent(ctx)
     prompt_text = _resolve_prompt_text(prompt, file)
+    config_overrides = _parse_config_overrides(config)
     session_name = session or ctx.obj["session_name"]
     fork_from = fork
     if fork_from is not None:
@@ -1294,6 +1323,7 @@ def prompt(
             on_permission=on_permission,
             project_root=ctx.obj["cwd"],
             additional_directories=ctx.obj.get("additional_directories"),
+            config_overrides=config_overrides,
         )
     )
 

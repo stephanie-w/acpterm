@@ -9,6 +9,7 @@ from rich.console import Console
 
 from acpterm import output
 from acpterm.session_events import (
+    ConfigOptionsEvent,
     CurrentModeEvent,
     MessageChunkEvent,
     ModelConfigEvent,
@@ -337,6 +338,7 @@ def test_reset_state_clears_all_display_state() -> None:
     state._usage = {"used": 1}
     state._displayed_model = "gpt-5"
     state._displayed_mode = "build"
+    state._displayed_config = {"thought_level": "medium"}
 
     output.reset_state()
 
@@ -349,6 +351,7 @@ def test_reset_state_clears_all_display_state() -> None:
     assert state._usage is None
     assert state._displayed_model is None
     assert state._displayed_mode is None
+    assert state._displayed_config == {}
 
 
 def test_current_mode_dedupes_and_tracks_value_changes(rendered: StringIO) -> None:
@@ -498,3 +501,85 @@ def test_plan_event_escapes_content_markup_and_handles_unknown_status(
     text = rendered.getvalue()
     assert "Fix [/{style}] and [bold]tag[/bold]" in text
     assert "Fallback status [red]item[/red]" in text
+
+
+def test_config_options_event_renders_non_model_and_boolean_values(
+    rendered: StringIO,
+) -> None:
+    output.render_session_event(
+        ConfigOptionsEvent(
+            options=(("thought_level", "medium"), ("auto_approve", True))
+        )
+    )
+    output.render_session_event(ConfigOptionsEvent(options=(("auto_approve", False),)))
+
+    text = rendered.getvalue()
+    assert "[config] thought_level=medium" in text
+    assert "[config] auto_approve=true" in text
+    assert "[config] auto_approve=false" in text
+    assert "[model]" not in text
+
+
+def test_config_options_event_dedupes_unchanged_values(rendered: StringIO) -> None:
+    output.render_session_event(
+        ConfigOptionsEvent(options=(("thought_level", "medium"),))
+    )
+    output.render_session_event(
+        ConfigOptionsEvent(options=(("thought_level", "medium"),))
+    )
+    assert rendered.getvalue().count("[config] thought_level=medium") == 1
+
+    output.render_session_event(
+        ConfigOptionsEvent(options=(("thought_level", "high"),))
+    )
+    output.render_session_event(
+        ConfigOptionsEvent(options=(("thought_level", "medium"),))
+    )
+
+    text = rendered.getvalue()
+    assert text.count("[config] thought_level=medium") == 2
+    assert text.count("[config] thought_level=high") == 1
+
+
+def test_config_options_event_renders_model_pair_as_model(rendered: StringIO) -> None:
+    output.render_session_event(ConfigOptionsEvent(options=(("model", "gpt-5"),)))
+
+    text = rendered.getvalue()
+    assert "[model] gpt-5" in text
+    assert "[config] model" not in text
+
+
+def test_display_initial_session_info_seeds_non_model_config_state(
+    rendered: StringIO,
+) -> None:
+    response = acp_schema.NewSessionResponse(
+        session_id="session-1",
+        config_options=[
+            acp_schema.SessionConfigOptionSelect(
+                id="thought_level",
+                name="Thought Level",
+                current_value="medium",
+                options=[
+                    acp_schema.SessionConfigSelectOption(value="medium", name="Medium")
+                ],
+            ),
+            acp_schema.SessionConfigOptionBoolean(
+                id="auto_approve", name="Auto Approve", current_value=False
+            ),
+        ],
+    )
+
+    output.display_initial_session_info(response)
+    output.render_session_event(
+        ConfigOptionsEvent(
+            options=(("thought_level", "medium"), ("auto_approve", False))
+        )
+    )
+
+    assert "[config]" not in rendered.getvalue()
+
+    output.render_session_event(
+        ConfigOptionsEvent(options=(("thought_level", "high"),))
+    )
+
+    assert "[config] thought_level=high" in rendered.getvalue()
