@@ -29,6 +29,9 @@ app.add_typer(modes_app, name="modes")
 config_app = typer.Typer(help="Configuration management")
 app.add_typer(config_app, name="config")
 
+options_app = typer.Typer(help="Session config option discovery")
+app.add_typer(options_app, name="options")
+
 commands_app = typer.Typer(help="Discover available slash commands")
 app.add_typer(commands_app, name="commands")
 
@@ -477,6 +480,64 @@ def _refresh_cache_if_stale(ctx: typer.Context, agent_binary: str) -> None:
     except (ValueError, FileNotFoundError) as e:
         _console.print(f"[red][error][/red] {e}")
         raise typer.Exit(code=1) from None
+
+
+# ── options ───────────────────────────────────────────────────────────────────
+
+
+def _format_config_current(value: Any) -> str:
+    """Format a config option's current value for table display."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _format_config_values(option: dict[str, Any]) -> str:
+    """Format the allowed values advertised by a config option."""
+    if option.get("type") == "boolean":
+        return "true, false"
+    raw_options = option.get("options")
+    if not isinstance(raw_options, list):
+        return ""
+    ids = [str(o["id"]) for o in raw_options if isinstance(o, dict) and o.get("id")]
+    return ", ".join(ids)
+
+
+@options_app.command(name="list")
+def list_options(
+    ctx: typer.Context,
+) -> None:
+    """List cached session config options advertised by the agent."""
+    agent_binary = _require_agent(ctx)
+
+    _refresh_cache_if_stale(ctx, agent_binary)
+
+    config_options = agent_cache.get_config_options(agent_binary) or []
+
+    table = Table(title=f"Config Options — {agent_binary}")
+    table.add_column("ID", style="bold")
+    table.add_column("Name")
+    table.add_column("Type")
+    table.add_column("Current")
+    table.add_column("Values")
+
+    for opt in config_options:
+        if not isinstance(opt, dict):
+            continue
+        table.add_row(
+            str(opt.get("id", "")),
+            str(opt.get("name") or opt.get("id", "")),
+            str(opt.get("type", "")),
+            _format_config_current(opt.get("current_value")),
+            _format_config_values(opt),
+        )
+
+    if not table.row_count:
+        _console.print("[dim]No config options information available[/dim]")
+        return
+    _console.print(table)
 
 
 # ── models ────────────────────────────────────────────────────────────────────
