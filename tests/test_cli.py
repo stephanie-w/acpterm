@@ -539,12 +539,180 @@ def test_modes_set_forwards_cwd(
     )
 
 
+def test_options_list_displays_select_and_boolean_options(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    options = [
+        {
+            "id": "model",
+            "name": "Model",
+            "type": "select",
+            "current_value": "pro",
+            "options": [{"id": "flash"}, {"id": "pro"}],
+        },
+        {
+            "id": "thought_level",
+            "name": "Thought Level",
+            "type": "select",
+            "current_value": "medium",
+            "options": [{"id": "low"}, {"id": "medium"}, {"id": "high"}],
+        },
+        {
+            "id": "auto_approve",
+            "name": "Auto Approve",
+            "type": "boolean",
+            "current_value": False,
+        },
+    ]
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr(
+        "acpterm.cli.agent_cache.get_config_options", lambda _agent: options
+    )
+
+    result = _invoke(["-a", "fake-agent", "options", "list"])
+
+    assert result.exit_code == 0
+    assert "Config Options — fake-agent" in result.output
+    for expected in [
+        "ID",
+        "Name",
+        "Type",
+        "Current",
+        "Values",
+        "model",
+        "flash, pro",
+        "thought_level",
+        "Thought Level",
+        "select",
+        "medium",
+        "low, medium, high",
+        "auto_approve",
+        "boolean",
+        "false",
+        "true, false",
+    ]:
+        assert expected in result.output
+
+
+@pytest.mark.parametrize(
+    ("current", "expected"),
+    [(True, "true"), (False, "false")],
+    ids=["true", "false"],
+)
+def test_options_list_renders_boolean_current_value(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    current: bool,
+    expected: str,
+) -> None:
+    options = [
+        {
+            "id": "auto_approve",
+            "name": "Auto Approve",
+            "type": "boolean",
+            "current_value": current,
+        }
+    ]
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr(
+        "acpterm.cli.agent_cache.get_config_options", lambda _agent: options
+    )
+
+    result = _invoke(["-a", "fake-agent", "options", "list"])
+
+    assert result.exit_code == 0
+    rows = [line for line in result.output.splitlines() if "auto_approve" in line]
+    assert len(rows) == 1
+    cells = [cell.strip() for cell in rows[0].split("│")]
+    assert cells[4] == expected
+
+
+@pytest.mark.parametrize(
+    ("option", "expected_values"),
+    [
+        (
+            {
+                "id": "thought_level",
+                "type": "select",
+                "current_value": None,
+                "options": None,
+            },
+            "",
+        ),
+        (
+            {
+                "id": "thought_level",
+                "type": "select",
+                "current_value": None,
+                "options": [{"id": "low"}, {}, {"id": ""}, "junk"],
+            },
+            "low",
+        ),
+        (
+            {
+                "id": "thought_level",
+                "type": "select",
+                "current_value": None,
+                "options": "low",
+            },
+            "",
+        ),
+    ],
+    ids=["missing-options", "malformed-options", "non-list-options"],
+)
+def test_options_list_handles_missing_fields(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    option: dict[str, Any],
+    expected_values: str,
+) -> None:
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr(
+        "acpterm.cli.agent_cache.get_config_options", lambda _agent: [option]
+    )
+
+    result = _invoke(["-a", "fake-agent", "options", "list"])
+
+    assert result.exit_code == 0
+    rows = [line for line in result.output.splitlines() if "thought_level" in line]
+    assert len(rows) == 1
+    cells = [cell.strip() for cell in rows[0].split("│")]
+    assert cells[1] == "thought_level"
+    assert cells[2] == "thought_level"
+    assert cells[3] == "select"
+    assert cells[4] == ""
+    assert cells[5] == expected_values
+
+
+@pytest.mark.parametrize("cached", [[], None], ids=["empty", "none"])
+def test_options_list_with_empty_cache_prints_message(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch, cached: list[Any] | None
+) -> None:
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr(
+        "acpterm.cli.agent_cache.get_config_options", lambda _agent: cached
+    )
+
+    result = _invoke(["-a", "fake-agent", "options", "list"])
+
+    assert result.exit_code == 0
+    assert "No config options information available" in result.output
+
+
+def test_options_list_without_agent_exits_2(cli_env: Path) -> None:
+    result = _invoke(["options", "list"])
+
+    assert result.exit_code == 2
+    assert "no agent specified" in result.output
+
+
 @pytest.mark.parametrize(
     ("command", "cache_getter", "cached_value"),
     [
         (["models", "list"], "get_config_options", []),
         (["modes", "list"], "get_modes", None),
         (["commands", "list"], "get_commands", []),
+        (["options", "list"], "get_config_options", []),
     ],
 )
 def test_cache_refresh_forwards_cwd(
@@ -709,6 +877,19 @@ def test_readme_documents_cwd_option(cli_env: Path) -> None:
     readme = Path(__file__).parent.parent / "README.md"
 
     assert "`-C, --cwd <path>`" in readme.read_text(encoding="utf-8")
+
+
+def test_options_help_lists_list(cli_env: Path) -> None:
+    result = _invoke(["options", "--help"])
+
+    assert result.exit_code == 0
+    assert "list" in result.output
+
+
+def test_readme_documents_options_list(cli_env: Path) -> None:
+    readme = Path(__file__).parent.parent / "README.md"
+
+    assert "options list" in readme.read_text(encoding="utf-8")
 
 
 def test_prompt_help_lists_fork_option(cli_env: Path) -> None:
@@ -1258,17 +1439,21 @@ async def test_fetch_and_cache_preserves_commands_without_update(
         (["models", "list"], ValueError("no command configured")),
         (["modes", "list"], ValueError("no command configured")),
         (["commands", "list"], ValueError("no command configured")),
+        (["options", "list"], ValueError("no command configured")),
         (["models", "list"], FileNotFoundError("agent binary missing")),
         (["modes", "list"], FileNotFoundError("agent binary missing")),
         (["commands", "list"], FileNotFoundError("agent binary missing")),
+        (["options", "list"], FileNotFoundError("agent binary missing")),
     ],
     ids=[
         "models_value",
         "modes_value",
         "commands_value",
+        "options_value",
         "models_missing",
         "modes_missing",
         "commands_missing",
+        "options_missing",
     ],
 )
 def test_resolution_error_exits_1(

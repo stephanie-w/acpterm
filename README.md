@@ -174,6 +174,25 @@ Model and mode preferences are saved per-agent in `~/.acpterm/config.json` under
 }
 ```
 
+### Discovering Agent Config Options
+
+Use `options list` to see every session config option the agent advertises, including non-model options such as `thought_level` and boolean toggles. The command is read-only and refreshes the local agent cache when it is missing or stale:
+
+```bash
+acpterm -a agy options list
+```
+
+```text
+                     Config Options — agy
+┏━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━┓
+┃ ID            ┃ Name          ┃ Type    ┃ Current ┃ Values           ┃
+┡━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━┩
+│ model         │ Model         │ select  │ pro     │ flash, pro       │
+│ thought_level │ Thought Level │ select  │ medium  │ low, medium, high│
+│ auto_approve  │ Auto Approve  │ boolean │ false   │ true, false      │
+└───────────────┴───────────────┴─────────┴─────────┴──────────────────┘
+```
+
 ## Read-Only Mode
 
 You can run agents in read-only mode by passing the `--read-only` flag globally:
