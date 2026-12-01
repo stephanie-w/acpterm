@@ -8,6 +8,7 @@ from rich.markdown import Markdown
 from rich.markup import escape
 
 from .session_events import (
+    ConfigOptionsEvent,
     CONTENT_TRUNCATE_LEN,
     CurrentModeEvent,
     extract_text as _extract_text,
@@ -86,6 +87,7 @@ class _State:
         self._usage: dict[str, Any] | None = None
         self._displayed_model: str | None = None
         self._displayed_mode: str | None = None
+        self._displayed_config: dict[str, str | bool] = {}
 
     def end_stream(self) -> None:
         if self.in_stream:
@@ -220,6 +222,30 @@ def render_session_event(event: SessionEvent) -> None:
                 _state._displayed_model = model
                 _console.print(f"{_tag('model', 'dim')} {escape(model)}")
 
+        case ConfigOptionsEvent():
+            for config_id, value in event.options:
+                if config_id == "model":
+                    model = str(value)
+                    if model != _state._displayed_model:
+                        flush_output()
+                        _state._displayed_model = model
+                        _console.print(f"{_tag('model', 'dim')} {escape(model)}")
+                    continue
+                if value == _state._displayed_config.get(config_id):
+                    continue
+                flush_output()
+                _state._displayed_config[config_id] = value
+                formatted = (
+                    "true"
+                    if value is True
+                    else "false"
+                    if value is False
+                    else str(value)
+                )
+                _console.print(
+                    f"{_tag('config', 'dim')} {escape(config_id)}={escape(formatted)}"
+                )
+
         case PlanEvent():
             _state.end_stream()
             _state.flush_md()
@@ -262,17 +288,19 @@ def display_initial_session_info(session_response: SessionResponse) -> None:
     if current_mode_id:
         render_session_event(CurrentModeEvent(current_mode_id=current_mode_id))
 
-    # Print model if present in config_options
+    # Print model if present in config_options, and remember other options so
+    # later updates only print values that actually changed.
     model_from_config = False
     config_options = session_response.config_options
     if config_options:
         for opt in config_options:
             if opt.id == "model":
                 model = opt.current_value
-                if model:
+                if model and not model_from_config:
                     model_from_config = True
                     render_session_event(ModelConfigEvent(model=str(model)))
-                break
+            elif opt.current_value is not None:
+                _state._displayed_config[opt.id] = opt.current_value
 
     # Support metadata fallback for opencode
     meta = session_response.field_meta

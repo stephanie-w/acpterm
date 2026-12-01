@@ -60,6 +60,7 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 | `-r, --resume` | Resume the most recently used session for this project |
 | `-m, --model <id>` | Override or set the active model for the session |
 | `--mode <id>` | Override or set the active mode for the session |
+| `--config <key=value>` | Set an advertised session config option for `prompt`; repeat for multiple options |
 | `-y, --yes` | Auto-approve all permission requests without prompting |
 | `--read-only` | Run the agent in read-only mode (disables file modifications) |
 
@@ -92,6 +93,8 @@ acpterm -a opencode prompt -y "do stuff"                              # auto-app
 echo "explain this repo" | acpterm -a opencode prompt                  # pipe prompt from stdin
 printf "def add(a, b): return a + b\n" | acpterm -a opencode prompt "Review this function"  # combine stdin with an argument
 acpterm -a opencode prompt --file prompt.md                             # load prompt from file
+acpterm -a agy prompt --config thought_level=medium "explain this repo" # set a session config option
+acpterm -a agy prompt --config thought_level=high --config auto_approve=true "plan the refactor"
 ```
 
 ## Supported Agents
@@ -192,6 +195,15 @@ acpterm -a agy options list
 │ auto_approve  │ Auto Approve  │ boolean │ false   │ true, false      │
 └───────────────┴───────────────┴─────────┴─────────┴──────────────────┘
 ```
+
+Pass `--config key=value` to `prompt` to set any of these options for the run. Repeat the flag to set several options; `select` values are matched against the advertised choices and `boolean` options accept `true` or `false` (case-insensitive):
+
+```bash
+acpterm -a agy prompt --config thought_level=medium "explain this repository"
+acpterm -a agy prompt --config thought_level=high --config auto_approve=true "plan the refactor"
+```
+
+Unknown option IDs or invalid values produce a warning with close-match suggestions and are skipped, so the prompt still runs. Boolean options are rendered as `[config] auto_approve=true`, separate from `[model]` updates.
 
 ## Read-Only Mode
 

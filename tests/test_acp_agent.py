@@ -3384,3 +3384,211 @@ async def test_write_text_file_rejects_configured_additional_directories(
 
     assert info.value.code == -32602
     assert not (shared / "written.txt").exists()
+
+
+def _config_start_agent(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    known_options: list[dict[str, Any]] | None,
+) -> tuple[ACPAgent, _FakeConnection, StringIO]:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    conn.set_config_option.return_value = None
+    _install_start_harness(monkeypatch, conn)
+    monkeypatch.setattr(
+        "acpterm.agent_cache.get_config_options",
+        lambda *_args, **_kwargs: known_options,
+    )
+    stream = _capture_agent_console(monkeypatch)
+    agent = ACPAgent(project_root=tmp_path, silent=False, agent_binary="fake-agent")
+    return agent, conn, stream
+
+
+def _known_config_options() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "thought_level",
+            "name": "Thought Level",
+            "type": "select",
+            "current_value": "medium",
+            "options": [
+                {"id": "low", "name": "Low"},
+                {"id": "medium", "name": "Medium"},
+                {"id": "high", "name": "High"},
+            ],
+        },
+        {
+            "id": "auto_approve",
+            "name": "Auto Approve",
+            "type": "boolean",
+            "current_value": False,
+            "options": [],
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_set_config_option_dispatches_and_refreshes_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent, conn = _agent_with_conn()
+    response = acp_schema.SetSessionConfigOptionResponse(
+        config_options=[_select_option("thought_level", current_value="high")]
+    )
+    conn.set_config_option.return_value = response
+    stored: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(
+        "acpterm.agent_cache.store",
+        lambda *args, **kwargs: stored.append((args, kwargs)),
+    )
+
+    result = await agent.set_config_option("thought_level", "high")
+
+    conn.set_config_option.assert_awaited_once_with(
+        config_id="thought_level", session_id="session-1", value="high"
+    )
+    assert result is response
+    assert stored == [
+        ((agent.agent_binary,), {"config_options": response.config_options})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_set_config_option_requires_started_agent() -> None:
+    agent = ACPAgent(project_root=Path("."), silent=True)
+
+    with pytest.raises(RuntimeError, match="Agent not started"):
+        await agent.set_config_option("thought_level", "high")
+
+
+@pytest.mark.asyncio
+async def test_start_config_overrides_coerces_select_and_boolean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, conn, _stream = _config_start_agent(
+        monkeypatch, tmp_path, known_options=_known_config_options()
+    )
+
+    await agent.start(
+        load_existing=False,
+        config_overrides={"thought_level": "high", "auto_approve": "TRUE"},
+    )
+
+    calls = [call.kwargs for call in conn.set_config_option.await_args_list]
+    assert calls == [
+        {"config_id": "thought_level", "session_id": "fresh", "value": "high"},
+        {"config_id": "auto_approve", "session_id": "fresh", "value": True},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_start_config_override_unknown_option_warns_and_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, conn, stream = _config_start_agent(
+        monkeypatch, tmp_path, known_options=_known_config_options()
+    )
+
+    await agent.start(load_existing=False, config_overrides={"thought_levl": "medium"})
+
+    conn.set_config_option.assert_not_awaited()
+    assert "Config option 'thought_levl' is not recognized" in stream.getvalue()
+    assert "Did you mean 'thought_level'?" in stream.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_start_config_override_invalid_select_value_warns_and_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, conn, stream = _config_start_agent(
+        monkeypatch, tmp_path, known_options=_known_config_options()
+    )
+
+    await agent.start(load_existing=False, config_overrides={"thought_level": "zzz"})
+
+    conn.set_config_option.assert_not_awaited()
+    assert "Available values: low, medium, high" in stream.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_start_config_override_invalid_boolean_value_warns_and_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, conn, stream = _config_start_agent(
+        monkeypatch, tmp_path, known_options=_known_config_options()
+    )
+
+    await agent.start(load_existing=False, config_overrides={"auto_approve": "yes"})
+
+    conn.set_config_option.assert_not_awaited()
+    assert (
+        "Boolean option 'auto_approve' expects 'true' or 'false'" in stream.getvalue()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("true", True),
+        ("TRUE", True),
+        ("false", False),
+        ("False", False),
+    ],
+)
+async def test_start_config_override_boolean_is_case_insensitive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_value: str,
+    expected: bool,
+) -> None:
+    agent, conn, _stream = _config_start_agent(
+        monkeypatch, tmp_path, known_options=_known_config_options()
+    )
+
+    await agent.start(load_existing=False, config_overrides={"auto_approve": raw_value})
+
+    conn.set_config_option.assert_awaited_once_with(
+        config_id="auto_approve", session_id="fresh", value=expected
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [("opaque", "opaque"), (True, True)],
+    ids=["string", "boolean"],
+)
+async def test_start_config_override_without_known_options_passes_through(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_value: str | bool,
+    expected: str | bool,
+) -> None:
+    agent, conn, _stream = _config_start_agent(monkeypatch, tmp_path, known_options=[])
+
+    await agent.start(
+        load_existing=False, config_overrides={"custom_option": raw_value}
+    )
+
+    conn.set_config_option.assert_awaited_once_with(
+        config_id="custom_option", session_id="fresh", value=expected
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_config_override_request_error_warns_without_aborting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, conn, stream = _config_start_agent(monkeypatch, tmp_path, known_options=[])
+    conn.set_config_option.side_effect = RequestError(-32000, "unsupported")
+
+    await agent.start(load_existing=False, config_overrides={"thought_level": "high"})
+
+    assert agent.session_id == "fresh"
+    assert (
+        "Warning: Failed to set config option 'thought_level' to 'high'"
+        in stream.getvalue()
+    )

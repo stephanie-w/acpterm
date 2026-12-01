@@ -1811,3 +1811,99 @@ async def test_run_prompt_forwards_additional_directories_to_agent(
 def test_readme_documents_add_dir_option(cli_env: Path) -> None:
     readme = Path(__file__).parent.parent / "README.md"
     assert "--add-dir <path>" in readme.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["bad_arg", "=value", "   =value", ""],
+    ids=["no-equals", "empty-key", "blank-key", "empty"],
+)
+def test_prompt_rejects_malformed_config_without_spawning_agent(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw: str,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        ["-a", "fake-agent", "-C", str(target), "prompt", "--config", raw, "hello"]
+    )
+
+    assert result.exit_code == 1
+    assert "Invalid --config value" in result.output
+    assert "Expected key=value" in result.output
+    run_prompt.assert_not_awaited()
+
+
+def test_prompt_forwards_repeatable_config_overrides(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "prompt",
+            "--config",
+            "thought_level=medium",
+            "--config",
+            "auto_approve=true",
+            "--config",
+            "thought_level=high",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    overrides = run_prompt.await_args.kwargs["config_overrides"]
+    assert overrides == {"thought_level": "high", "auto_approve": "true"}
+    assert list(overrides) == ["thought_level", "auto_approve"]
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_forwards_config_overrides_to_agent_start(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    created = _install_fork_agent(monkeypatch)
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        persist=False,
+        config_overrides={"thought_level": "medium", "auto_approve": "true"},
+        project_root=target,
+    )
+
+    assert created[0].start_kwargs is not None
+    assert created[0].start_kwargs["config_overrides"] == {
+        "thought_level": "medium",
+        "auto_approve": "true",
+    }
+
+
+def test_prompt_help_documents_config_option(cli_env: Path) -> None:
+    result = _invoke(["prompt", "--help"])
+
+    assert result.exit_code == 0
+    assert "--config" in result.output
+    assert "KEY=VALUE" in result.output
+    assert "thought_level" in result.output
+
+
+def test_readme_documents_config_option(cli_env: Path) -> None:
+    readme = Path(__file__).parent.parent / "README.md"
+
+    assert "--config thought_level=" in readme.read_text(encoding="utf-8")
