@@ -148,6 +148,26 @@ class AvailableCommandsEvent:
     commands: list[Any]
 
 
+@dataclass(frozen=True, slots=True)
+class CompactionUpdateEvent:
+    """A lifecycle update for an agent-initiated context compaction."""
+
+    compaction_id: str
+    status: str
+    summary_text: str | None = None
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionSummaryChunkEvent:
+    """A streamed chunk appended to a compaction's summary."""
+
+    compaction_id: str
+    text: str
+
+
+type CompactionEvent = CompactionUpdateEvent | CompactionSummaryChunkEvent
+
 type SessionEvent = (
     ThoughtChunkEvent
     | MessageChunkEvent
@@ -159,6 +179,8 @@ type SessionEvent = (
     | ConfigOptionsEvent
     | PlanEvent
     | AvailableCommandsEvent
+    | CompactionUpdateEvent
+    | CompactionSummaryChunkEvent
 )
 
 type SessionEventObserver = Callable[[SessionEvent], None]
@@ -404,5 +426,26 @@ def normalize_session_update(update: SessionUpdate) -> SessionEvent | None:
     if session_update == "available_commands_update":
         commands = cast(acp_schema.AvailableCommandsUpdate, update).available_commands
         return AvailableCommandsEvent(commands=list(commands or []))
+
+    if session_update == "compaction_update":
+        compaction = cast(acp_schema.SessionUpdateCompactionUpdate, update)
+        summary_text: str | None = None
+        if compaction.summary is not None:
+            summary_text = "\n".join(
+                text for block in compaction.summary if (text := extract_text(block))
+            )
+        return CompactionUpdateEvent(
+            compaction_id=compaction.compaction_id,
+            status=compaction.status,
+            summary_text=summary_text,
+            error=compaction.error,
+        )
+
+    if session_update == "compaction_summary_chunk":
+        chunk = cast(acp_schema.SessionUpdateCompactionSummaryChunk, update)
+        return CompactionSummaryChunkEvent(
+            compaction_id=chunk.compaction_id,
+            text=extract_text(chunk.content),
+        )
 
     return None
