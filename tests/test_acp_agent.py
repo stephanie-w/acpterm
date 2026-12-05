@@ -38,6 +38,7 @@ from acpterm.cli import _fetch_and_cache_agent_info
 from acpterm.hooks import HookDefinition
 from acpterm.session_events import (
     AvailableCommandsEvent,
+    CompactionUpdateEvent,
     MessageChunkEvent,
     normalize_session_update,
     ThoughtChunkEvent,
@@ -3767,3 +3768,156 @@ async def test_start_config_override_request_error_warns_without_aborting(
         "Warning: Failed to set config option 'thought_level' to 'high'"
         in stream.getvalue()
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enable_compaction", "advertised"),
+    [(True, True), (False, False)],
+    ids=["enabled", "disabled"],
+)
+async def test_start_advertises_compaction_capability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enable_compaction: bool,
+    advertised: bool,
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=True,
+        enable_compaction=enable_compaction,
+    )
+    await agent.start(load_existing=False)
+
+    call = conn.initialize.await_args
+    assert call is not None
+    session_capabilities = call.kwargs["client_capabilities"].session
+    assert session_capabilities is not None
+    if advertised:
+        assert isinstance(
+            session_capabilities.compaction, acp_schema.CompactionCapabilities
+        )
+    else:
+        assert session_capabilities.compaction is None
+
+
+def _install_capturing_start_harness(
+    monkeypatch: pytest.MonkeyPatch,
+    conn: _FakeConnection,
+    captured: dict[str, AgentClient],
+) -> None:
+    def capture_client(client: AgentClient, *_args: object, **_kwargs: object) -> Any:
+        captured["client"] = client
+        return conn
+
+    monkeypatch.setattr(
+        "acpterm.acp_agent.spawn_stdio_transport",
+        lambda *_a, **_k: _FakeTransport(),
+    )
+    monkeypatch.setattr("acpterm.acp_agent.ClientSideConnection", capture_client)
+    monkeypatch.setattr(
+        "acpterm.acp_agent.resolve_agent_command", lambda _name: ["fake-agent"]
+    )
+    monkeypatch.setattr("acpterm.agent_cache.store", lambda *_a, **_k: None)
+    monkeypatch.setattr("acpterm.config.Config.load", lambda: _NoConfig())
+
+
+def _compaction_update_event(
+    status: str = "in_progress",
+) -> acp_schema.SessionUpdateCompactionUpdate:
+    return acp_schema.SessionUpdateCompactionUpdate(
+        compaction_id="compact-1",
+        status=status,
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_records_compaction_events_and_invokes_callback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    captured: dict[str, AgentClient] = {}
+    _install_capturing_start_harness(monkeypatch, conn, captured)
+    received: list[Any] = []
+    recorder = TranscriptRecorder("prompt")
+
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=True,
+        transcript_recorder=recorder,
+        on_compaction=received.append,
+    )
+    await agent.start(load_existing=False)
+    await captured["client"].session_update(
+        "fresh", _compaction_update_event("completed")
+    )
+
+    expected = CompactionUpdateEvent(compaction_id="compact-1", status="completed")
+    assert agent.compaction_events == (expected,)
+    assert received == [expected]
+    assert recorder.compactions["compact-1"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_start_resets_recorded_compaction_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    captured: dict[str, AgentClient] = {}
+    _install_capturing_start_harness(monkeypatch, conn, captured)
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+    await agent.start(load_existing=False)
+    await captured["client"].session_update(
+        "fresh", _compaction_update_event("completed")
+    )
+    assert len(agent.compaction_events) == 1
+
+    await agent.start(load_existing=False)
+
+    assert agent.compaction_events == ()
+
+
+@pytest.mark.asyncio
+async def test_compaction_callback_exception_is_isolated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    captured: dict[str, AgentClient] = {}
+    _install_capturing_start_harness(monkeypatch, conn, captured)
+    recorder = TranscriptRecorder("prompt")
+
+    def explode(_event: Any) -> None:
+        raise RuntimeError("callback failed")
+
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=True,
+        transcript_recorder=recorder,
+        on_compaction=explode,
+    )
+    await agent.start(load_existing=False)
+
+    with caplog.at_level(logging.ERROR, logger="acpterm.acp_agent"):
+        await captured["client"].session_update(
+            "fresh", _compaction_update_event("completed")
+        )
+
+    assert len(agent.compaction_events) == 1
+    assert recorder.compactions["compact-1"]["status"] == "completed"
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert errors[0].exc_info is not None

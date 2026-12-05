@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from contextlib import AbstractAsyncContextManager
 import logging
@@ -30,6 +30,9 @@ from .output import (
 )
 from .session_events import (
     AvailableCommandsEvent,
+    CompactionEvent,
+    CompactionSummaryChunkEvent,
+    CompactionUpdateEvent,
     ConfigOptionsEvent,
     CurrentModeEvent,
     ModelConfigEvent,
@@ -251,6 +254,7 @@ class AgentClient:
         additional_directories: Sequence[Path] | None = None,
         tool_call_hooks: list[HookDefinition] | None = None,
         verbose: bool = False,
+        extra_observers: Sequence[SessionEventObserver] | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._auto_approve = auto_approve
@@ -274,6 +278,7 @@ class AgentClient:
                 default_observers.append(recorder.record_event)
             observers = default_observers
         self._observers: list[SessionEventObserver] = list(observers)
+        self._observers.extend(extra_observers or ())
 
     def on_connect(self, conn: Any) -> None:
         pass
@@ -678,6 +683,8 @@ class ACPAgent:
         max_read_lines: int | None = 2000,
         additional_directories: Sequence[Path] | None = None,
         tool_call_hooks: list[HookDefinition] | None = None,
+        enable_compaction: bool = True,
+        on_compaction: Callable[[CompactionEvent], None] | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self.project_root_path = project_root
@@ -696,6 +703,9 @@ class ACPAgent:
                 directory.resolve() for directory in (additional_directories or ())
             )
         )
+        self._enable_compaction = enable_compaction
+        self._on_compaction = on_compaction
+        self._compaction_events: list[CompactionEvent] = []
 
         self._conn: ClientSideConnection | None = None
         self._process: asyncio.subprocess.Process | None = None
@@ -704,6 +714,19 @@ class ACPAgent:
         self._model_uses_config_option: bool | None = None
         self._supports_delete: bool = False
         self._supports_close: bool = False
+
+    @property
+    def compaction_events(self) -> tuple[CompactionEvent, ...]:
+        """Return the compaction events observed during the current session."""
+        return tuple(self._compaction_events)
+
+    def _handle_compaction_event(self, event: SessionEvent) -> None:
+        """Record compaction events and forward them to the optional callback."""
+        if not isinstance(event, CompactionUpdateEvent | CompactionSummaryChunkEvent):
+            return
+        self._compaction_events.append(event)
+        if self._on_compaction is not None:
+            self._on_compaction(event)
 
     async def start(
         self,
@@ -723,6 +746,7 @@ class ACPAgent:
                 raise ValueError("fork_from must be a non-empty session ID.")
         if not self._silent:
             reset_state()
+        self._compaction_events = []
         capabilities = acp_schema.ClientCapabilities(
             fs=acp_schema.FileSystemCapabilities(
                 read_text_file=True,
@@ -734,7 +758,12 @@ class ACPAgent:
             session=acp_schema.ClientSessionCapabilities(
                 config_options=acp_schema.SessionConfigOptionsCapabilities(
                     boolean=acp_schema.BooleanConfigOptionCapabilities()
-                )
+                ),
+                compaction=(
+                    acp_schema.CompactionCapabilities()
+                    if self._enable_compaction
+                    else None
+                ),
             ),
             terminal=False,
             plan=acp_schema.PlanCapabilities(),
@@ -753,6 +782,7 @@ class ACPAgent:
             additional_directories=self._additional_directories,
             tool_call_hooks=self._tool_call_hooks,
             verbose=self._verbose,
+            extra_observers=(self._handle_compaction_event,),
         )
         import os
 

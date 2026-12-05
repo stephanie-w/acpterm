@@ -13,6 +13,8 @@ import time
 from typing import Any
 
 from .session_events import (
+    CompactionSummaryChunkEvent,
+    CompactionUpdateEvent,
     MessageChunkEvent,
     PlanEvent,
     SessionEvent,
@@ -45,6 +47,7 @@ class TranscriptRecorder:
         self.plan_entries: list[Any] = []
         self.file_operations: list[dict[str, str | None]] = []
         self.permissions: list[dict[str, str]] = []
+        self.compactions: dict[str, dict[str, Any]] = {}
         self.usage: dict[str, Any] | None = None
         self.stop_reason: str | None = None
         self.duration_seconds: float | None = None
@@ -143,6 +146,47 @@ class TranscriptRecorder:
         """Replace the current plan entries (each update is a full snapshot)."""
         self.plan_entries = entries
 
+    def _compaction_entry(self, compaction_id: str) -> dict[str, Any]:
+        """Return the mutable compaction record, creating it when unseen."""
+        entry = self.compactions.get(compaction_id)
+        if entry is None:
+            entry = {
+                "compaction_id": compaction_id,
+                "status": "in_progress",
+                "summary": None,
+                "error": None,
+            }
+            self.compactions[compaction_id] = entry
+        return entry
+
+    def update_compaction(
+        self,
+        compaction_id: str,
+        status: str,
+        *,
+        summary: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Record a compaction lifecycle update.
+
+        ``summary`` follows ACP's complete-replacement semantics: ``None``
+        leaves any accumulated chunk text untouched, while a string (including
+        the empty string) replaces it.
+        """
+        entry = self._compaction_entry(compaction_id)
+        entry["status"] = status
+        if summary is not None:
+            entry["summary"] = summary
+        if error is not None:
+            entry["error"] = error
+
+    def append_compaction_summary(self, compaction_id: str, text: str) -> None:
+        """Append streamed summary text for a compaction, ignoring empty chunks."""
+        if not text:
+            return
+        entry = self._compaction_entry(compaction_id)
+        entry["summary"] = (entry["summary"] or "") + text
+
     def add_file_operation(
         self,
         operation: str,
@@ -202,6 +246,15 @@ class TranscriptRecorder:
                 )
             case PlanEvent():
                 self.set_plan(list(event.entries))
+            case CompactionUpdateEvent():
+                self.update_compaction(
+                    event.compaction_id,
+                    event.status,
+                    summary=event.summary_text,
+                    error=event.error,
+                )
+            case CompactionSummaryChunkEvent():
+                self.append_compaction_summary(event.compaction_id, event.text)
 
     def to_markdown(self) -> str:
         """Format the recorded session events as a clean Markdown document."""
@@ -239,6 +292,19 @@ class TranscriptRecorder:
                     priority_suffix = " *(low)*"
                 lines.append(f"- [{icon}] {content}{priority_suffix}")
             lines.append("")
+
+        if self.compactions:
+            lines.append("## Compaction")
+            for compaction in self.compactions.values():
+                lines.append(
+                    f"### `{compaction['compaction_id']}` - {compaction['status']}"
+                )
+                if compaction.get("error"):
+                    lines.append(f"**Error**: {compaction['error']}")
+                summary = compaction.get("summary")
+                if summary:
+                    lines.append("> " + summary.replace("\n", "\n> "))
+                lines.append("")
 
         if self.tool_calls:
             lines.append("## Tools Called")

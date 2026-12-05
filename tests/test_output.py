@@ -9,6 +9,8 @@ from rich.console import Console
 
 from acpterm import output
 from acpterm.session_events import (
+    CompactionSummaryChunkEvent,
+    CompactionUpdateEvent,
     ConfigOptionsEvent,
     CurrentModeEvent,
     MessageChunkEvent,
@@ -583,3 +585,106 @@ def test_display_initial_session_info_seeds_non_model_config_state(
     )
 
     assert "[config] thought_level=high" in rendered.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("in_progress", "[compaction] in_progress"),
+        ("completed", "[compaction] completed"),
+        ("failed", "[compaction] failed"),
+        ("cancelled", "[compaction] cancelled"),
+        ("unknown_status", "[compaction] unknown_status"),
+    ],
+)
+def test_compaction_update_renders_status(
+    rendered: StringIO, status: str, expected: str
+) -> None:
+    output.render_session_event(
+        CompactionUpdateEvent(compaction_id="compact-1", status=status)
+    )
+
+    assert expected in rendered.getvalue()
+
+
+def test_compaction_update_renders_escaped_error_and_indented_summary(
+    rendered: StringIO,
+) -> None:
+    output.render_session_event(
+        CompactionUpdateEvent(
+            compaction_id="compact-1",
+            status="failed[red]",
+            summary_text="summary [bold]line[/bold]\nsecond",
+            error="boom[red]",
+        )
+    )
+
+    text = rendered.getvalue()
+    assert "[compaction] failed[red]: boom[red]" in text
+    assert "  summary [bold]line[/bold]\n  second" in text
+    assert "\x1b" not in text
+
+
+def test_compaction_update_flushes_buffered_markdown_first(
+    rendered: StringIO,
+) -> None:
+    output.render_session_event(MessageChunkEvent(message_id="m1", text="hello"))
+    output.render_session_event(
+        CompactionUpdateEvent(compaction_id="compact-1", status="in_progress")
+    )
+
+    text = rendered.getvalue()
+    assert text.index("hello") < text.index("[compaction] in_progress")
+
+
+def test_compaction_summary_chunks_stream_inline_per_compaction(
+    rendered: StringIO,
+) -> None:
+    output.render_session_event(
+        CompactionSummaryChunkEvent(compaction_id="compact-1", text="Hello ")
+    )
+    output.render_session_event(
+        CompactionSummaryChunkEvent(compaction_id="compact-1", text="world")
+    )
+    output.render_session_event(
+        CompactionSummaryChunkEvent(compaction_id="compact-2", text="Other")
+    )
+    output.render_session_event(
+        CompactionSummaryChunkEvent(compaction_id="compact-1", text="Again")
+    )
+
+    text = rendered.getvalue()
+    assert text.count("[compaction]") == 3
+    assert "[compaction] Hello world\n" in text
+    assert "[compaction] Other\n" in text
+    assert "[compaction] Again" in text
+
+
+def test_compaction_summary_chunk_flushes_markdown_and_ignores_empty(
+    rendered: StringIO,
+) -> None:
+    output.render_session_event(MessageChunkEvent(message_id="m1", text="markdown"))
+    output.render_session_event(
+        CompactionSummaryChunkEvent(compaction_id="compact-1", text="")
+    )
+
+    assert rendered.getvalue() == ""
+
+    output.render_session_event(
+        CompactionSummaryChunkEvent(compaction_id="compact-1", text="summary")
+    )
+
+    text = rendered.getvalue()
+    assert text.index("markdown") < text.index("[compaction] summary")
+
+
+def test_compaction_summary_chunk_does_not_parse_rich_markup(
+    rendered: StringIO,
+) -> None:
+    output.render_session_event(
+        CompactionSummaryChunkEvent(
+            compaction_id="compact-1", text="[bold]literal[/bold]"
+        )
+    )
+
+    assert "[compaction] [bold]literal[/bold]" in rendered.getvalue()
