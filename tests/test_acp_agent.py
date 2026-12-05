@@ -41,6 +41,7 @@ from acpterm.session_events import (
     MessageChunkEvent,
     normalize_session_update,
     ThoughtChunkEvent,
+    ToolCallStartEvent,
 )
 from acpterm.transcript import TranscriptRecorder
 
@@ -1832,6 +1833,180 @@ async def test_session_update_isolates_failing_observer(
     errors = [record for record in caplog.records if record.levelno == logging.ERROR]
     assert len(errors) == 1
     assert errors[0].exc_info is not None
+
+
+def _tool_call_start(
+    tool_call_id: str = "tc-1",
+    *,
+    title: str = "Run shell",
+    kind: acp_schema.ToolKind | None = "execute",
+    status: acp_schema.ToolCallStatus | None = "pending",
+    name: str | None = "bash",
+) -> acp_schema.ToolCallStart:
+    return acp_schema.ToolCallStart(
+        tool_call_id=tool_call_id,
+        title=title,
+        kind=kind,
+        status=status,
+        name=name,
+    )
+
+
+def _tool_call_hook_logging_to(path: Path) -> HookDefinition:
+    return HookDefinition(
+        name="log-tool-call", on="tool_call", run=f"printf 'hook\\n' >> {path}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_tool_call_hook_fires_once_after_observers(tmp_path: Path) -> None:
+    """A start event runs observers first, then the hook exactly once."""
+    log = tmp_path / "order.log"
+
+    def observer(event: object) -> None:
+        if isinstance(event, ToolCallStartEvent):
+            with log.open("a") as handle:
+                handle.write("observer\n")
+
+    client = AgentClient(
+        project_root=tmp_path,
+        silent=True,
+        observers=[observer],
+        tool_call_hooks=[_tool_call_hook_logging_to(log)],
+    )
+
+    await client.session_update("sess-1", _tool_call_start())
+
+    assert log.read_text() == "observer\nhook\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "update",
+    [
+        acp_schema.ToolCallProgress(
+            tool_call_id="tc-1",
+            title="Run shell",
+            kind="execute",
+            status="in_progress",
+        ),
+        acp_schema.AgentMessageChunk(
+            content=acp_schema.TextContentBlock(text="hello"), message_id="m1"
+        ),
+        acp_schema.AgentThoughtChunk(
+            content=acp_schema.TextContentBlock(text="thinking"), message_id="m2"
+        ),
+    ],
+    ids=["progress", "message-chunk", "thought-chunk"],
+)
+async def test_tool_call_hook_ignores_non_start_updates(
+    update: object, tmp_path: Path
+) -> None:
+    """Only ToolCallStartEvent triggers tool_call hooks."""
+    log = tmp_path / "calls.log"
+    client = AgentClient(
+        project_root=tmp_path,
+        silent=True,
+        observers=[],
+        tool_call_hooks=[_tool_call_hook_logging_to(log)],
+    )
+
+    await client.session_update("sess-1", cast(Any, update))
+
+    assert not log.exists()
+
+
+@pytest.mark.asyncio
+async def test_tool_call_hook_exception_is_logged_and_isolated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A broken hook dispatch never aborts the session update."""
+    received: list[object] = []
+
+    async def boom(*_args: object, **_kwargs: object) -> list[str]:
+        raise RuntimeError("hook dispatch failed")
+
+    monkeypatch.setattr("acpterm.hooks.run_hooks", boom)
+    client = AgentClient(
+        project_root=tmp_path,
+        silent=True,
+        observers=[received.append],
+        tool_call_hooks=[HookDefinition(name="broken", on="tool_call", run="true")],
+    )
+
+    with caplog.at_level(logging.ERROR, logger="acpterm.acp_agent"):
+        await client.session_update("sess-1", _tool_call_start())
+
+    assert len(received) == 1
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert errors[0].exc_info is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("silent", [False, True], ids=["warning", "silent"])
+async def test_tool_call_hook_ignores_chain_prompt_with_warning(
+    silent: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chained prompts on tool_call hooks are ignored, warning only when visible."""
+    stream = StringIO()
+    console = Console(
+        file=stream,
+        width=200,
+        force_terminal=False,
+        color_system=None,
+        highlight=False,
+    )
+    monkeypatch.setattr("acpterm.acp_agent._console", console)
+    client = AgentClient(
+        project_root=tmp_path,
+        silent=silent,
+        observers=[],
+        tool_call_hooks=[
+            HookDefinition(name="chain", on="tool_call", chain_prompt="follow up")
+        ],
+    )
+
+    await client.session_update("sess-1", _tool_call_start())
+
+    output = stream.getvalue()
+    if silent:
+        assert output == ""
+    else:
+        assert "Ignoring chain_prompt on tool_call hook" in output
+
+
+@pytest.mark.asyncio
+async def test_start_forwards_tool_call_hooks_and_verbose_to_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ACPAgent passes tool_call hooks and the verbose flag to AgentClient."""
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    conn._conn = SimpleNamespace(send_request=AsyncMock(), add_observer=MagicMock())
+    _install_start_harness(monkeypatch, conn)
+    captured: dict[str, Any] = {}
+
+    class _RecordingClient:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr("acpterm.acp_agent.AgentClient", _RecordingClient)
+    hook = HookDefinition(name="log", on="tool_call", run="true")
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=True,
+        verbose=True,
+        tool_call_hooks=[hook],
+    )
+
+    await agent.start(load_existing=False)
+
+    assert captured["tool_call_hooks"] == [hook]
+    assert captured["verbose"] is True
 
 
 def test_is_method_not_found_matches_only_32601() -> None:

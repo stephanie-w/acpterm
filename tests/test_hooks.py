@@ -359,3 +359,134 @@ async def test_chain_prompt_mixes_placeholders_with_literal_json(
     result = await _expand(tmp_path, template)
 
     assert result == 'Agent opencode finished (end_turn). Return JSON: {"ok": true}'
+
+
+_TOOL_ENV_VARS = (
+    "ACPTERM_TOOL_CALL_ID",
+    "ACPTERM_TOOL_NAME",
+    "ACPTERM_TOOL_TITLE",
+    "ACPTERM_TOOL_KIND",
+    "ACPTERM_TOOL_STATUS",
+)
+
+_TOOL_ENV_PRINTF = (
+    'printf "%s|%s|%s|%s|%s" '
+    '"$ACPTERM_TOOL_CALL_ID" "$ACPTERM_TOOL_NAME" "$ACPTERM_TOOL_TITLE" '
+    '"$ACPTERM_TOOL_KIND" "$ACPTERM_TOOL_STATUS"'
+)
+
+
+def _tool_call_event(cwd: Path, **extra: Any) -> HookEvent:
+    return HookEvent(event_type="tool_call", session_id="sess-1", cwd=cwd, extra=extra)
+
+
+async def _capture_tool_env(
+    tmp_path: Path, event: HookEvent, monkeypatch: pytest.MonkeyPatch
+) -> str:
+    for name in _TOOL_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    output = tmp_path / "tool-env.txt"
+    hooks = [
+        HookDefinition(
+            name="capture", on=event.event_type, run=f"{_TOOL_ENV_PRINTF} > {output}"
+        )
+    ]
+
+    await run_hooks(event, hooks)
+
+    return output.read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        (
+            {
+                "tool_call_id": "tc-1",
+                "tool_name": "bash",
+                "tool_title": "Run shell",
+                "tool_kind": "execute",
+                "tool_status": "pending",
+            },
+            "tc-1|bash|Run shell|execute|pending",
+        ),
+        (
+            {
+                "tool_call_id": "tc-2",
+                "tool_name": None,
+                "tool_kind": "read",
+            },
+            "tc-2|||read|",
+        ),
+        ({}, "||||"),
+    ],
+    ids=["all-fields", "null-and-missing", "all-missing"],
+)
+async def test_tool_call_hooks_receive_tool_env_vars(
+    extra: dict[str, Any],
+    expected: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tool metadata reaches hooks; ``None`` and missing keys become empty strings."""
+    output = await _capture_tool_env(
+        tmp_path, _tool_call_event(tmp_path, **extra), monkeypatch
+    )
+
+    assert output == expected
+
+
+@pytest.mark.asyncio
+async def test_turn_end_hooks_do_not_receive_tool_env_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tool variables are scoped to ``tool_call`` events."""
+    output = await _capture_tool_env(tmp_path, _chain_event(tmp_path), monkeypatch)
+
+    assert output == "||||"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("condition", "extra", "expected"),
+    [
+        ("tool_kind == 'execute'", {"tool_kind": "execute"}, True),
+        ("tool_kind == 'execute'", {"tool_kind": "read"}, False),
+        ("tool_name == 'bash'", {"tool_name": "bash"}, True),
+        ("tool_name == 'bash'", {"tool_name": None}, False),
+        ("tool_title != ''", {"tool_title": "Run shell"}, True),
+        ("tool_title != ''", {}, False),
+        ("tool_status != 'completed'", {"tool_status": None}, True),
+        ("tool_call_id == 'tc-9'", {"tool_call_id": "tc-9"}, True),
+    ],
+    ids=[
+        "kind-execute",
+        "kind-read",
+        "name-bash",
+        "name-null",
+        "title-present",
+        "title-missing",
+        "status-null-inequality",
+        "call-id",
+    ],
+)
+async def test_tool_call_conditions_use_tool_context(
+    condition: str,
+    extra: dict[str, Any],
+    expected: bool,
+    tmp_path: Path,
+) -> None:
+    """``tool_*`` condition fields match the announced tool call metadata."""
+    hooks = [
+        HookDefinition(
+            name="conditional",
+            on="tool_call",
+            condition=condition,
+            chain_prompt="run",
+        )
+    ]
+
+    prompts = await run_hooks(_tool_call_event(tmp_path, **extra), hooks)
+
+    assert prompts == (["run"] if expected else [])

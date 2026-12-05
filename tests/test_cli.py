@@ -1577,6 +1577,61 @@ async def test_run_prompt_passes_actual_stop_reason_to_hooks_without_export(
 
 
 @pytest.mark.asyncio
+async def test_run_prompt_forwards_tool_call_hooks_to_agent(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Configured tool_call hooks reach ACPAgent alongside permission hooks."""
+    (cli_env / "config.json").write_text(
+        json.dumps(
+            {
+                "hooks": [
+                    {
+                        "name": "log-tool-call",
+                        "on": "tool_call",
+                        "condition": "tool_kind == 'execute'",
+                        "run": "true",
+                    },
+                    {"name": "other", "on": "turn_end", "run": "true"},
+                ]
+            }
+        )
+    )
+    captured: dict[str, Any] = {}
+
+    class _FakeAgent:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+            self.session_id = "sid-1"
+
+        async def start(self, **_kwargs: Any) -> None:
+            pass
+
+        async def send_prompt(self, _prompt: str, **_kwargs: Any) -> str:
+            return "end_turn"
+
+        async def delete_session(self, _session_id: str | None = None) -> bool:
+            return True
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _FakeAgent)
+
+    await _run_prompt(
+        agent_binary="fake-agent",
+        prompt_text="hello",
+        session_name="default",
+        persist=False,
+        project_root=tmp_path,
+    )
+
+    tool_call_hooks = captured["tool_call_hooks"]
+    assert [hook.name for hook in tool_call_hooks] == ["log-tool-call"]
+    assert [hook.on for hook in tool_call_hooks] == ["tool_call"]
+    assert captured["permission_hooks"] == []
+
+
+@pytest.mark.asyncio
 async def test_run_prompt_export_includes_chained_prompt_turns(
     cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

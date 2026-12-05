@@ -314,6 +314,7 @@ async def _run_prompt(
         hooks.append(HookDefinition(on="permission", run=on_permission))
 
     permission_hooks = [h for h in hooks if h.on == "permission"]
+    tool_call_hooks = [h for h in hooks if h.on == "tool_call"]
 
     agent = ACPAgent(
         project_root=project_root,
@@ -325,6 +326,7 @@ async def _run_prompt(
         transcript_recorder=recorder,
         permission_hooks=permission_hooks,
         additional_directories=additional_directories,
+        tool_call_hooks=tool_call_hooks,
     )
     try:
         try:

@@ -37,6 +37,7 @@ from .session_events import (
     SessionEvent,
     SessionEventObserver,
     SessionUpdate,
+    ToolCallStartEvent,
 )
 from .session_store import get as get_saved_session
 from .transcript import TranscriptRecorder
@@ -248,6 +249,8 @@ class AgentClient:
         max_read_lines: int | None = 2000,
         observers: Sequence[SessionEventObserver] | None = None,
         additional_directories: Sequence[Path] | None = None,
+        tool_call_hooks: list[HookDefinition] | None = None,
+        verbose: bool = False,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._auto_approve = auto_approve
@@ -256,6 +259,8 @@ class AgentClient:
         self._recorder = recorder
         self._agent_binary = agent_binary
         self._permission_hooks = permission_hooks or []
+        self._tool_call_hooks = tool_call_hooks or []
+        self._verbose = verbose
         self._project_root = project_root or Path.cwd()
         self._max_read_lines = max_read_lines
         self._additional_directories = tuple(additional_directories or ())
@@ -298,6 +303,50 @@ class AgentClient:
                 # One broken observer (e.g. rendering) must not starve the rest
                 # (e.g. the transcript recorder) of the event.
                 logger.exception("Session event observer %r failed", observer)
+
+        if self._tool_call_hooks and isinstance(event, ToolCallStartEvent):
+            await self._dispatch_tool_call_hooks(session_id, event)
+
+    async def _dispatch_tool_call_hooks(
+        self, session_id: str, event: ToolCallStartEvent
+    ) -> None:
+        """Run ``tool_call`` hooks for a newly announced tool call.
+
+        Hook failures never abort ``session_update`` because a broken hook must
+        not take down the agent stream. Chained prompts are not executed here:
+        this runs mid-turn with no prompt handle, so they are ignored with a
+        warning instead of queued.
+        """
+        from .hooks import HookEvent, run_hooks
+
+        hook_event = HookEvent(
+            event_type="tool_call",
+            session_id=session_id,
+            agent_name=self._agent_binary,
+            cwd=self._project_root,
+            extra={
+                "tool_call_id": event.tool_call_id,
+                "tool_name": event.name,
+                "tool_title": event.title,
+                "tool_kind": event.kind,
+                "tool_status": event.status,
+            },
+        )
+        try:
+            chained = await run_hooks(
+                hook_event,
+                self._tool_call_hooks,
+                verbose=self._verbose and not self._silent,
+            )
+        except Exception:
+            logger.exception("tool_call hook dispatch failed")
+            return
+
+        if chained and not self._silent:
+            _console.print(
+                "[yellow][hook:warning][/yellow] Ignoring chain_prompt on "
+                "tool_call hook (only supported for turn_end)"
+            )
 
     def _permission_response(
         self,
@@ -628,6 +677,7 @@ class ACPAgent:
         permission_hooks: list[HookDefinition] | None = None,
         max_read_lines: int | None = 2000,
         additional_directories: Sequence[Path] | None = None,
+        tool_call_hooks: list[HookDefinition] | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self.project_root_path = project_root
@@ -639,6 +689,7 @@ class ACPAgent:
         self._silent = silent
         self._transcript_recorder = transcript_recorder
         self._permission_hooks = permission_hooks or []
+        self._tool_call_hooks = tool_call_hooks or []
         self._max_read_lines = max_read_lines
         self._additional_directories = tuple(
             dict.fromkeys(
@@ -700,6 +751,8 @@ class ACPAgent:
             project_root=self.project_root_path,
             max_read_lines=self._max_read_lines,
             additional_directories=self._additional_directories,
+            tool_call_hooks=self._tool_call_hooks,
+            verbose=self._verbose,
         )
         import os
 
