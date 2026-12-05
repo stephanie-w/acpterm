@@ -263,6 +263,12 @@ acpterm -a opencode prompt -E "refactor code" -p "python3 scripts/permission_pol
 * **Exit Code 2**: Fallback (Interactive terminal prompt)
 * **Any Other Exit Code or Execution Error**: Fail-closed (Auto-Deny) — a hook that crashes, cannot be launched, or exits unexpectedly never falls through to `--yes`, silent auto-approval, or an interactive prompt.
 
+Tool Call Hooks (`"on": "tool_call"`):
+
+Configure `tool_call` hooks in `~/.acpterm/config.json` to observe tool usage as the agent works. They fire **once per announced tool call** (`ToolCallStartEvent`) and **not** on streaming progress updates, so long-running tools do not spawn duplicate hook processes. Conditions may inspect `tool_name`, `tool_title`, `tool_kind`, `tool_status`, and `tool_call_id`, and the same values are exposed through `ACPTERM_TOOL_*` environment variables.
+
+`chain_prompt` is **ignored** on `tool_call` hooks because they run mid-turn with no prompt handle; `acpterm` prints a warning when not running silently. Use a `turn_end` hook for prompt chaining.
+
 Combine transcript export with performance monitoring:
 
 ```bash
@@ -287,6 +293,11 @@ When a hook script runs, `acpterm` populates turn context as environment variabl
 | `ACPTERM_PERMISSION_TITLE` | Description of the requested permission (e.g. `Write text file src/auth.py`) |
 | `ACPTERM_PERMISSION_KIND` | Permission operation category (`read`, `write`, `execute`, `delete`) |
 | `ACPTERM_PERMISSION_PATH` | Path of file/resource affected by permission request |
+| `ACPTERM_TOOL_CALL_ID` | Identifier of the announced tool call (`tool_call` hooks only) |
+| `ACPTERM_TOOL_NAME` | Tool name as reported by the agent, e.g. `bash` (`tool_call` hooks only) |
+| `ACPTERM_TOOL_TITLE` | Human-readable tool call title (`tool_call` hooks only) |
+| `ACPTERM_TOOL_KIND` | Tool kind, e.g. `execute`, `read`, `edit` (`tool_call` hooks only) |
+| `ACPTERM_TOOL_STATUS` | Status reported with the tool call start (`tool_call` hooks only) |
 | `ACPTERM_CWD` | Absolute path to project working directory |
 
 ### 3. Chain Prompt Placeholders
@@ -295,7 +306,7 @@ When a hook script runs, `acpterm` populates turn context as environment variabl
 
 | Placeholder | Value |
 | :--- | :--- |
-| `{event}` | Event trigger type (`turn_end`, `tool_call`) |
+| `{event}` | Event trigger type (`turn_end` only; `chain_prompt` is ignored on `tool_call` hooks) |
 | `{session_id}` | Active session ID |
 | `{agent}` | Agent binary name (`opencode`, `kiro`, etc.) |
 | `{stop_reason}` | Turn stop reason (`end_turn`, `max_tokens`, `refusal`) |
@@ -323,6 +334,12 @@ Define permanent default hooks in `~/.acpterm/config.json`:
       "name": "path-policy",
       "on": "permission",
       "run": "python3 scripts/permission_policy.py"
+    },
+    {
+      "name": "log-execute-tools",
+      "on": "tool_call",
+      "condition": "tool_kind == 'execute'",
+      "run": "printf '%s %s (%s)\\n' \"$ACPTERM_EVENT\" \"$ACPTERM_TOOL_TITLE\" \"$ACPTERM_TOOL_KIND\" >> /tmp/acpterm-tool-calls.log"
     },
     {
       "name": "slow-response-alert",
@@ -369,5 +386,9 @@ close was not supported or failed.
 ## Known Limitations
 
 *   **Kiro file reading**: Kiro Engine v3 blocks `read_file` and `grep_search` tool calls at the agent level, reporting them as `failed` to the LLM without ever issuing an ACP `request_permission` call. This means acpterm's permission layer cannot intercept or approve them. Root cause: the ACP SDK serializes `FileSystemCapabilities` with `exclude_defaults=True`, so `writeTextFile: false` is omitted from the `initialize` handshake. Kiro interprets the absent field as the client not supporting fs operations and disables all fs tools (including reads). The `--trust-tools` flag on `kiro-cli` only applies to `chat` mode, not `acp` mode, so there is no CLI workaround. Known working clients (e.g. `kiro-acp-telegram-bot`) suggest recognized client names may resolve this — the exact mechanism hasn't been identified. This issue does not affect other ACP-compliant agents (e.g. opencode).
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
 
 [acp]: https://agentclientprotocol.com

@@ -180,6 +180,20 @@ async def run_hooks(
         "duration": event.duration_seconds,
     }
 
+    if event.event_type == "tool_call":
+        # Tool metadata is only meaningful for tool_call hooks. Map missing or
+        # null fields to empty strings so conditions never see the text "None".
+        tool_context = {
+            "tool_call_id": event.extra.get("tool_call_id"),
+            "tool_name": event.extra.get("tool_name"),
+            "tool_title": event.extra.get("tool_title"),
+            "tool_kind": event.extra.get("tool_kind"),
+            "tool_status": event.extra.get("tool_status"),
+        }
+        for key, value in tool_context.items():
+            env[f"ACPTERM_{key.upper()}"] = _stringify(value)
+        context.update(tool_context)
+
     for hook in matching_hooks:
         hook_label = hook.name or hook.run or "unnamed_hook"
 
