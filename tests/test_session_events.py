@@ -15,6 +15,8 @@ from acpterm import agent_cache, output
 from acpterm.acp_agent import AgentClient
 from acpterm.session_events import (
     AvailableCommandsEvent,
+    CompactionSummaryChunkEvent,
+    CompactionUpdateEvent,
     ConfigOptionsEvent,
     CurrentModeEvent,
     extract_diff_operations,
@@ -701,3 +703,186 @@ def test_normalize_empty_config_option_update_returns_none() -> None:
     update = acp_schema.ConfigOptionUpdate(config_options=[])
 
     assert normalize_session_update(update) is None
+
+
+def _compaction_update(
+    *,
+    compaction_id: str = "compact-1",
+    status: str = "in_progress",
+    summary: (
+        list[acp_schema.TextContentBlock | acp_schema.ImageContentBlock] | None
+    ) = None,
+    error: str | None = None,
+) -> acp_schema.SessionUpdateCompactionUpdate:
+    return acp_schema.SessionUpdateCompactionUpdate(
+        compaction_id=compaction_id,
+        status=status,
+        summary=summary,
+        error=error,
+    )
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected_summary"),
+    [
+        (None, None),
+        ([], ""),
+        (
+            [
+                acp_schema.TextContentBlock(text="first"),
+                acp_schema.TextContentBlock(text=""),
+                acp_schema.TextContentBlock(text="second"),
+            ],
+            "first\nsecond",
+        ),
+        (
+            [acp_schema.ImageContentBlock(data="AA==", mime_type="image/png")],
+            "",
+        ),
+    ],
+    ids=["absent", "empty", "text-blocks", "non-text-blocks"],
+)
+def test_normalize_compaction_update(
+    summary: list[acp_schema.TextContentBlock | acp_schema.ImageContentBlock] | None,
+    expected_summary: str | None,
+) -> None:
+    update = _compaction_update(
+        status="paused",
+        summary=summary,
+        error="context exhausted",
+    )
+
+    assert normalize_session_update(update) == CompactionUpdateEvent(
+        compaction_id="compact-1",
+        status="paused",
+        summary_text=expected_summary,
+        error="context exhausted",
+    )
+
+
+def test_normalize_compaction_summary_chunk() -> None:
+    update = acp_schema.SessionUpdateCompactionSummaryChunk(
+        compaction_id="compact-1",
+        content=acp_schema.TextContentBlock(text="partial summary"),
+    )
+
+    assert normalize_session_update(update) == CompactionSummaryChunkEvent(
+        compaction_id="compact-1",
+        text="partial summary",
+    )
+
+
+@pytest.mark.asyncio
+async def test_extra_observers_run_after_custom_observers() -> None:
+    order: list[str] = []
+    client = AgentClient(
+        silent=True,
+        observers=[lambda _event: order.append("custom")],
+        extra_observers=[lambda _event: order.append("extra")],
+    )
+
+    await client.session_update("session", acp_schema.UsageUpdate(used=1, size=2))
+
+    assert order == ["custom", "extra"]
+
+
+@pytest.mark.asyncio
+async def test_compaction_updates_dispatch_to_observer_and_recorder() -> None:
+    seen: list[SessionEvent] = []
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(silent=True, recorder=recorder, extra_observers=[seen.append])
+
+    await client.session_update(
+        "session",
+        _compaction_update(
+            status="completed", summary=[acp_schema.TextContentBlock(text="done")]
+        ),
+    )
+    await client.session_update(
+        "session",
+        acp_schema.SessionUpdateCompactionSummaryChunk(
+            compaction_id="compact-1",
+            content=acp_schema.TextContentBlock(text=" chunk"),
+        ),
+    )
+
+    assert seen == [
+        CompactionUpdateEvent(
+            compaction_id="compact-1",
+            status="completed",
+            summary_text="done",
+            error=None,
+        ),
+        CompactionSummaryChunkEvent(compaction_id="compact-1", text=" chunk"),
+    ]
+    assert recorder.compactions["compact-1"]["summary"] == "done chunk"
+
+
+def test_transcript_accumulates_replaces_and_exports_compaction() -> None:
+    recorder = TranscriptRecorder("prompt")
+
+    recorder.record_event(
+        CompactionSummaryChunkEvent(compaction_id="compact-1", text="hello ")
+    )
+    recorder.record_event(
+        CompactionSummaryChunkEvent(compaction_id="compact-1", text="world")
+    )
+    recorder.record_event(
+        CompactionSummaryChunkEvent(compaction_id="compact-1", text="")
+    )
+
+    assert recorder.compactions["compact-1"] == {
+        "compaction_id": "compact-1",
+        "status": "in_progress",
+        "summary": "hello world",
+        "error": None,
+    }
+
+    recorder.record_event(
+        CompactionUpdateEvent(
+            compaction_id="compact-1",
+            status="failed",
+            summary_text=None,
+            error="out of context",
+        )
+    )
+    assert recorder.compactions["compact-1"]["summary"] == "hello world"
+    assert recorder.compactions["compact-1"]["error"] == "out of context"
+
+    recorder.record_event(
+        CompactionUpdateEvent(
+            compaction_id="compact-1",
+            status="completed",
+            summary_text="replacement",
+        )
+    )
+    assert recorder.compactions["compact-1"]["status"] == "completed"
+    assert recorder.compactions["compact-1"]["summary"] == "replacement"
+
+    recorder.record_event(
+        CompactionUpdateEvent(
+            compaction_id="compact-1",
+            status="completed",
+            summary_text="",
+        )
+    )
+    assert recorder.compactions["compact-1"]["summary"] == ""
+
+    markdown = recorder.to_markdown()
+    assert "## Compaction" in markdown
+    assert "`compact-1`" in markdown
+    assert "completed" in markdown
+    assert "out of context" in markdown
+
+
+def test_transcript_compaction_summary_is_blockquoted() -> None:
+    recorder = TranscriptRecorder("prompt")
+    recorder.record_event(
+        CompactionUpdateEvent(
+            compaction_id="compact-1",
+            status="completed",
+            summary_text="line one\nline two",
+        )
+    )
+
+    assert "> line one\n> line two" in recorder.to_markdown()

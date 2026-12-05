@@ -8,6 +8,8 @@ from rich.markdown import Markdown
 from rich.markup import escape
 
 from .session_events import (
+    CompactionSummaryChunkEvent,
+    CompactionUpdateEvent,
     ConfigOptionsEvent,
     CONTENT_TRUNCATE_LEN,
     CurrentModeEvent,
@@ -63,6 +65,13 @@ _PLAN_STATUS_STYLES: dict[str, str] = {
     "pending": "dim",
     "in_progress": "yellow",
     "completed": "green",
+}
+
+_COMPACTION_STATUS_STYLES: dict[str, str] = {
+    "in_progress": "cyan",
+    "completed": "green",
+    "failed": "red",
+    "cancelled": "yellow",
 }
 
 
@@ -167,6 +176,38 @@ def render_session_event(event: SessionEvent) -> None:
             _state.end_stream()
             if event.text:
                 _state.buffer_md(event.message_id, event.text)
+
+        case CompactionUpdateEvent():
+            _state.end_stream()
+            _state.flush_md()
+            style = _COMPACTION_STATUS_STYLES.get(event.status, "dim")
+            error_suffix = f": {escape(event.error)}" if event.error else ""
+            _console.print(
+                f"{_tag('compaction', style)} {escape(event.status)}{error_suffix}"
+            )
+            if event.summary_text:
+                indented = "\n".join(
+                    f"  {line}" for line in event.summary_text.splitlines()
+                )
+                _console.print(indented, markup=False)
+
+        case CompactionSummaryChunkEvent():
+            if not event.text:
+                return
+            _state.flush_md()
+            if (
+                _state.in_stream
+                and _state.update_type == "compaction_summary_chunk"
+                and _state.msg_id == event.compaction_id
+            ):
+                _console.print(event.text, end="", markup=False)
+                return
+            _state.end_stream()
+            _console.print(f"{_tag('compaction', 'dim')} ", end="")
+            _console.print(event.text, end="", markup=False)
+            _state.in_stream = True
+            _state.update_type = "compaction_summary_chunk"
+            _state.msg_id = event.compaction_id
 
         case ToolCallStartEvent():
             _state.end_stream()
