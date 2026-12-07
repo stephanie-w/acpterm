@@ -173,6 +173,33 @@ def test_store_persists_boolean_category_and_description(cache_file: Path) -> No
     ]
 
 
+def test_store_persists_omitted_category_and_description_as_null(
+    cache_file: Path,
+) -> None:
+    agent_cache.store(
+        "agent",
+        config_options=[
+            acp_schema.SessionConfigOptionBoolean(
+                id="verbose",
+                name="Verbose",
+                current_value=True,
+            )
+        ],
+    )
+
+    assert agent_cache.get_config_options("agent") == [
+        {
+            "id": "verbose",
+            "name": "Verbose",
+            "type": "boolean",
+            "current_value": True,
+            "options": [],
+            "category": None,
+            "description": None,
+        }
+    ]
+
+
 def test_store_with_none_config_options_preserves_cached_options(
     cache_file: Path,
 ) -> None:
