@@ -125,6 +125,8 @@ def store(
                     "type": opt.type,
                     "current_value": opt.current_value,
                     "options": _serialize_select_options(opt),
+                    "category": opt.category,
+                    "description": opt.description,
                 }
             )
 

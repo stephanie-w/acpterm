@@ -116,6 +116,122 @@ def test_store_with_commands_updates_cached_commands(cache_file: Path) -> None:
     assert agent_cache.get_commands("agent") == [{"name": "new", "description": "New"}]
 
 
+def test_store_persists_select_category_and_description(cache_file: Path) -> None:
+    agent_cache.store(
+        "agent",
+        config_options=[
+            acp_schema.SessionConfigOptionSelect(
+                id="thought_level",
+                name="Thought Level",
+                category="thought_level",
+                description="Reasoning effort for responses",
+                current_value="high",
+                options=[
+                    acp_schema.SessionConfigSelectOption(value="high", name="High")
+                ],
+            )
+        ],
+    )
+
+    assert agent_cache.get_config_options("agent") == [
+        {
+            "id": "thought_level",
+            "name": "Thought Level",
+            "type": "select",
+            "current_value": "high",
+            "options": [{"id": "high", "name": "High"}],
+            "category": "thought_level",
+            "description": "Reasoning effort for responses",
+        }
+    ]
+
+
+def test_store_persists_boolean_category_and_description(cache_file: Path) -> None:
+    agent_cache.store(
+        "agent",
+        config_options=[
+            acp_schema.SessionConfigOptionBoolean(
+                id="auto",
+                name="Auto",
+                category="vendor_specific",
+                description=None,
+                current_value=False,
+            )
+        ],
+    )
+
+    assert agent_cache.get_config_options("agent") == [
+        {
+            "id": "auto",
+            "name": "Auto",
+            "type": "boolean",
+            "current_value": False,
+            "options": [],
+            "category": "vendor_specific",
+            "description": None,
+        }
+    ]
+
+
+def test_store_persists_omitted_category_and_description_as_null(
+    cache_file: Path,
+) -> None:
+    agent_cache.store(
+        "agent",
+        config_options=[
+            acp_schema.SessionConfigOptionBoolean(
+                id="verbose",
+                name="Verbose",
+                current_value=True,
+            )
+        ],
+    )
+
+    assert agent_cache.get_config_options("agent") == [
+        {
+            "id": "verbose",
+            "name": "Verbose",
+            "type": "boolean",
+            "current_value": True,
+            "options": [],
+            "category": None,
+            "description": None,
+        }
+    ]
+
+
+def test_store_with_none_config_options_preserves_cached_options(
+    cache_file: Path,
+) -> None:
+    agent_cache.store(
+        "agent",
+        config_options=[
+            acp_schema.SessionConfigOptionSelect(
+                id="thought_level",
+                name="Thought Level",
+                category="thought_level",
+                description="Reasoning effort for responses",
+                current_value="low",
+                options=[acp_schema.SessionConfigSelectOption(value="low", name="Low")],
+            )
+        ],
+    )
+
+    agent_cache.store("agent", config_options=None)
+
+    assert agent_cache.get_config_options("agent") == [
+        {
+            "id": "thought_level",
+            "name": "Thought Level",
+            "type": "select",
+            "current_value": "low",
+            "options": [{"id": "low", "name": "Low"}],
+            "category": "thought_level",
+            "description": "Reasoning effort for responses",
+        }
+    ]
+
+
 def test_store_replaces_non_dict_entry(cache_file: Path) -> None:
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     cache_file.write_text(json.dumps({"agent": "corrupt"}), encoding="utf-8")
