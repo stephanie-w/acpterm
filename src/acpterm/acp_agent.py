@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from contextlib import AbstractAsyncContextManager
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -255,6 +256,36 @@ def _validate_max_read_lines(max_read_lines: int | None) -> None:
         raise ValueError("max_read_lines must be non-negative or None")
 
 
+def _permission_payload_text(value: Any) -> str:
+    """Serialize an agent-supplied tool-call payload for hook evaluation.
+
+    ``rawInput``/``content`` are untyped protocol fields. Only JSON-like values
+    are forwarded: arbitrary objects (including test doubles) become an empty
+    string so hooks never see incidental reprs as if they were commands.
+    """
+    if value is None:
+        return ""
+    if hasattr(value, "model_dump"):
+        value = value.model_dump(exclude_none=True)
+    if not isinstance(value, str | Mapping | list | tuple):
+        return ""
+    try:
+        return json.dumps(value, default=str, sort_keys=True)
+    except (TypeError, ValueError):
+        return ""
+
+
+def _permission_command(raw_input: Any) -> str:
+    """Return the shell command carried by ``rawInput``, or an empty string."""
+    if not isinstance(raw_input, Mapping):
+        return ""
+    for key in ("command", "cmd"):
+        command = raw_input.get(key)
+        if isinstance(command, str) and command.strip():
+            return command
+    return ""
+
+
 class AgentClient:
     """Implements the ACP `Client` protocol to receive session updates from the agent."""
 
@@ -273,11 +304,13 @@ class AgentClient:
         tool_call_hooks: list[HookDefinition] | None = None,
         verbose: bool = False,
         extra_observers: Sequence[SessionEventObserver] | None = None,
+        read_only_delegate_execute: bool = False,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._auto_approve = auto_approve
         self._silent = silent
         self._read_only = read_only
+        self._read_only_delegate_execute = read_only_delegate_execute
         self._recorder = recorder
         self._agent_binary = agent_binary
         self._permission_hooks = permission_hooks or []
@@ -416,6 +449,39 @@ class AgentClient:
             )
         )
 
+    async def _run_permission_hooks(
+        self,
+        session_id: str,
+        *,
+        title: str,
+        kind_str: str,
+        name: str | None,
+        target_path: Any,
+        raw_input: Any = None,
+        content: Any = None,
+    ) -> int | None:
+        """Evaluate the registered permission hooks for a request."""
+        from .hooks import HookEvent, run_permission_hook
+
+        event = HookEvent(
+            event_type="permission",
+            session_id=session_id,
+            agent_name=self._agent_binary,
+            cwd=self._project_root,
+            extra={
+                "title": title,
+                "kind": kind_str,
+                "name": name,
+                "path": str(target_path) if target_path else "",
+                "command": _permission_command(raw_input),
+                "raw_input": _permission_payload_text(raw_input),
+                "content": _permission_payload_text(content),
+            },
+        )
+        return await run_permission_hook(
+            event, self._permission_hooks, verbose=not self._silent
+        )
+
     async def request_permission(
         self,
         session_id: str,
@@ -430,6 +496,8 @@ class AgentClient:
         target_path = getattr(tool_call, "path", None) or getattr(
             tool_call, "uri", None
         )
+        raw_input = getattr(tool_call, "rawInput", None)
+        content = getattr(tool_call, "content", None)
 
         if not self._silent:
             name_suffix = f" {_tag(name)}" if name else ""
@@ -444,31 +512,43 @@ class AgentClient:
                 _console.print("[dim]  Auto-approved (read-only safe)[/dim]")
             return self._permission_response(title, kind_str, options)
 
-        # Read-only is a hard boundary: hooks, --yes/silent auto-approval, and the
-        # interactive prompt must not be able to approve a mutating operation.
+        # Read-only is a hard boundary for mutating kinds. An explicit opt-in may
+        # delegate shell-command decisions to permission hooks. Hooks only see
+        # agent-supplied fields and rawInput.command, which are not verified
+        # against the command the agent actually executes. Hooks, --yes/silent
+        # auto-approval, and the interactive prompt must never approve anything
+        # else.
         if self._read_only:
+            if (
+                self._read_only_delegate_execute
+                and kind_str == "execute"
+                and self._permission_hooks
+            ):
+                hook_code = await self._run_permission_hooks(
+                    session_id,
+                    title=title,
+                    kind_str=kind_str,
+                    name=name,
+                    target_path=target_path,
+                    raw_input=raw_input,
+                    content=content,
+                )
+                if hook_code == 0:
+                    return self._permission_response(title, kind_str, options)
             if not self._silent:
                 _console.print("[dim]  Denied (read-only)[/dim]")
             return self._deny_response(title, kind_str, options)
 
         # Check for permission hooks if defined
         if self._permission_hooks:
-            from .hooks import HookEvent, run_permission_hook
-
-            event = HookEvent(
-                event_type="permission",
-                session_id=session_id,
-                agent_name=self._agent_binary,
-                cwd=self._project_root,
-                extra={
-                    "title": title,
-                    "kind": kind_str,
-                    "name": name,
-                    "path": str(target_path) if target_path else "",
-                },
-            )
-            hook_code = await run_permission_hook(
-                event, self._permission_hooks, verbose=not self._silent
+            hook_code = await self._run_permission_hooks(
+                session_id,
+                title=title,
+                kind_str=kind_str,
+                name=name,
+                target_path=target_path,
+                raw_input=raw_input,
+                content=content,
             )
             if hook_code == 0:
                 return self._permission_response(title, kind_str, options)
@@ -713,6 +793,7 @@ class ACPAgent:
         tool_call_hooks: list[HookDefinition] | None = None,
         enable_compaction: bool = True,
         on_compaction: Callable[[CompactionEvent], None] | None = None,
+        read_only_delegate_execute: bool = False,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self.project_root_path = project_root
@@ -721,6 +802,7 @@ class ACPAgent:
         self._auto_approve = auto_approve
         self._verbose = verbose
         self._read_only = read_only
+        self._read_only_delegate_execute = read_only_delegate_execute
         self._silent = silent
         self._transcript_recorder = transcript_recorder
         self._permission_hooks = permission_hooks or []
@@ -811,6 +893,7 @@ class ACPAgent:
             tool_call_hooks=self._tool_call_hooks,
             verbose=self._verbose,
             extra_observers=(self._handle_compaction_event,),
+            read_only_delegate_execute=self._read_only_delegate_execute,
         )
         import os
 
