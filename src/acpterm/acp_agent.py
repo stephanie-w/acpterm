@@ -513,10 +513,11 @@ class AgentClient:
             return self._permission_response(title, kind_str, options)
 
         # Read-only is a hard boundary for mutating kinds. An explicit opt-in may
-        # delegate shell-command decisions to permission hooks, which receive
-        # the command from rawInput so policies can match the real invocation
-        # rather than spoofable metadata. Hooks, --yes/silent auto-approval, and
-        # the interactive prompt must never approve anything else.
+        # delegate shell-command decisions to permission hooks. Hooks only see
+        # agent-supplied fields and rawInput.command, which are not verified
+        # against the command the agent actually executes. Hooks, --yes/silent
+        # auto-approval, and the interactive prompt must never approve anything
+        # else.
         if self._read_only:
             if (
                 self._read_only_delegate_execute
