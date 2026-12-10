@@ -273,6 +273,9 @@ async def run_permission_hook(
     env["ACPTERM_PERMISSION_TITLE"] = str(event.extra.get("title", ""))
     env["ACPTERM_PERMISSION_KIND"] = str(event.extra.get("kind", ""))
     env["ACPTERM_PERMISSION_PATH"] = str(event.extra.get("path", ""))
+    env["ACPTERM_PERMISSION_COMMAND"] = str(event.extra.get("command", ""))
+    env["ACPTERM_PERMISSION_RAW_INPUT"] = str(event.extra.get("raw_input", ""))
+    env["ACPTERM_PERMISSION_CONTENT"] = str(event.extra.get("content", ""))
     env["ACPTERM_CWD"] = str(event.cwd.absolute())
 
     context = {
@@ -282,6 +285,9 @@ async def run_permission_hook(
         "title": event.extra.get("title", ""),
         "kind": event.extra.get("kind", ""),
         "path": event.extra.get("path", ""),
+        "command": event.extra.get("command", ""),
+        "raw_input": event.extra.get("raw_input", ""),
+        "content": event.extra.get("content", ""),
     }
 
     for hook in matching_hooks:

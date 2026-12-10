@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from contextlib import AbstractAsyncContextManager
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -255,6 +256,36 @@ def _validate_max_read_lines(max_read_lines: int | None) -> None:
         raise ValueError("max_read_lines must be non-negative or None")
 
 
+def _permission_payload_text(value: Any) -> str:
+    """Serialize an agent-supplied tool-call payload for hook evaluation.
+
+    ``rawInput``/``content`` are untyped protocol fields. Only JSON-like values
+    are forwarded: arbitrary objects (including test doubles) become an empty
+    string so hooks never see incidental reprs as if they were commands.
+    """
+    if value is None:
+        return ""
+    if hasattr(value, "model_dump"):
+        value = value.model_dump(exclude_none=True)
+    if not isinstance(value, str | Mapping | list | tuple):
+        return ""
+    try:
+        return json.dumps(value, default=str, sort_keys=True)
+    except (TypeError, ValueError):
+        return ""
+
+
+def _permission_command(raw_input: Any) -> str:
+    """Return the shell command carried by ``rawInput``, or an empty string."""
+    if not isinstance(raw_input, Mapping):
+        return ""
+    for key in ("command", "cmd"):
+        command = raw_input.get(key)
+        if isinstance(command, str) and command.strip():
+            return command
+    return ""
+
+
 class AgentClient:
     """Implements the ACP `Client` protocol to receive session updates from the agent."""
 
@@ -426,6 +457,8 @@ class AgentClient:
         kind_str: str,
         name: str | None,
         target_path: Any,
+        raw_input: Any = None,
+        content: Any = None,
     ) -> int | None:
         """Evaluate the registered permission hooks for a request."""
         from .hooks import HookEvent, run_permission_hook
@@ -440,6 +473,9 @@ class AgentClient:
                 "kind": kind_str,
                 "name": name,
                 "path": str(target_path) if target_path else "",
+                "command": _permission_command(raw_input),
+                "raw_input": _permission_payload_text(raw_input),
+                "content": _permission_payload_text(content),
             },
         )
         return await run_permission_hook(
@@ -460,6 +496,8 @@ class AgentClient:
         target_path = getattr(tool_call, "path", None) or getattr(
             tool_call, "uri", None
         )
+        raw_input = getattr(tool_call, "rawInput", None)
+        content = getattr(tool_call, "content", None)
 
         if not self._silent:
             name_suffix = f" {_tag(name)}" if name else ""
@@ -475,9 +513,10 @@ class AgentClient:
             return self._permission_response(title, kind_str, options)
 
         # Read-only is a hard boundary for mutating kinds. An explicit opt-in may
-        # delegate shell-command decisions to permission hooks, but hooks,
-        # --yes/silent auto-approval, and the interactive prompt must never
-        # approve anything else.
+        # delegate shell-command decisions to permission hooks, which receive
+        # the command from rawInput so policies can match the real invocation
+        # rather than spoofable metadata. Hooks, --yes/silent auto-approval, and
+        # the interactive prompt must never approve anything else.
         if self._read_only:
             if (
                 self._read_only_delegate_execute
@@ -490,6 +529,8 @@ class AgentClient:
                     kind_str=kind_str,
                     name=name,
                     target_path=target_path,
+                    raw_input=raw_input,
+                    content=content,
                 )
                 if hook_code == 0:
                     return self._permission_response(title, kind_str, options)
@@ -505,6 +546,8 @@ class AgentClient:
                 kind_str=kind_str,
                 name=name,
                 target_path=target_path,
+                raw_input=raw_input,
+                content=content,
             )
             if hook_code == 0:
                 return self._permission_response(title, kind_str, options)

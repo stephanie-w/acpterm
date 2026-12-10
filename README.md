@@ -235,7 +235,9 @@ agent = ACPAgent(
 )
 ```
 
-This opt-in is off by default and fail-closed: `kind="execute"` is approved only when a registered `permission_hook` explicitly allows it (exit code `0`). Hook denial, fallback, missing hooks, or any error denies the request without falling through to `--yes`, silent auto-approval, or the interactive prompt. Mutating kinds other than `execute` and `fs/write_text_file` remain hard-denied regardless of the opt-in, so shell-command safety is entirely delegated to your hooks.
+This opt-in is off by default and fail-closed: `kind="execute"` is approved only when a registered `permission_hook` explicitly allows it (exit code `0`). Hook denial, fallback, missing hooks, or any error denies the request without falling through to `--yes`, silent auto-approval, or the interactive prompt. Mutating kinds other than `execute` and `fs/write_text_file` remain hard-denied regardless of the opt-in.
+
+Shell-command safety is delegated to your hooks, so the hook must match the actual command rather than agent-supplied metadata. The raw command from the tool call's `rawInput` is exposed as `ACPTERM_PERMISSION_COMMAND` (and as the `command` condition variable); the full payloads are available as `ACPTERM_PERMISSION_RAW_INPUT` and `ACPTERM_PERMISSION_CONTENT`. Agents are not required to send `rawInput`, and some omit it — when the command is empty or the input is malformed, deny the request rather than trusting `title`/`name`, which a compromised agent can set to anything.
 
 ## Prompt Size Guardrail
 

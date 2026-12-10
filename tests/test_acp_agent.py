@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from io import StringIO
+import json
 import logging
 from pathlib import Path
 import subprocess
@@ -52,7 +53,11 @@ class _SpawnShortCircuit(RuntimeError):
 
 
 def _make_tool_call(
-    kind: str, title: str = "Test tool", name: str | None = None
+    kind: str,
+    title: str = "Test tool",
+    name: str | None = None,
+    raw_input: Any = None,
+    content: Any = None,
 ) -> MagicMock:
     tc = MagicMock()
     tc.title = title
@@ -62,6 +67,8 @@ def _make_tool_call(
     tc.kind = kind_mock
     tc.path = None
     tc.uri = None
+    tc.rawInput = raw_input
+    tc.content = content
     return tc
 
 
@@ -692,6 +699,93 @@ async def test_read_only_delegate_execute_allows_execute_via_hook(
     assert recorder.permissions == [
         {"title": "Run git diff", "kind": "execute", "outcome": "approved"}
     ]
+
+
+@pytest.mark.asyncio
+async def test_read_only_delegate_execute_forwards_command_to_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delegated hook receives the raw command, not just agent metadata."""
+    captured: dict[str, Any] = {}
+
+    async def capture(event: Any, *_args: object, **_kwargs: object) -> int:
+        captured["event"] = event
+        return 1
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", capture)
+    client = AgentClient(
+        read_only=True,
+        read_only_delegate_execute=True,
+        silent=True,
+        permission_hooks=[HookDefinition(name="policy", on="permission")],
+        project_root=tmp_path,
+    )
+    tool_call = _make_tool_call(
+        "execute",
+        title="Run git diff",
+        raw_input={"command": "git diff", "description": "Show changes"},
+        content=[{"type": "terminal", "terminalId": "term-1"}],
+    )
+
+    await client.request_permission(
+        session_id="s1",
+        tool_call=tool_call,
+        options=[_make_option("allow-once", kind="allow_once")],
+    )
+
+    extra = captured["event"].extra
+    assert extra["command"] == "git diff"
+    assert json.loads(extra["raw_input"]) == {
+        "command": "git diff",
+        "description": "Show changes",
+    }
+    assert json.loads(extra["content"]) == [
+        {"terminalId": "term-1", "type": "terminal"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_input", "expected_option"),
+    [
+        ({"command": "git diff"}, "allow-once"),
+        ({"command": "rm -rf build"}, "reject-once"),
+        ({"command": "   "}, "reject-once"),
+        ({}, "reject-once"),
+        (None, "reject-once"),
+        ("git diff", "reject-once"),
+    ],
+    ids=["allowed", "disallowed", "blank", "missing", "none", "not-a-mapping"],
+)
+async def test_read_only_delegate_execute_hook_matches_command_env(
+    raw_input: Any, expected_option: str, tmp_path: Path
+) -> None:
+    """Hooks can gate execute requests by the real command; malformed input denies."""
+    client = AgentClient(
+        read_only=True,
+        read_only_delegate_execute=True,
+        silent=True,
+        permission_hooks=[
+            HookDefinition(
+                name="allow-git-diff",
+                on="permission",
+                run='[ "$ACPTERM_PERMISSION_COMMAND" = "git diff" ]',
+            )
+        ],
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("execute", title="Run shell", raw_input=raw_input),
+        options=[
+            _make_option("allow-once", kind="allow_once"),
+            _make_option("reject-once", kind="reject_once"),
+        ],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == expected_option
 
 
 @pytest.mark.asyncio
