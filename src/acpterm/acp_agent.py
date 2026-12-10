@@ -57,6 +57,9 @@ _READ_ONLY_SAFE_KINDS: frozenset[str] = frozenset({"read"})
 # Permission option kinds that represent an explicit approval.
 _ALLOW_OPTION_KINDS: frozenset[str] = frozenset({"allow_once", "allow_always"})
 
+# Permission option kinds an agent offers to decline a call without ending the turn.
+_REJECT_OPTION_KINDS: frozenset[str] = frozenset({"reject_once", "reject_always"})
+
 
 def _select_allow_option_id(options: Sequence[Any]) -> str | None:
     """Return the agent's first allow-kind option id.
@@ -72,6 +75,21 @@ def _select_allow_option_id(options: Sequence[Any]) -> str | None:
         kind = getattr(option, "kind", None)
         kind_value = getattr(kind, "value", kind)
         if kind_value in _ALLOW_OPTION_KINDS:
+            return str(option.option_id)
+    return None
+
+
+def _select_reject_option_id(options: Sequence[Any]) -> str | None:
+    """Return the agent's first reject-kind option id, if one was offered.
+
+    Selecting a reject option tells the agent the call was declined, so it can
+    continue the turn. Cancellation is reserved for agents that supply no
+    reject option and would otherwise be told the user aborted.
+    """
+    for option in options:
+        kind = getattr(option, "kind", None)
+        kind_value = getattr(kind, "value", kind)
+        if kind_value in _REJECT_OPTION_KINDS:
             return str(option.option_id)
     return None
 
@@ -362,17 +380,39 @@ class AgentClient:
         """Record and build a response selecting an allow-kind option if any."""
         option_id = _select_allow_option_id(options)
         if option_id is None:
-            if self._recorder:
-                self._recorder.add_permission(title, kind_str, "denied")
-            return acp_schema.RequestPermissionResponse(
-                outcome=acp_schema.DeniedOutcome(outcome="cancelled")
-            )
+            return self._deny_response(title, kind_str, options)
         if self._recorder:
             self._recorder.add_permission(title, kind_str, "approved")
         return acp_schema.RequestPermissionResponse(
             outcome=acp_schema.AllowedOutcome(
                 outcome="selected",
                 option_id=option_id,
+            )
+        )
+
+    def _deny_response(
+        self,
+        title: str,
+        kind_str: str,
+        options: Sequence[Any],
+    ) -> acp_schema.RequestPermissionResponse:
+        """Record a denial and decline via the agent's reject option if offered.
+
+        Agents may treat ``cancelled`` as the user aborting the whole turn, so a
+        reject selection is preferred whenever the agent offers one. Only when
+        no reject option exists do we fall back to the schema-valid cancellation.
+        """
+        if self._recorder:
+            self._recorder.add_permission(title, kind_str, "denied")
+        reject_option_id = _select_reject_option_id(options)
+        if reject_option_id is None:
+            return acp_schema.RequestPermissionResponse(
+                outcome=acp_schema.DeniedOutcome(outcome="cancelled")
+            )
+        return acp_schema.RequestPermissionResponse(
+            outcome=acp_schema.AllowedOutcome(
+                outcome="selected",
+                option_id=reject_option_id,
             )
         )
 
@@ -409,11 +449,7 @@ class AgentClient:
         if self._read_only:
             if not self._silent:
                 _console.print("[dim]  Denied (read-only)[/dim]")
-            if self._recorder:
-                self._recorder.add_permission(title, kind_str, "denied")
-            return acp_schema.RequestPermissionResponse(
-                outcome=acp_schema.DeniedOutcome(outcome="cancelled")
-            )
+            return self._deny_response(title, kind_str, options)
 
         # Check for permission hooks if defined
         if self._permission_hooks:
@@ -439,11 +475,7 @@ class AgentClient:
             # A broken hook now returns 1 too, so anything but an explicit
             # fallback must deny rather than silently reach --yes or the prompt.
             if hook_code not in (None, 2):
-                if self._recorder:
-                    self._recorder.add_permission(title, kind_str, "denied")
-                return acp_schema.RequestPermissionResponse(
-                    outcome=acp_schema.DeniedOutcome(outcome="cancelled")
-                )
+                return self._deny_response(title, kind_str, options)
 
         if self._silent or self._auto_approve:
             if not self._silent:
@@ -458,11 +490,7 @@ class AgentClient:
             approved = False
         if approved:
             return self._permission_response(title, kind_str, options)
-        if self._recorder:
-            self._recorder.add_permission(title, kind_str, "denied")
-        return acp_schema.RequestPermissionResponse(
-            outcome=acp_schema.DeniedOutcome(outcome="cancelled")
-        )
+        return self._deny_response(title, kind_str, options)
 
     def _resolve_workspace_path(
         self, path: str, *, allow_additional: bool = False

@@ -580,6 +580,60 @@ async def test_read_only_denies_mutating_kinds_despite_auto_approval(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reject_kind", ["reject_once", "reject_always"])
+async def test_read_only_denies_mutating_kind_with_reject_option(
+    reject_kind: str, tmp_path: Path
+) -> None:
+    """Read-only denial selects the agent's reject option instead of cancelling."""
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        read_only=True, silent=True, recorder=recorder, project_root=tmp_path
+    )
+    tool_call = _make_tool_call("execute", title="Run shell")
+    options = [
+        _make_option("allow-once", kind="allow_once"),
+        _make_option("reject-option", kind=reject_kind),
+    ]
+
+    resp = await client.request_permission(
+        session_id="s1", tool_call=tool_call, options=options
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "reject-option"
+    assert recorder.permissions == [
+        {"title": "Run shell", "kind": "execute", "outcome": "denied"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [[_make_option("allow-once", kind="allow_once")], []],
+    ids=["allow-only", "no-options"],
+)
+async def test_denial_without_reject_option_falls_back_to_cancelled(
+    options: list[Any], tmp_path: Path
+) -> None:
+    """Without a reject option the denial stays a schema-valid cancellation."""
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        read_only=True, silent=True, recorder=recorder, project_root=tmp_path
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("execute", title="Run shell"),
+        options=options,
+    )
+
+    assert resp.outcome.outcome == "cancelled"
+    assert recorder.permissions == [
+        {"title": "Run shell", "kind": "execute", "outcome": "denied"}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_read_only_does_not_run_permission_hooks_for_mutating_kinds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -630,6 +684,90 @@ async def test_permission_hook_failure_denies_and_records_denied(
 
     assert resp.outcome.outcome == "cancelled"
     assert recorder.permissions[-1]["outcome"] == "denied"
+
+
+@pytest.mark.asyncio
+async def test_permission_hook_failure_selects_reject_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing hook declines via the reject option rather than cancelling."""
+
+    async def broken_hook(*_args: object, **_kwargs: object) -> int:
+        return 1
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", broken_hook)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        silent=True,
+        auto_approve=True,
+        recorder=recorder,
+        permission_hooks=[HookDefinition(name="broken", on="permission")],
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit"),
+        options=[
+            _make_option("allow-once", kind="allow_once"),
+            _make_option("reject-once", kind="reject_once"),
+        ],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "reject-once"
+    assert recorder.permissions[-1]["outcome"] == "denied"
+
+
+@pytest.mark.asyncio
+async def test_auto_approval_without_allow_option_selects_reject_option(
+    tmp_path: Path,
+) -> None:
+    """An approval path that finds no allow option declines, not cancels."""
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        silent=True,
+        auto_approve=True,
+        recorder=recorder,
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit"),
+        options=[_make_option("reject-always", kind="reject_always")],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "reject-always"
+    assert recorder.permissions[-1]["outcome"] == "denied"
+
+
+@pytest.mark.asyncio
+async def test_interactive_decline_selects_reject_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interactive decline selects the reject option rather than cancelling."""
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        read_only=False, silent=False, recorder=recorder, project_root=tmp_path
+    )
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", lambda *_a, **_kw: False)
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="Edit File src/foo.py"),
+        options=[
+            _make_option("allow-once", kind="allow_once"),
+            _make_option("reject-once", kind="reject_once"),
+        ],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "reject-once"
+    assert recorder.permissions == [
+        {"title": "Edit File src/foo.py", "kind": "edit", "outcome": "denied"}
+    ]
 
 
 @pytest.mark.asyncio
@@ -902,7 +1040,8 @@ async def test_permission_with_only_reject_options_denies(
         session_id="s1", tool_call=tool_call, options=options
     )
 
-    assert resp.outcome.outcome == "cancelled"
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "decline-once"
     assert recorder.permissions[-1]["outcome"] == "denied"
 
 
