@@ -216,6 +216,26 @@ acpterm -a opencode --read-only prompt -E "analyze the entry point and list its 
 In read-only mode:
 - The client advertises `writeTextFile: false` capability during the initial connection handshake. Compliant agents will automatically disable file-writing tools.
 - If the agent attempts to call a write operation regardless, the client intercepts and blocks it, raising a runtime error to protect your codebase from any modifications.
+- Permission requests for `read` are auto-approved; every other permission kind is denied by default.
+
+If you use the Python API and need shell commands (`kind="execute"`) evaluated by your own policy, pass `read_only_delegate_execute=True` to `ACPAgent`:
+
+```python
+from pathlib import Path
+from acpterm.acp_agent import ACPAgent
+from acpterm.hooks import HookDefinition
+
+agent = ACPAgent(
+    project_root=Path("."),
+    read_only=True,
+    read_only_delegate_execute=True,
+    permission_hooks=[
+        HookDefinition(name="allowlist", on="permission", run="python3 policy.py")
+    ],
+)
+```
+
+This opt-in is off by default and fail-closed: `kind="execute"` is approved only when a registered `permission_hook` explicitly allows it (exit code `0`). Hook denial, fallback, missing hooks, or any error denies the request without falling through to `--yes`, silent auto-approval, or the interactive prompt. Mutating kinds other than `execute` and `fs/write_text_file` remain hard-denied regardless of the opt-in, so shell-command safety is entirely delegated to your hooks.
 
 ## Prompt Size Guardrail
 

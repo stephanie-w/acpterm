@@ -659,6 +659,215 @@ async def test_read_only_does_not_run_permission_hooks_for_mutating_kinds(
 
 
 @pytest.mark.asyncio
+async def test_read_only_delegate_execute_allows_execute_via_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit hook allow approves kind='execute' when delegation is enabled."""
+
+    async def approve(*_args: object, **_kwargs: object) -> int:
+        return 0
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", approve)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        read_only=True,
+        read_only_delegate_execute=True,
+        silent=True,
+        recorder=recorder,
+        permission_hooks=[HookDefinition(name="allow", on="permission")],
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("execute", title="Run git diff"),
+        options=[
+            _make_option("allow-once", kind="allow_once"),
+            _make_option("reject-once", kind="reject_once"),
+        ],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "allow-once"
+    assert recorder.permissions == [
+        {"title": "Run git diff", "kind": "execute", "outcome": "approved"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook_code", [1, 2, None, 42], ids=str)
+@pytest.mark.parametrize(
+    ("silent", "auto_approve"),
+    [(True, False), (False, True), (True, True), (False, False)],
+)
+async def test_read_only_delegate_execute_fail_closed(
+    hook_code: int | None,
+    silent: bool,
+    auto_approve: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only an explicit hook allow may approve; every fallback path denies."""
+
+    async def result(*_args: object, **_kwargs: object) -> int | None:
+        return hook_code
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", result)
+
+    def fail_prompt(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("interactive prompt must not run when delegation denies")
+
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fail_prompt)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        read_only=True,
+        read_only_delegate_execute=True,
+        silent=silent,
+        auto_approve=auto_approve,
+        recorder=recorder,
+        permission_hooks=[HookDefinition(name="policy", on="permission")],
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("execute", title="Run rg"),
+        options=[
+            _make_option("allow-once", kind="allow_once"),
+            _make_option("reject-once", kind="reject_once"),
+        ],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "reject-once"
+    assert recorder.permissions == [
+        {"title": "Run rg", "kind": "execute", "outcome": "denied"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_read_only_delegate_execute_fail_closed_without_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Delegation without registered hooks denies instead of auto-approving."""
+
+    async def fail_hook(*_args: object, **_kwargs: object) -> int:
+        raise AssertionError("no hook can run when none are registered")
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", fail_hook)
+    client = AgentClient(
+        read_only=True,
+        read_only_delegate_execute=True,
+        silent=True,
+        auto_approve=True,
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("execute", title="Run fd"),
+        options=[
+            _make_option("allow-once", kind="allow_once"),
+            _make_option("reject-once", kind="reject_once"),
+        ],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "reject-once"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["edit", "write", "delete", "other", "unknown"])
+async def test_read_only_delegate_execute_denies_mutating_kinds(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Delegation never opens the door to non-execute mutating kinds."""
+
+    async def fail_hook(*_args: object, **_kwargs: object) -> int:
+        raise AssertionError(f"permission hook must not run for kind={kind}")
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", fail_hook)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        read_only=True,
+        read_only_delegate_execute=True,
+        silent=True,
+        recorder=recorder,
+        permission_hooks=[HookDefinition(name="allow", on="permission")],
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call(kind, title=f"Do {kind}"),
+        options=[
+            _make_option("allow-once", kind="allow_once"),
+            _make_option("reject-once", kind="reject_once"),
+        ],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "reject-once"
+    assert recorder.permissions == [
+        {"title": f"Do {kind}", "kind": kind, "outcome": "denied"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_read_only_delegate_execute_keeps_write_text_file_blocked(
+    tmp_path: Path,
+) -> None:
+    """The delegated execute opt-in does not relax filesystem write protection."""
+    client = AgentClient(
+        read_only=True,
+        read_only_delegate_execute=True,
+        silent=True,
+        permission_hooks=[HookDefinition(name="allow", on="permission", run="true")],
+        project_root=tmp_path,
+    )
+
+    with pytest.raises(RequestError) as info:
+        await client.write_text_file(session_id="s1", path="src/foo.py", content="oops")
+
+    assert info.value.code == -32602
+    assert not (tmp_path / "src" / "foo.py").exists()
+
+
+@pytest.mark.asyncio
+async def test_read_only_delegate_execute_forwarded_to_client_on_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ACPAgent forwards the opt-in to AgentClient while keeping writes disabled."""
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    conn._conn = SimpleNamespace(send_request=AsyncMock(), add_observer=MagicMock())
+    _install_start_harness(monkeypatch, conn)
+    captured: dict[str, Any] = {}
+
+    class _RecordingClient:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr("acpterm.acp_agent.AgentClient", _RecordingClient)
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=True,
+        read_only=True,
+        read_only_delegate_execute=True,
+    )
+
+    await agent.start(load_existing=False)
+
+    assert captured["read_only"] is True
+    assert captured["read_only_delegate_execute"] is True
+    initialize_call = conn.initialize.await_args
+    assert initialize_call is not None
+    capabilities = initialize_call.kwargs["client_capabilities"]
+    assert capabilities.fs.write_text_file is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("exit_code", [127, 42])
 async def test_permission_hook_failure_denies_and_records_denied(
     exit_code: int, tmp_path: Path
