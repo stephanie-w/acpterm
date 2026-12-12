@@ -25,6 +25,7 @@ from acpterm import (
 from acpterm.acp_agent import (
     _has_model_config_option,
     _is_method_not_found,
+    _permission_path,
     _supports_additional_directories,
     _supports_close_session,
     _supports_delete_session,
@@ -58,18 +59,18 @@ def _make_tool_call(
     name: str | None = None,
     raw_input: Any = None,
     content: Any = None,
-) -> MagicMock:
-    tc = MagicMock()
-    tc.title = title
-    tc.name = name
-    kind_mock = MagicMock()
-    kind_mock.value = kind
-    tc.kind = kind_mock
-    tc.path = None
-    tc.uri = None
-    tc.rawInput = raw_input
-    tc.content = content
-    return tc
+) -> acp_schema.ToolCallUpdate:
+    # Build a real ToolCallUpdate without validation so tests can model agents
+    # that send out-of-schema kinds or unparsed content verbatim.
+    return acp_schema.ToolCallUpdate.model_construct(
+        tool_call_id="test-call",
+        kind=kind,
+        title=title,
+        name=name,
+        raw_input=raw_input,
+        content=content,
+        locations=None,
+    )
 
 
 def _make_option(
@@ -96,7 +97,7 @@ def _approval_client(
     recorder: TranscriptRecorder,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[AgentClient, MagicMock]:
+) -> tuple[AgentClient, acp_schema.ToolCallUpdate]:
     """Build a client whose request_permission reaches the given approval path."""
     if path == "read_only":
         client = AgentClient(
@@ -502,6 +503,297 @@ async def test_caching_client_capabilities(monkeypatch: pytest.MonkeyPatch) -> N
     assert call is not None
     capabilities = call.kwargs["client_capabilities"]
     assert capabilities.terminal is False
+
+
+def _permission_options() -> list[acp_schema.PermissionOption]:
+    return [
+        acp_schema.PermissionOption(option_id="allow", name="Allow", kind="allow_once"),
+        acp_schema.PermissionOption(
+            option_id="reject", name="Reject", kind="reject_once"
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_permission_tool_call_update_populates_path_command_and_raw_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real ACP ToolCallUpdate locations and raw_input reach the hook environment."""
+    captured: dict[str, Any] = {}
+
+    async def capture(event: Any, *_args: object, **_kwargs: object) -> int:
+        captured["event"] = event
+        return 1
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", capture)
+    client = AgentClient(
+        silent=True,
+        permission_hooks=[HookDefinition(name="capture", on="permission")],
+        project_root=tmp_path,
+    )
+    tool_call = acp_schema.ToolCallUpdate(
+        tool_call_id="call-1",
+        kind="read",
+        title="Access paths outside trusted directories",
+        locations=[acp_schema.ToolCallLocation(path="/etc/hosts")],
+        raw_input={"path": "/etc/hosts", "command": "cat /etc/hosts"},
+    )
+
+    await client.request_permission(
+        session_id="s1", tool_call=tool_call, options=_permission_options()
+    )
+
+    extra = captured["event"].extra
+    assert extra["path"] == "/etc/hosts"
+    assert extra["command"] == "cat /etc/hosts"
+    assert json.loads(extra["raw_input"]) == {
+        "path": "/etc/hosts",
+        "command": "cat /etc/hosts",
+    }
+
+
+@pytest.mark.parametrize(
+    ("tool_call", "raw_input", "expected"),
+    [
+        pytest.param(
+            SimpleNamespace(
+                path="/legacy/path",
+                uri="/legacy/uri",
+                locations=[{"path": "/loc"}],
+            ),
+            {"path": "/raw"},
+            "/legacy/path",
+            id="tool-call-path",
+        ),
+        pytest.param(
+            SimpleNamespace(path=None, uri="/legacy/uri", locations=[{"path": "/loc"}]),
+            {"path": "/raw"},
+            "/legacy/uri",
+            id="tool-call-uri",
+        ),
+        pytest.param(
+            SimpleNamespace(path=None, uri=None, locations=[{"path": "/loc"}]),
+            {"path": "/raw"},
+            "/loc",
+            id="locations-mapping",
+        ),
+        pytest.param(
+            SimpleNamespace(
+                path=None,
+                uri=None,
+                locations=[SimpleNamespace(path="/loc/object")],
+            ),
+            {"path": "/raw"},
+            "/loc/object",
+            id="locations-object",
+        ),
+        pytest.param(
+            SimpleNamespace(
+                locations=[
+                    {"path": "   "},
+                    {"path": 42},
+                    SimpleNamespace(path="/loc/second"),
+                ]
+            ),
+            None,
+            "/loc/second",
+            id="locations-skip-invalid",
+        ),
+        pytest.param(
+            SimpleNamespace(path=Path("/path/object")),
+            None,
+            "/path/object",
+            id="path-object",
+        ),
+        pytest.param(
+            SimpleNamespace(),
+            {"path": "/raw/path", "file_path": "/raw/file"},
+            "/raw/path",
+            id="raw-input-path",
+        ),
+        pytest.param(
+            SimpleNamespace(),
+            {"file_path": "/raw/file", "filePath": "/raw/f2"},
+            "/raw/file",
+            id="raw-input-file-path",
+        ),
+        pytest.param(
+            SimpleNamespace(),
+            {"filePath": "/raw/f2", "uri": "/raw/uri"},
+            "/raw/f2",
+            id="raw-input-file-path-camel",
+        ),
+        pytest.param(
+            SimpleNamespace(),
+            {"uri": "/raw/uri", "target_path": "/raw/target"},
+            "/raw/uri",
+            id="raw-input-uri",
+        ),
+        pytest.param(
+            SimpleNamespace(),
+            {"target_path": "/raw/target"},
+            "/raw/target",
+            id="raw-input-target-path",
+        ),
+        pytest.param(
+            SimpleNamespace(path=MagicMock(), uri="   ", locations=[]),
+            {
+                "path": 7,
+                "file_path": None,
+                "filePath": [],
+                "uri": {},
+                "target_path": "",
+            },
+            "",
+            id="rejects-non-path-types",
+        ),
+        pytest.param(SimpleNamespace(), None, "", id="missing"),
+    ],
+)
+def test_permission_path_precedence_and_bad_inputs(
+    tool_call: Any, raw_input: Any, expected: str
+) -> None:
+    """Path sources follow strict precedence and reject blank or non-path values."""
+    assert _permission_path(tool_call, raw_input) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hook_code", "expected_option", "expected_outcome"),
+    [
+        (0, "allow", "approved"),
+        (1, "reject", "denied"),
+        (2, "allow", "approved"),
+        (None, "allow", "approved"),
+        (42, "reject", "denied"),
+    ],
+    ids=["approve", "deny", "fallback", "no-match", "unexpected"],
+)
+async def test_read_only_evaluates_permission_hooks_for_read_kind(
+    hook_code: int | None,
+    expected_option: str,
+    expected_outcome: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read-only reads run hooks first and only auto-approve on allow/fallback."""
+    captured: dict[str, Any] = {}
+
+    async def result(event: Any, *_args: object, **_kwargs: object) -> int | None:
+        captured["event"] = event
+        return hook_code
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", result)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        read_only=True,
+        silent=True,
+        recorder=recorder,
+        permission_hooks=[HookDefinition(name="policy", on="permission")],
+        project_root=tmp_path,
+    )
+    tool_call = acp_schema.ToolCallUpdate(
+        tool_call_id="call-1",
+        kind="read",
+        title="Read /etc/hosts",
+        locations=[acp_schema.ToolCallLocation(path="/etc/hosts")],
+    )
+
+    resp = await client.request_permission(
+        session_id="s1", tool_call=tool_call, options=_permission_options()
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == expected_option
+    assert captured["event"].extra["path"] == "/etc/hosts"
+    assert recorder.permissions == [
+        {"title": "Read /etc/hosts", "kind": "read", "outcome": expected_outcome}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_read_only_hook_approval_does_not_report_auto_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hook-approved read is not reported as an automatic read-only approval."""
+
+    async def approve(*_args: object, **_kwargs: object) -> int:
+        return 0
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", approve)
+    stream = StringIO()
+    console = Console(
+        file=stream,
+        width=200,
+        force_terminal=False,
+        color_system=None,
+        highlight=False,
+    )
+    monkeypatch.setattr("acpterm.acp_agent._console", console)
+    client = AgentClient(
+        read_only=True,
+        silent=False,
+        permission_hooks=[HookDefinition(name="policy", on="permission")],
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=acp_schema.ToolCallUpdate(
+            tool_call_id="call-1",
+            kind="read",
+            title="Read README.md",
+            locations=[acp_schema.ToolCallLocation(path="README.md")],
+        ),
+        options=_permission_options(),
+    )
+
+    assert resp.outcome.option_id == "allow"
+    assert "Auto-approved (read-only safe)" not in stream.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_read_only_permission_hook_denies_out_of_workspace_read(
+    tmp_path: Path,
+) -> None:
+    """A real permission hook sees the path and can block an /etc read."""
+    client = AgentClient(
+        read_only=True,
+        silent=True,
+        permission_hooks=[
+            HookDefinition(
+                name="deny-etc",
+                on="permission",
+                run='case "$ACPTERM_PERMISSION_PATH" in /etc/*) exit 1 ;; *) exit 0 ;; esac',
+            )
+        ],
+        project_root=tmp_path,
+    )
+    options = _permission_options()
+
+    blocked = await client.request_permission(
+        session_id="s1",
+        tool_call=acp_schema.ToolCallUpdate(
+            tool_call_id="call-1",
+            kind="read",
+            title="Read /etc/hosts",
+            locations=[acp_schema.ToolCallLocation(path="/etc/hosts")],
+        ),
+        options=options,
+    )
+    allowed = await client.request_permission(
+        session_id="s1",
+        tool_call=acp_schema.ToolCallUpdate(
+            tool_call_id="call-2",
+            kind="read",
+            title="Read README.md",
+            locations=[acp_schema.ToolCallLocation(path="README.md")],
+        ),
+        options=options,
+    )
+
+    assert blocked.outcome.option_id == "reject"
+    assert allowed.outcome.option_id == "allow"
 
 
 @pytest.mark.asyncio

@@ -286,6 +286,46 @@ def _permission_command(raw_input: Any) -> str:
     return ""
 
 
+def _permission_path_value(value: Any) -> str:
+    """Normalize one candidate permission path, rejecting blank or non-path values."""
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, str) and value.strip():
+        return value
+    return ""
+
+
+def _permission_path(tool_call: Any, raw_input: Any) -> str:
+    """Resolve the path an agent-supplied permission request refers to.
+
+    Sources are tried in order: legacy ``path``/``uri`` attributes, then the
+    first non-empty entry in ``locations``, then common path keys in raw input.
+    """
+    for attribute in ("path", "uri"):
+        path = _permission_path_value(getattr(tool_call, attribute, None))
+        if path:
+            return path
+
+    locations = getattr(tool_call, "locations", None)
+    if isinstance(locations, Sequence) and not isinstance(locations, str | bytes):
+        for location in locations:
+            candidate = (
+                location.get("path")
+                if isinstance(location, Mapping)
+                else getattr(location, "path", None)
+            )
+            path = _permission_path_value(candidate)
+            if path:
+                return path
+
+    if isinstance(raw_input, Mapping):
+        for key in ("path", "file_path", "filePath", "uri", "target_path"):
+            path = _permission_path_value(raw_input.get(key))
+            if path:
+                return path
+    return ""
+
+
 class AgentClient:
     """Implements the ACP `Client` protocol to receive session updates from the agent."""
 
@@ -485,19 +525,16 @@ class AgentClient:
     async def request_permission(
         self,
         session_id: str,
-        tool_call: Any,
+        tool_call: acp_schema.ToolCallUpdate,
         options: list[Any],
         **kwargs: Any,
     ) -> acp_schema.RequestPermissionResponse:
-        title = getattr(tool_call, "title", "unknown") or "unknown"
-        name = getattr(tool_call, "name", None)
-        kind = getattr(tool_call, "kind", None)
-        kind_str = getattr(kind, "value", str(kind)) if kind else "unknown"
-        target_path = getattr(tool_call, "path", None) or getattr(
-            tool_call, "uri", None
-        )
-        raw_input = getattr(tool_call, "rawInput", None)
-        content = getattr(tool_call, "content", None)
+        title = tool_call.title or "unknown"
+        name = tool_call.name
+        kind_str = tool_call.kind or "unknown"
+        raw_input = tool_call.raw_input
+        target_path = _permission_path(tool_call, raw_input)
+        content = tool_call.content
 
         if not self._silent:
             name_suffix = f" {_tag(name)}" if name else ""
@@ -507,7 +544,23 @@ class AgentClient:
             )
 
         # In read-only mode, auto-approve non-mutating reads without prompting.
+        # Registered permission hooks still get the first say so policies such as
+        # workspace-boundary checks apply to reads too.
         if self._read_only and kind_str in _READ_ONLY_SAFE_KINDS:
+            if self._permission_hooks:
+                hook_code = await self._run_permission_hooks(
+                    session_id,
+                    title=title,
+                    kind_str=kind_str,
+                    name=name,
+                    target_path=target_path,
+                    raw_input=raw_input,
+                    content=content,
+                )
+                if hook_code == 0:
+                    return self._permission_response(title, kind_str, options)
+                if hook_code not in (None, 2):
+                    return self._deny_response(title, kind_str, options)
             if not self._silent:
                 _console.print("[dim]  Auto-approved (read-only safe)[/dim]")
             return self._permission_response(title, kind_str, options)

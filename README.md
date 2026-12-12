@@ -216,7 +216,7 @@ acpterm -a opencode --read-only prompt -E "analyze the entry point and list its 
 In read-only mode:
 - The client advertises `writeTextFile: false` capability during the initial connection handshake. Compliant agents will automatically disable file-writing tools.
 - If the agent attempts to call a write operation regardless, the client intercepts and blocks it, raising a runtime error to protect your codebase from any modifications.
-- Permission requests for `read` are auto-approved; every other permission kind is denied by default.
+- Permission requests for `read` are auto-approved after registered `permission_hooks` run; a hook denial blocks the read. Every other permission kind is denied by default.
 
 If you use the Python API and need shell commands (`kind="execute"`) evaluated by your own policy, pass `read_only_delegate_execute=True` to `ACPAgent`:
 
