@@ -7,7 +7,9 @@ from acp.schema import (
     ElicitationMultiSelectPropertySchema,
     ElicitationSchema,
     ElicitationStringPropertySchema,
+    EnumOption,
     StringMultiSelectItems,
+    TitledMultiSelectItems,
 )
 import pytest
 
@@ -106,6 +108,32 @@ def test_multi_select_auto_accept(
     )
 
     assert render_form("Pick tags", schema, auto_accept=True) == expected
+
+
+def test_titled_multi_select_renders_any_of_options(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _patch_ask(monkeypatch, "Prompt", ["1,2"])
+    schema = _schema(
+        {
+            "targets": ElicitationMultiSelectPropertySchema(
+                type="array",
+                items=TitledMultiSelectItems(
+                    any_of=[
+                        EnumOption(const="cli", title="CLI Runner"),
+                        EnumOption(const="api", title="HTTP API"),
+                    ]
+                ),
+            )
+        },
+        required=["targets"],
+    )
+
+    assert render_form("Pick targets", schema) == {"targets": ["cli", "api"]}
+    assert len(calls) == 1
+    out = capsys.readouterr().out
+    assert "CLI Runner" in out
+    assert "HTTP API" in out
 
 
 @pytest.mark.parametrize(

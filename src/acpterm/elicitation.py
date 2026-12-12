@@ -337,11 +337,15 @@ def _render_multi_select(
     items = getattr(schema, "items", None)
 
     options: list[tuple[str, str]] = []
-    if items:
-        one_of = getattr(items, "one_of", None)
+    if isinstance(items, acp_schema.TitledMultiSelectItems):
+        options = [(opt.const, opt.title or opt.const) for opt in items.any_of]
+    elif items:
+        titled_options = getattr(items, "any_of", None) or getattr(
+            items, "one_of", None
+        )
         enum_values = getattr(items, "enum", None)
-        if one_of:
-            for opt in one_of:
+        if titled_options:
+            for opt in titled_options:
                 opt_value = (
                     getattr(opt, "const", None)
                     or getattr(opt, "value", None)
