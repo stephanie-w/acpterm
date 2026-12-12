@@ -177,6 +177,8 @@ Model and mode preferences are saved per-agent in `~/.acpterm/config.json` under
 }
 ```
 
+`--mode` and `default_modes` accept the exact mode ID advertised by the agent, the case-insensitive fragment after `#` in a mode URI, or the mode's display name. For example, Copilot CLI advertises `https://agentclientprotocol.com/protocol/session-modes#plan` (name `Plan`), so `--mode plan` resolves to that full URI before `session/set_mode` is called. Exact IDs take precedence over fragments, which take precedence over display names.
+
 ### Discovering Agent Config Options
 
 Use `options list` to see every session config option the agent advertises, including non-model options such as `thought_level` and boolean toggles. The command is read-only and refreshes the local agent cache when it is missing or stale:
@@ -204,6 +206,22 @@ acpterm -a agy prompt --config thought_level=high --config auto_approve=true "pl
 ```
 
 Unknown option IDs or invalid values produce a warning with close-match suggestions and are skipped, so the prompt still runs. Boolean options are rendered as `[config] auto_approve=true`, separate from `[model]` updates.
+
+### Non-Interactive Python API
+
+`ACPAgent` advertises form-based elicitation by default, which lets agents expose interactive tools such as `ask_user`. For non-interactive orchestrators, disable it so `initialize` omits the capability and any `elicitation/create` request is declined instead of rendering a terminal form:
+
+```python
+from pathlib import Path
+from acpterm.acp_agent import ACPAgent
+
+agent = ACPAgent(
+    project_root=Path("."),
+    agent_binary="copilot",
+    auto_approve=True,
+    enable_elicitation=False,
+)
+```
 
 ## Read-Only Mode
 

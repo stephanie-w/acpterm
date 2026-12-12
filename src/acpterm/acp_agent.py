@@ -95,6 +95,42 @@ def _select_reject_option_id(options: Sequence[Any]) -> str | None:
     return None
 
 
+def _resolve_mode_id(
+    requested: str,
+    available_modes: Sequence[Mapping[str, Any]],
+) -> str | None:
+    """Resolve a requested mode to the agent's canonical mode id.
+
+    Agents such as Copilot advertise full ACP URIs as ids, so portable configs
+    may name a mode by its ``#fragment`` or display name. Exact ids win over
+    fragments, which win over names, and ties keep advertised order.
+    """
+    candidates: list[tuple[str, str | None, str | None]] = []
+    for mode in available_modes:
+        if not isinstance(mode, Mapping):
+            continue
+        mode_id = mode.get("id")
+        if not isinstance(mode_id, str) or not mode_id:
+            continue
+        fragment = mode_id.partition("#")[2] or None
+        name = mode.get("name")
+        candidates.append(
+            (mode_id, fragment, name if isinstance(name, str) and name else None)
+        )
+
+    folded = requested.casefold()
+    for mode_id, _fragment, _name in candidates:
+        if mode_id == requested:
+            return mode_id
+    for mode_id, fragment, _name in candidates:
+        if fragment is not None and fragment.casefold() == folded:
+            return mode_id
+    for mode_id, _fragment, name in candidates:
+        if name is not None and name.casefold() == folded:
+            return mode_id
+    return None
+
+
 def _agent_capabilities(
     init_resp: acp_schema.InitializeResponse | None,
 ) -> acp_schema.AgentCapabilities | None:
@@ -345,12 +381,14 @@ class AgentClient:
         verbose: bool = False,
         extra_observers: Sequence[SessionEventObserver] | None = None,
         read_only_delegate_execute: bool = False,
+        enable_elicitation: bool = True,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._auto_approve = auto_approve
         self._silent = silent
         self._read_only = read_only
         self._read_only_delegate_execute = read_only_delegate_execute
+        self._enable_elicitation = enable_elicitation
         self._recorder = recorder
         self._agent_binary = agent_binary
         self._permission_hooks = permission_hooks or []
@@ -765,6 +803,9 @@ class AgentClient:
     async def create_elicitation(
         self, message: str, mode: acp_schema.ElicitationMode, **kwargs: Any
     ) -> acp_schema.CreateElicitationResponse:
+        if not self._enable_elicitation:
+            return acp_schema.DeclineElicitationResponse(action="decline")
+
         # URL mode is not supported by this CLI client
         requested_schema = getattr(mode, "requested_schema", None)
         if requested_schema is None:
@@ -847,6 +888,7 @@ class ACPAgent:
         enable_compaction: bool = True,
         on_compaction: Callable[[CompactionEvent], None] | None = None,
         read_only_delegate_execute: bool = False,
+        enable_elicitation: bool = True,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self.project_root_path = project_root
@@ -856,6 +898,7 @@ class ACPAgent:
         self._verbose = verbose
         self._read_only = read_only
         self._read_only_delegate_execute = read_only_delegate_execute
+        self._enable_elicitation = enable_elicitation
         self._silent = silent
         self._transcript_recorder = transcript_recorder
         self._permission_hooks = permission_hooks or []
@@ -915,8 +958,12 @@ class ACPAgent:
                 read_text_file=True,
                 write_text_file=not self._read_only,
             ),
-            elicitation=acp_schema.ElicitationCapabilities(
-                form=acp_schema.ElicitationFormCapabilities(),
+            elicitation=(
+                acp_schema.ElicitationCapabilities(
+                    form=acp_schema.ElicitationFormCapabilities(),
+                )
+                if self._enable_elicitation
+                else None
             ),
             session=acp_schema.ClientSessionCapabilities(
                 config_options=acp_schema.SessionConfigOptionsCapabilities(
@@ -947,6 +994,7 @@ class ACPAgent:
             verbose=self._verbose,
             extra_observers=(self._handle_compaction_event,),
             read_only_delegate_execute=self._read_only_delegate_execute,
+            enable_elicitation=self._enable_elicitation,
         )
         import os
 
@@ -1208,13 +1256,24 @@ class ACPAgent:
 
         if mode_to_set:
             valid_modes: list[str] = []
+            available_modes: Sequence[Mapping[str, Any]] = []
             cached_modes = agent_cache.get_modes(self.agent_binary)
             if cached_modes and cached_modes.get("available_modes"):
+                available_modes = [
+                    mode
+                    for mode in cached_modes["available_modes"]
+                    if isinstance(mode, Mapping)
+                ]
                 valid_modes = [
-                    m["id"] for m in cached_modes["available_modes"] if m.get("id")
+                    m["id"]
+                    for m in available_modes
+                    if isinstance(m.get("id"), str) and m["id"]
                 ]
 
-            if valid_modes and mode_to_set not in valid_modes:
+            resolved_mode = (
+                _resolve_mode_id(mode_to_set, available_modes) if valid_modes else None
+            )
+            if valid_modes and resolved_mode is None:
                 matches = difflib.get_close_matches(
                     mode_to_set, valid_modes, n=1, cutoff=0.5
                 )
@@ -1228,18 +1287,21 @@ class ACPAgent:
                             f"[yellow]Warning: Mode '{mode_to_set}' is not recognized for agent '{self.agent_binary}'. Available modes: {', '.join(valid_modes)}[/yellow]"
                         )
             else:
+                target_mode = (
+                    resolved_mode if resolved_mode is not None else mode_to_set
+                )
                 try:
-                    await self.set_mode(mode_to_set)
+                    await self.set_mode(target_mode)
                     if not self._silent:
                         render_session_event(
-                            CurrentModeEvent(current_mode_id=mode_to_set)
+                            CurrentModeEvent(current_mode_id=target_mode)
                         )
                 except RequestError as e:
                     # Do not fail start if setting the mode fails (e.g. unsupported option/method)
                     if not self._silent:
                         _console.print(
                             f"[yellow]Warning: Failed to auto-set mode"
-                            f" '{mode_to_set}': {e}[/yellow]"
+                            f" '{target_mode}': {e}[/yellow]"
                         )
 
         # Apply arbitrary config overrides last so they can target any advertised
