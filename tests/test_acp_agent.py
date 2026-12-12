@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, cast, Literal
 from unittest.mock import AsyncMock, MagicMock
 import warnings
 
@@ -25,6 +25,7 @@ from acpterm import (
 from acpterm.acp_agent import (
     _has_model_config_option,
     _is_method_not_found,
+    _MAX_CACHED_TOOL_CALLS,
     _permission_path,
     _resolve_mode_id,
     _supports_additional_directories,
@@ -552,6 +553,395 @@ async def test_permission_tool_call_update_populates_path_command_and_raw_input(
         "path": "/etc/hosts",
         "command": "cat /etc/hosts",
     }
+
+
+def _capture_permission_hook(
+    monkeypatch: pytest.MonkeyPatch, code: int = 1
+) -> dict[str, Any]:
+    captured: dict[str, Any] = {}
+
+    async def capture(event: Any, *_args: object, **_kwargs: object) -> int:
+        captured["event"] = event
+        return code
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", capture)
+    return captured
+
+
+def _correlation_client(tmp_path: Path, *, read_only: bool = False) -> AgentClient:
+    return AgentClient(
+        read_only=read_only,
+        silent=True,
+        permission_hooks=[HookDefinition(name="capture", on="permission")],
+        project_root=tmp_path,
+    )
+
+
+def _text_content(text: str) -> list[acp_schema.ContentToolCallContent]:
+    return [
+        acp_schema.ContentToolCallContent(
+            content=acp_schema.TextContentBlock(text=text)
+        )
+    ]
+
+
+async def _request_permission(
+    client: AgentClient, session_id: str, tool_call_id: str, title: str = "Probe"
+) -> None:
+    await client.request_permission(
+        session_id=session_id,
+        tool_call=acp_schema.ToolCallUpdate(tool_call_id=tool_call_id, title=title),
+        options=_permission_options(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_correlates_tool_call_kind_for_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read-only sparse permission delta reuses the kind from its tool_call."""
+    captured = _capture_permission_hook(monkeypatch, code=0)
+    client = _correlation_client(tmp_path, read_only=True)
+    await client.session_update(
+        "s1",
+        acp_schema.ToolCallStart(
+            tool_call_id="c1",
+            title="Read README.md",
+            kind="read",
+            locations=[acp_schema.ToolCallLocation(path="README.md")],
+            raw_input={"path": "README.md"},
+        ),
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=acp_schema.ToolCallUpdate(tool_call_id="c1", title="Read README.md"),
+        options=_permission_options(),
+    )
+
+    assert resp.outcome.option_id == "allow"
+    assert captured["event"].extra["kind"] == "read"
+    assert captured["event"].extra["path"] == "README.md"
+
+
+@pytest.mark.asyncio
+async def test_correlates_cached_fields_for_permission_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sparse permission deltas inherit cached path, command, raw input, and content."""
+    captured = _capture_permission_hook(monkeypatch)
+    client = _correlation_client(tmp_path)
+    await client.session_update(
+        "s1",
+        acp_schema.ToolCallStart(
+            tool_call_id="c1",
+            title="Read hosts",
+            kind="read",
+            name="read_file",
+            locations=[acp_schema.ToolCallLocation(path="/etc/hosts")],
+            raw_input={"path": "/etc/hosts", "command": "cat /etc/hosts"},
+            content=_text_content("cached output"),
+        ),
+    )
+
+    await _request_permission(client, "s1", "c1", title="Read hosts")
+
+    extra = captured["event"].extra
+    assert extra["title"] == "Read hosts"
+    assert extra["kind"] == "read"
+    assert extra["name"] == "read_file"
+    assert extra["path"] == "/etc/hosts"
+    assert extra["command"] == "cat /etc/hosts"
+    assert json.loads(extra["raw_input"]) == {
+        "path": "/etc/hosts",
+        "command": "cat /etc/hosts",
+    }
+    assert "cached output" in extra["content"]
+
+
+@pytest.mark.asyncio
+async def test_correlates_explicit_fields_override_cached_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-None fields on the permission delta win over cached tool-call metadata."""
+    captured = _capture_permission_hook(monkeypatch)
+    client = _correlation_client(tmp_path)
+    await client.session_update(
+        "s1",
+        acp_schema.ToolCallStart(
+            tool_call_id="c1",
+            title="Cached title",
+            kind="read",
+            name="cached_name",
+            locations=[acp_schema.ToolCallLocation(path="/cached/path")],
+            raw_input={"path": "/cached/path"},
+            content=_text_content("cached output"),
+        ),
+    )
+
+    await client.request_permission(
+        session_id="s1",
+        tool_call=acp_schema.ToolCallUpdate(
+            tool_call_id="c1",
+            title="Explicit title",
+            kind="execute",
+            name="explicit_name",
+            locations=[acp_schema.ToolCallLocation(path="/explicit/path")],
+            raw_input={"path": "/explicit/path", "command": "echo explicit"},
+            content=_text_content("explicit output"),
+        ),
+        options=_permission_options(),
+    )
+
+    extra = captured["event"].extra
+    assert extra["title"] == "Explicit title"
+    assert extra["kind"] == "execute"
+    assert extra["name"] == "explicit_name"
+    assert extra["path"] == "/explicit/path"
+    assert extra["command"] == "echo explicit"
+    assert "explicit output" in extra["content"]
+    assert "cached output" not in extra["content"]
+
+
+@pytest.mark.asyncio
+async def test_correlates_progress_update_fields_for_permission_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tool_call_update merges into prior tool_call metadata instead of replacing it."""
+    captured = _capture_permission_hook(monkeypatch)
+    client = _correlation_client(tmp_path)
+    await client.session_update(
+        "s1",
+        acp_schema.ToolCallStart(
+            tool_call_id="c1",
+            title="Read hosts",
+            kind="read",
+            name="read_file",
+        ),
+    )
+    await client.session_update(
+        "s1",
+        acp_schema.ToolCallProgress(
+            tool_call_id="c1",
+            locations=[acp_schema.ToolCallLocation(path="/etc/hosts")],
+            raw_input={"command": "cat /etc/hosts"},
+            content=_text_content("progress output"),
+        ),
+    )
+
+    await _request_permission(client, "s1", "c1", title="Read hosts")
+
+    extra = captured["event"].extra
+    assert extra["kind"] == "read"
+    assert extra["name"] == "read_file"
+    assert extra["path"] == "/etc/hosts"
+    assert extra["command"] == "cat /etc/hosts"
+    assert "progress output" in extra["content"]
+
+
+@pytest.mark.asyncio
+async def test_tool_call_cache_is_isolated_by_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cached metadata never bleeds from one session into another."""
+    captured = _capture_permission_hook(monkeypatch)
+    client = _correlation_client(tmp_path)
+    await client.session_update(
+        "s1",
+        acp_schema.ToolCallStart(
+            tool_call_id="c1",
+            title="Read hosts",
+            kind="read",
+            locations=[acp_schema.ToolCallLocation(path="/etc/hosts")],
+        ),
+    )
+
+    await _request_permission(client, "s2", "c1", title="Read hosts")
+
+    assert captured["event"].extra["kind"] == "unknown"
+    assert captured["event"].extra["path"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("update_type", ["start", "progress"])
+@pytest.mark.parametrize("status", ["completed", "failed"])
+async def test_tool_call_cache_evicts_terminal_status(
+    update_type: str,
+    status: Literal["completed", "failed"],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Terminal tool-call statuses evict cached entries to bound memory."""
+    captured = _capture_permission_hook(monkeypatch)
+    client = _correlation_client(tmp_path)
+    await client.session_update(
+        "s1",
+        acp_schema.ToolCallStart(
+            tool_call_id="c1",
+            title="Read hosts",
+            kind="read",
+            locations=[acp_schema.ToolCallLocation(path="/etc/hosts")],
+        ),
+    )
+    terminal = (
+        acp_schema.ToolCallStart(tool_call_id="c1", title="Read hosts", status=status)
+        if update_type == "start"
+        else acp_schema.ToolCallProgress(tool_call_id="c1", status=status)
+    )
+    await client.session_update("s1", terminal)
+
+    await _request_permission(client, "s1", "c1", title="Read hosts")
+
+    assert captured["event"].extra["kind"] == "unknown"
+    assert captured["event"].extra["path"] == ""
+
+
+@pytest.mark.asyncio
+async def test_tool_call_cache_bounds_per_session_and_refreshes_recent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cache evicts the oldest entry while refreshes preserve recently used ones."""
+    captured = _capture_permission_hook(monkeypatch)
+    client = _correlation_client(tmp_path)
+    for index in range(_MAX_CACHED_TOOL_CALLS):
+        await client.session_update(
+            "s1",
+            acp_schema.ToolCallStart(
+                tool_call_id=f"c{index}",
+                title=f"Read {index}",
+                kind="read",
+            ),
+        )
+    await client.session_update(
+        "s1",
+        acp_schema.ToolCallProgress(tool_call_id="c0", kind="read"),
+    )
+    await client.session_update(
+        "s1",
+        acp_schema.ToolCallStart(
+            tool_call_id="newest", title="Read newest", kind="read"
+        ),
+    )
+
+    await _request_permission(client, "s1", "c0")
+    assert captured["event"].extra["kind"] == "read"
+    await _request_permission(client, "s1", "c1")
+    assert captured["event"].extra["kind"] == "unknown"
+    await _request_permission(client, "s1", "newest")
+    assert captured["event"].extra["kind"] == "read"
+
+
+@pytest.mark.asyncio
+async def test_tool_call_cache_clear_targets_single_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """clear_tool_call_cache removes one session's entries or all of them."""
+    captured = _capture_permission_hook(monkeypatch)
+    client = _correlation_client(tmp_path)
+    for session_id, tool_call_id in (("s1", "c1"), ("s2", "c2")):
+        await client.session_update(
+            session_id,
+            acp_schema.ToolCallStart(
+                tool_call_id=tool_call_id, title="Read", kind="read"
+            ),
+        )
+
+    client.clear_tool_call_cache("s1")
+
+    await _request_permission(client, "s1", "c1")
+    assert captured["event"].extra["kind"] == "unknown"
+    await _request_permission(client, "s2", "c2")
+    assert captured["event"].extra["kind"] == "read"
+
+    client.clear_tool_call_cache()
+
+    await _request_permission(client, "s2", "c2")
+    assert captured["event"].extra["kind"] == "unknown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_call_id", ["", "   "], ids=["empty", "whitespace"])
+async def test_tool_call_cache_ignores_blank_tool_call_ids(
+    tool_call_id: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blank tool-call ids are never cached or correlated."""
+    captured = _capture_permission_hook(monkeypatch)
+    client = _correlation_client(tmp_path)
+    await client.session_update(
+        "s1",
+        acp_schema.ToolCallStart(
+            tool_call_id=tool_call_id,
+            title="Read",
+            kind="read",
+            locations=[acp_schema.ToolCallLocation(path="/etc/hosts")],
+        ),
+    )
+
+    await _request_permission(client, "s1", tool_call_id)
+
+    assert captured["event"].extra["kind"] == "unknown"
+    assert captured["event"].extra["path"] == ""
+
+
+@pytest.mark.asyncio
+async def test_tool_call_cache_client_retained_on_start_and_reset_on_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ACPAgent retains its AgentClient for cleanup and drops it on stop."""
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    await agent.start(load_existing=False)
+
+    assert isinstance(agent._client, AgentClient)
+
+    await agent.stop()
+
+    assert agent._client is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["close", "delete", "stop"])
+async def test_tool_call_cache_cleared_on_agent_cleanup(
+    action: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Session close, delete, and stop all clear cached tool calls."""
+    client = _correlation_client(tmp_path)
+    await client.session_update(
+        "session-1",
+        acp_schema.ToolCallStart(
+            tool_call_id="c1",
+            title="Read hosts",
+            kind="read",
+            locations=[acp_schema.ToolCallLocation(path="/etc/hosts")],
+        ),
+    )
+    agent, _conn = _agent_with_conn()
+    agent._client = client
+    agent._supports_close = True
+    agent._supports_delete = True
+
+    if action == "close":
+        assert await agent.close_session() is True
+    elif action == "delete":
+        assert await agent.delete_session() is True
+    else:
+        await agent.stop()
+
+    captured = _capture_permission_hook(monkeypatch)
+    await _request_permission(client, "session-1", "c1", title="Read hosts")
+
+    assert captured["event"].extra["kind"] == "unknown"
+    assert captured["event"].extra["path"] == ""
+    if action == "stop":
+        assert agent._client is None
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 import json
 import logging
 from pathlib import Path
@@ -60,6 +61,11 @@ _ALLOW_OPTION_KINDS: frozenset[str] = frozenset({"allow_once", "allow_always"})
 
 # Permission option kinds an agent offers to decline a call without ending the turn.
 _REJECT_OPTION_KINDS: frozenset[str] = frozenset({"reject_once", "reject_always"})
+
+# Bound the tool-call metadata retained per session so a misbehaving agent that
+# never reports terminal statuses cannot grow client memory without limit.
+_MAX_CACHED_TOOL_CALLS = 256
+_TERMINAL_TOOL_CALL_STATUSES: frozenset[str] = frozenset({"completed", "failed"})
 
 
 def _select_allow_option_id(options: Sequence[Any]) -> str | None:
@@ -331,18 +337,33 @@ def _permission_path_value(value: Any) -> str:
     return ""
 
 
-def _permission_path(tool_call: Any, raw_input: Any) -> str:
+@dataclass(frozen=True, slots=True)
+class _CachedToolCall:
+    """Tool-call metadata an agent may omit from a later permission delta."""
+
+    kind: str | None = None
+    title: str | None = None
+    name: str | None = None
+    locations: Sequence[Any] | None = None
+    raw_input: Any = None
+    content: Sequence[Any] | None = None
+
+
+def _permission_path(tool_call: Any, raw_input: Any, *, locations: Any = None) -> str:
     """Resolve the path an agent-supplied permission request refers to.
 
     Sources are tried in order: legacy ``path``/``uri`` attributes, then the
-    first non-empty entry in ``locations``, then common path keys in raw input.
+    first non-empty entry in ``locations`` (falling back to the tool call's own
+    ``locations`` when no override is supplied), then common path keys in raw
+    input.
     """
     for attribute in ("path", "uri"):
         path = _permission_path_value(getattr(tool_call, attribute, None))
         if path:
             return path
 
-    locations = getattr(tool_call, "locations", None)
+    if locations is None:
+        locations = getattr(tool_call, "locations", None)
     if isinstance(locations, Sequence) and not isinstance(locations, str | bytes):
         for location in locations:
             candidate = (
@@ -397,6 +418,7 @@ class AgentClient:
         self._project_root = project_root or Path.cwd()
         self._max_read_lines = max_read_lines
         self._additional_directories = tuple(additional_directories or ())
+        self._tool_call_cache: dict[str, dict[str, _CachedToolCall]] = {}
 
         if observers is None:
             default_observers: list[SessionEventObserver] = []
@@ -411,6 +433,78 @@ class AgentClient:
 
     def on_connect(self, conn: Any) -> None:
         pass
+
+    def _record_cached_tool_call(
+        self, session_id: str, update: Any, *, replace: bool
+    ) -> None:
+        """Store or merge metadata from a raw tool-call session update."""
+        tool_call_id = getattr(update, "tool_call_id", None)
+        if not isinstance(tool_call_id, str) or not tool_call_id.strip():
+            return
+
+        session_cache = self._tool_call_cache.setdefault(session_id, {})
+        previous = None if replace else session_cache.get(tool_call_id)
+        kind = getattr(update, "kind", None)
+        title = getattr(update, "title", None)
+        name = getattr(update, "name", None)
+        locations = getattr(update, "locations", None)
+        raw_input = getattr(update, "raw_input", None)
+        content = getattr(update, "content", None)
+        if previous is not None:
+            kind = kind if kind is not None else previous.kind
+            title = title if title is not None else previous.title
+            name = name if name is not None else previous.name
+            locations = locations if locations is not None else previous.locations
+            raw_input = raw_input if raw_input is not None else previous.raw_input
+            content = content if content is not None else previous.content
+
+        # Reinsert to refresh recency; dict insertion order doubles as LRU order.
+        session_cache.pop(tool_call_id, None)
+        session_cache[tool_call_id] = _CachedToolCall(
+            kind=kind,
+            title=title,
+            name=name,
+            locations=locations,
+            raw_input=raw_input,
+            content=content,
+        )
+        while len(session_cache) > _MAX_CACHED_TOOL_CALLS:
+            del session_cache[next(iter(session_cache))]
+
+    def _evict_cached_tool_call(self, session_id: str, update: Any) -> None:
+        """Drop a tool call once it reaches a terminal status."""
+        tool_call_id = getattr(update, "tool_call_id", None)
+        if not isinstance(tool_call_id, str) or not tool_call_id.strip():
+            return
+        session_cache = self._tool_call_cache.get(session_id)
+        if not session_cache:
+            return
+        session_cache.pop(tool_call_id, None)
+        if not session_cache:
+            self._tool_call_cache.pop(session_id, None)
+
+    def _update_tool_call_cache(self, session_id: str, update: SessionUpdate) -> None:
+        """Keep raw tool-call metadata available for sparse permission deltas."""
+        if not isinstance(
+            update, acp_schema.ToolCallStart | acp_schema.ToolCallProgress
+        ):
+            return
+        status = getattr(update, "status", None)
+        if status in _TERMINAL_TOOL_CALL_STATUSES:
+            self._evict_cached_tool_call(session_id, update)
+            return
+        self._record_cached_tool_call(
+            session_id,
+            update,
+            replace=isinstance(update, acp_schema.ToolCallStart),
+        )
+
+    def clear_tool_call_cache(self, session_id: str | None = None) -> None:
+        """Clear cached tool-call metadata for one session, or all sessions."""
+        if session_id is None:
+            self._tool_call_cache.clear()
+        else:
+            self._tool_call_cache.pop(session_id, None)
 
     def _cache_available_commands(self, event: SessionEvent) -> None:
         """Cache commands advertised by the agent; failures are non-fatal."""
@@ -427,6 +521,7 @@ class AgentClient:
         update: SessionUpdate,
         **kwargs: Any,
     ) -> None:
+        self._update_tool_call_cache(session_id, update)
         event = normalize_session_update(update)
         if event is None:
             return
@@ -567,12 +662,35 @@ class AgentClient:
         options: list[Any],
         **kwargs: Any,
     ) -> acp_schema.RequestPermissionResponse:
-        title = tool_call.title or "unknown"
-        name = tool_call.name
-        kind_str = tool_call.kind or "unknown"
-        raw_input = tool_call.raw_input
-        target_path = _permission_path(tool_call, raw_input)
-        content = tool_call.content
+        tool_call_id = getattr(tool_call, "tool_call_id", None)
+        cached = (
+            self._tool_call_cache.get(session_id, {}).get(tool_call_id)
+            if isinstance(tool_call_id, str)
+            else None
+        )
+        title = tool_call.title or (cached.title if cached else None) or "unknown"
+        name = (
+            tool_call.name
+            if tool_call.name is not None
+            else (cached.name if cached else None)
+        )
+        kind_str = tool_call.kind or (cached.kind if cached else None) or "unknown"
+        locations = (
+            tool_call.locations
+            if tool_call.locations is not None
+            else (cached.locations if cached else None)
+        )
+        raw_input = (
+            tool_call.raw_input
+            if tool_call.raw_input is not None
+            else (cached.raw_input if cached else None)
+        )
+        content = (
+            tool_call.content
+            if tool_call.content is not None
+            else (cached.content if cached else None)
+        )
+        target_path = _permission_path(tool_call, raw_input, locations=locations)
 
         if not self._silent:
             name_suffix = f" {_tag(name)}" if name else ""
@@ -914,6 +1032,7 @@ class ACPAgent:
         self._compaction_events: list[CompactionEvent] = []
 
         self._conn: ClientSideConnection | None = None
+        self._client: AgentClient | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._transport_ctx: AbstractAsyncContextManager | None = None
         self._session_id: str | None = None
@@ -996,6 +1115,7 @@ class ACPAgent:
             read_only_delegate_execute=self._read_only_delegate_execute,
             enable_elicitation=self._enable_elicitation,
         )
+        self._client = client
         import os
 
         cmd = resolve_agent_command(self.agent_binary)
@@ -1551,17 +1671,22 @@ class ACPAgent:
         ):
             return False
 
+        closing_session_id = self._session_id
         try:
-            await self._conn.close_session(session_id=self._session_id)
+            await self._conn.close_session(session_id=closing_session_id)
         except RequestError as exc:
-            logger.debug("session/close failed for '%s': %s", self._session_id, exc)
+            logger.debug("session/close failed for '%s': %s", closing_session_id, exc)
             return False
         except Exception as exc:
             logger.debug(
-                "session/close transport error for '%s': %s", self._session_id, exc
+                "session/close transport error for '%s': %s",
+                closing_session_id,
+                exc,
             )
             return False
 
+        if self._client is not None:
+            self._client.clear_tool_call_cache(closing_session_id)
         self._session_id = None
         return True
 
@@ -1594,6 +1719,8 @@ class ACPAgent:
             logger.debug("session/delete transport error for '%s': %s", target_id, exc)
             return False
 
+        if self._client is not None:
+            self._client.clear_tool_call_cache(target_id)
         if target_id == self._session_id:
             self._session_id = None
         return True
@@ -1629,3 +1756,6 @@ class ACPAgent:
         self._session_id = None
         self._supports_delete = False
         self._supports_close = False
+        if self._client is not None:
+            self._client.clear_tool_call_cache()
+            self._client = None
