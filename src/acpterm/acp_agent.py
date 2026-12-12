@@ -946,35 +946,27 @@ class AgentClient:
     async def complete_elicitation(self, elicitation_id: str, **kwargs: Any) -> None:
         pass
 
-    # MCP-over-ACP is an unstable 1.0.0 extension this client does not opt into
+    # MCP-over-ACP is an unstable extension this client does not opt into
     # (ClientSideConnection is built without use_unstable_protocol, so the router
-    # rejects these methods with method_not_found before they run). The stubs below
-    # exist only to satisfy the static `Client` protocol, which declares them as
-    # required members, so `AgentClient`/`CachingClient` stay type-assignable.
-    async def connect_mcp(
-        self, server_id: str, **kwargs: Any
-    ) -> acp_schema.ConnectMcpResponse:
-        raise RequestError.method_not_found("mcp/connect")
-
-    async def disconnect_mcp(
-        self, connection_id: str, **kwargs: Any
-    ) -> acp_schema.DisconnectMcpResponse:
-        raise RequestError.method_not_found("mcp/disconnect")
-
+    # rejects these methods with method_not_found before they run). The stub below
+    # exists only to satisfy the static `Client` protocol, which declares it as a
+    # required member, so `AgentClient`/`CachingClient` stay type-assignable.
     async def mcp_message(
         self,
-        connection_id: str,
+        server_id: str,
+        request_id: str,
         method: str,
         params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        tool_call_id: str | None = None,
         **kwargs: Any,
-    ) -> Any:
+    ) -> acp_schema.MessageMcpResponse:
         raise RequestError.method_not_found("mcp/message")
 
-    async def notify_mcp(
+    async def auth_status_update(
         self,
-        connection_id: str,
-        method: str,
-        params: dict[str, Any] | None = None,
+        state: str,
+        accounts: list[acp_schema.AuthAccount] | None = None,
         **kwargs: Any,
     ) -> None:
         pass
