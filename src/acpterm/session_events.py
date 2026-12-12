@@ -42,12 +42,18 @@ SessionUpdate = (
     | acp_schema.SessionUpdateNotice
     | acp_schema.SessionUpdateCompactionUpdate
     | acp_schema.SessionUpdateCompactionSummaryChunk
+    | acp_schema.SessionUpdatePromptSuggestionsUpdate
+    | acp_schema.SessionUpdateCursorUpdate
+    | acp_schema.SessionUpdateSubagentUpdate
+    | acp_schema.SessionUpdateSessionMessage
+    | acp_schema.SessionUpdateSessionMessageChunk
 )
 
 ToolContentBlock = (
     acp_schema.ContentToolCallContent
     | acp_schema.FileEditToolCallContent
     | acp_schema.TerminalToolCallContent
+    | acp_schema.ToolCallContentSession
 )
 
 

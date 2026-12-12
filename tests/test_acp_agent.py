@@ -5341,3 +5341,35 @@ async def test_start_mode_fallback_passes_through_without_cache(
     conn.set_session_mode.assert_awaited_once_with(
         session_id="fresh", mode_id="any/mode"
     )
+
+
+@pytest.mark.asyncio
+async def test_mcp_message_stub_raises_method_not_found(tmp_path: Path) -> None:
+    client = AgentClient(silent=True, project_root=tmp_path)
+
+    with pytest.raises(RequestError) as info:
+        await client.mcp_message(
+            server_id="server-1",
+            request_id="request-1",
+            method="tools/list",
+            params=None,
+            session_id="session-1",
+            tool_call_id="tool-call-1",
+        )
+
+    assert info.value.code == -32601
+    assert _error_data(info.value) == {"method": "mcp/message"}
+
+
+@pytest.mark.asyncio
+async def test_auth_status_update_stub_is_a_noop(tmp_path: Path) -> None:
+    client = AgentClient(silent=True, project_root=tmp_path)
+
+    result = await client.auth_status_update(state="authenticated", accounts=None)
+
+    assert result is None
+
+
+@pytest.mark.parametrize("stub", ["connect_mcp", "disconnect_mcp", "notify_mcp"])
+def test_removed_mcp_stubs_are_absent(stub: str) -> None:
+    assert not hasattr(AgentClient, stub)

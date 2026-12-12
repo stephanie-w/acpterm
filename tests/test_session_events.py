@@ -186,6 +186,40 @@ def test_normalize_session_update_ignores_unhandled_updates() -> None:
 
 
 @pytest.mark.parametrize(
+    "update",
+    [
+        pytest.param(
+            acp_schema.SessionUpdatePromptSuggestionsUpdate(suggestions=[]),
+            id="prompt_suggestions_update",
+        ),
+        pytest.param(
+            acp_schema.SessionUpdateCursorUpdate(cursor_id="cursor-1"),
+            id="cursor_update",
+        ),
+        pytest.param(
+            acp_schema.SessionUpdateSubagentUpdate(session_id="child-session"),
+            id="subagent_update",
+        ),
+        pytest.param(
+            acp_schema.SessionUpdateSessionMessage(message_id="message-1"),
+            id="session_message",
+        ),
+        pytest.param(
+            acp_schema.SessionUpdateSessionMessageChunk(
+                message_id="message-1",
+                content=acp_schema.TextContentBlock(text="hi"),
+            ),
+            id="session_message_chunk",
+        ),
+    ],
+)
+def test_normalize_session_update_ignores_unhandled_1_1_0_updates(
+    update: SessionUpdate,
+) -> None:
+    assert normalize_session_update(update) is None
+
+
+@pytest.mark.parametrize(
     ("block", "expected"),
     [
         (
