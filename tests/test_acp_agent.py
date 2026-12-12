@@ -26,6 +26,7 @@ from acpterm.acp_agent import (
     _has_model_config_option,
     _is_method_not_found,
     _permission_path,
+    _resolve_mode_id,
     _supports_additional_directories,
     _supports_close_session,
     _supports_delete_session,
@@ -41,6 +42,7 @@ from acpterm.hooks import HookDefinition
 from acpterm.session_events import (
     AvailableCommandsEvent,
     CompactionUpdateEvent,
+    CurrentModeEvent,
     MessageChunkEvent,
     normalize_session_update,
     ThoughtChunkEvent,
@@ -4655,3 +4657,297 @@ async def test_compaction_callback_exception_is_isolated(
     errors = [record for record in caplog.records if record.levelno == logging.ERROR]
     assert len(errors) == 1
     assert errors[0].exc_info is not None
+
+
+def _elicitation_mode(kind: str) -> Any:
+    if kind == "url":
+        return acp_schema.ElicitationUrlRequestMode(
+            request_id="req-url",
+            elicitation_id="elicit-url",
+            url="https://example.com/form",
+        )
+    return acp_schema.ElicitationFormRequestMode(
+        request_id="req-form",
+        requested_schema=acp_schema.ElicitationSchema(type="object", properties={}),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enable_elicitation", "expect_advertised"),
+    [
+        pytest.param(None, True, id="default"),
+        pytest.param(True, True, id="enabled"),
+        pytest.param(False, False, id="disabled"),
+    ],
+)
+async def test_start_elicitation_capability_advertisement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enable_elicitation: bool | None,
+    expect_advertised: bool,
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    kwargs: dict[str, Any] = (
+        {} if enable_elicitation is None else {"enable_elicitation": enable_elicitation}
+    )
+    agent = ACPAgent(project_root=tmp_path, silent=True, **kwargs)
+
+    await agent.start(load_existing=False)
+
+    assert conn.initialize.await_args is not None
+    capabilities = conn.initialize.await_args.kwargs["client_capabilities"]
+    if expect_advertised:
+        assert isinstance(
+            capabilities.elicitation.form,
+            acp_schema.ElicitationFormCapabilities,
+        )
+    else:
+        assert capabilities.elicitation is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["form", "url"])
+async def test_create_elicitation_disabled_declines_without_render(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setattr(
+        "acpterm.elicitation.render_form",
+        lambda **_kwargs: pytest.fail("render_form must not run"),
+    )
+    client = AgentClient(silent=False, auto_approve=True, enable_elicitation=False)
+
+    response = await client.create_elicitation("Pick a value", _elicitation_mode(kind))
+
+    assert isinstance(response, acp_schema.DeclineElicitationResponse)
+    assert response.action == "decline"
+
+
+@pytest.mark.asyncio
+async def test_start_elicitation_disabled_forwards_to_agent_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    captured: dict[str, AgentClient] = {}
+    _install_capturing_start_harness(monkeypatch, conn, captured)
+    monkeypatch.setattr(
+        "acpterm.elicitation.render_form",
+        lambda **_kwargs: pytest.fail("render_form must not run"),
+    )
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=False,
+        auto_approve=True,
+        enable_elicitation=False,
+    )
+
+    await agent.start(load_existing=False)
+
+    response = await captured["client"].create_elicitation(
+        "Pick a value", _elicitation_mode("form")
+    )
+    assert isinstance(response, acp_schema.DeclineElicitationResponse)
+    assert response.action == "decline"
+
+
+_MODE_URI = "https://agentclientprotocol.com/protocol/session-modes#plan"
+
+
+def _prepare_mode_start(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    modes: dict[str, Any] | None,
+) -> tuple[ACPAgent, _FakeConnection, StringIO, list[Any]]:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    monkeypatch.setattr(
+        "acpterm.agent_cache.get_config_options",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        "acpterm.agent_cache.get_modes",
+        lambda *_args, **_kwargs: modes,
+    )
+    stream = _capture_agent_console(monkeypatch)
+    events: list[Any] = []
+    monkeypatch.setattr("acpterm.acp_agent.render_session_event", events.append)
+    agent = ACPAgent(project_root=tmp_path, silent=False)
+    return agent, conn, stream, events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested", ["plan", "PLAN", "Plan"])
+async def test_start_resolve_mode_uri_fragment_and_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requested: str,
+) -> None:
+    modes = {
+        "available_modes": [
+            {
+                "id": "https://agentclientprotocol.com/protocol/session-modes#autopilot",
+                "name": "Autopilot",
+            },
+            {"id": _MODE_URI, "name": "Plan"},
+        ]
+    }
+    agent, conn, stream, events = _prepare_mode_start(monkeypatch, tmp_path, modes)
+
+    await agent.start(load_existing=False, mode_override=requested)
+
+    conn.set_session_mode.assert_awaited_once_with(
+        session_id="fresh", mode_id=_MODE_URI
+    )
+    current_modes = [
+        event.current_mode_id for event in events if isinstance(event, CurrentModeEvent)
+    ]
+    assert current_modes == [_MODE_URI]
+    assert "not recognized" not in stream.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("requested", "available_modes", "expected"),
+    [
+        pytest.param(
+            "plan",
+            [
+                {"id": "plan", "name": "Other"},
+                {"id": _MODE_URI, "name": "Plan"},
+            ],
+            "plan",
+            id="exact_id_before_fragment_and_name",
+        ),
+        pytest.param(
+            "plan",
+            [
+                {"id": _MODE_URI, "name": "Wrong label"},
+                {"id": "other", "name": "plan"},
+            ],
+            _MODE_URI,
+            id="fragment_before_name",
+        ),
+        pytest.param(
+            "PLAN",
+            [{"id": _MODE_URI.upper(), "name": "Other"}],
+            _MODE_URI.upper(),
+            id="case_insensitive_fragment",
+        ),
+        pytest.param(
+            "Plan",
+            [{"id": "custom-mode", "name": "Plan"}],
+            "custom-mode",
+            id="case_insensitive_name",
+        ),
+        pytest.param(
+            "plan",
+            [
+                {"id": "", "name": "Plan"},
+                {"id": 42, "name": "Plan"},
+                {"id": "real-mode", "name": "Plan"},
+            ],
+            "real-mode",
+            id="ignores_empty_and_non_string_ids",
+        ),
+        pytest.param(
+            "plan",
+            ["malformed", None, {"id": "real-mode", "name": "Plan"}],
+            "real-mode",
+            id="ignores_non_mapping_entries",
+        ),
+        pytest.param(
+            "plan",
+            [
+                {"id": "first-mode", "name": "Plan"},
+                {"id": "second-mode", "name": "PLAN"},
+            ],
+            "first-mode",
+            id="first_advertised_match",
+        ),
+        pytest.param(
+            "missing",
+            [{"id": "build", "name": "Build"}],
+            None,
+            id="no_match",
+        ),
+    ],
+)
+def test_resolve_mode_id_precedence(
+    requested: str,
+    available_modes: list[Any],
+    expected: str | None,
+) -> None:
+    assert _resolve_mode_id(requested, available_modes) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "available_modes", "expected_warning"),
+    [
+        pytest.param(
+            "totally-unknown",
+            [{"id": _MODE_URI, "name": "Plan"}],
+            f"Available modes: {_MODE_URI}",
+            id="available_modes",
+        ),
+        pytest.param(
+            "plna",
+            [{"id": "plan", "name": "Plan"}],
+            "Did you mean 'plan'?",
+            id="fuzzy_suggestion",
+        ),
+    ],
+)
+async def test_start_mode_fallback_warns_without_setting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requested: str,
+    available_modes: list[dict[str, Any]],
+    expected_warning: str,
+) -> None:
+    agent, conn, stream, _events = _prepare_mode_start(
+        monkeypatch, tmp_path, {"available_modes": available_modes}
+    )
+
+    await agent.start(load_existing=False, mode_override=requested)
+
+    conn.set_session_mode.assert_not_awaited()
+    text = stream.getvalue()
+    assert "is not recognized" in text
+    assert expected_warning in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "modes",
+    [
+        pytest.param(None, id="cache_absent"),
+        pytest.param({"available_modes": []}, id="available_modes_empty"),
+        pytest.param(
+            {"available_modes": [{"id": ""}, {"id": 42}, {}]},
+            id="no_valid_ids",
+        ),
+        pytest.param(
+            {"available_modes": ["malformed", None, {"id": ""}]},
+            id="non_mapping_entries",
+        ),
+    ],
+)
+async def test_start_mode_fallback_passes_through_without_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    modes: dict[str, Any] | None,
+) -> None:
+    agent, conn, _stream, _events = _prepare_mode_start(monkeypatch, tmp_path, modes)
+
+    await agent.start(load_existing=False, mode_override="any/mode")
+
+    conn.set_session_mode.assert_awaited_once_with(
+        session_id="fresh", mode_id="any/mode"
+    )
