@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import asyncio
 from io import StringIO
+import json
 from pathlib import Path
+import sys
 from typing import Any
 
 import pytest
 from rich.console import Console
 
-from acpterm.hooks import HookDefinition, HookEvent, run_hooks, run_permission_hook
+from acpterm.hooks import (
+    _MAX_ENV_BYTES,
+    HookDefinition,
+    HookEvent,
+    run_hooks,
+    run_permission_hook,
+)
 
 
 def _chain_event(cwd: Path, **overrides: Any) -> HookEvent:
@@ -490,3 +498,83 @@ async def test_tool_call_conditions_use_tool_context(
     prompts = await run_hooks(_tool_call_event(tmp_path, **extra), hooks)
 
     assert prompts == (["run"] if expected else [])
+
+
+@pytest.mark.asyncio
+async def test_permission_hook_handles_oversized_content_and_raw_input_without_e2big(
+    tmp_path: Path,
+) -> None:
+    """Payloads exceeding Linux MAX_ARG_STRLEN (128 KiB) do not fail launch with E2BIG."""
+    huge_text = "x" * 180_000
+    target_path = str(tmp_path / "audit.py")
+    raw_input = json.dumps({"path": target_path, "content": huge_text})
+    content = json.dumps(
+        [
+            {
+                "type": "diff",
+                "path": target_path,
+                "oldText": huge_text,
+                "newText": huge_text,
+            }
+        ]
+    )
+    dump_path = tmp_path / "captured.json"
+    hook_script = (
+        "import json, os, sys; "
+        f"open({str(dump_path)!r}, 'w').write(json.dumps({{"
+        "'raw_input': os.environ['ACPTERM_PERMISSION_RAW_INPUT'], "
+        "'content': os.environ['ACPTERM_PERMISSION_CONTENT'], "
+        "'stdin': json.loads(sys.stdin.read())"
+        "}))"
+    )
+    event = HookEvent(
+        event_type="permission",
+        cwd=tmp_path,
+        extra={
+            "title": "edit",
+            "kind": "edit",
+            "path": target_path,
+            "command": "",
+            "raw_input": raw_input,
+            "content": content,
+        },
+    )
+    hooks = _permission_hooks(f'"{sys.executable}" -c "{hook_script}"')
+
+    result = await run_permission_hook(event, hooks)
+
+    assert result == 0
+    captured = json.loads(dump_path.read_text(encoding="utf-8"))
+    assert len(captured["raw_input"].encode("utf-8")) <= _MAX_ENV_BYTES
+    assert len(captured["content"].encode("utf-8")) <= _MAX_ENV_BYTES
+    parsed_raw = json.loads(captured["raw_input"])
+    assert parsed_raw["path"] == target_path
+    assert captured["stdin"]["raw_input"] == raw_input
+    assert captured["stdin"]["content"] == content
+    assert captured["stdin"]["cwd"] == str(tmp_path.absolute())
+
+    # Hooks that exit immediately without reading stdin still succeed cleanly.
+    assert await run_permission_hook(event, _permission_hooks("exit 0")) == 0
+
+
+@pytest.mark.asyncio
+async def test_turn_end_hook_handles_oversized_prompt_without_e2big(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Oversized prompts are bounded in ACPTERM_PROMPT without truncating chain_prompt."""
+    huge_prompt = "é" * 100_000  # 200 KB in UTF-8, > 128 KiB MAX_ARG_STRLEN
+    marker = tmp_path / "ran"
+    hooks = [
+        HookDefinition(
+            name="oversized-prompt",
+            on="turn_end",
+            run=f"touch {marker}",
+            chain_prompt="{prompt}",
+        )
+    ]
+    _capture_console(monkeypatch)
+
+    prompts = await run_hooks(_chain_event(tmp_path, prompt_text=huge_prompt), hooks)
+
+    assert marker.exists()
+    assert prompts == [huge_prompt]

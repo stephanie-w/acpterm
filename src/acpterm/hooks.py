@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+import json
 import os
 from pathlib import Path
 import re
@@ -16,6 +17,12 @@ from rich.console import Console
 _console = Console(highlight=False)
 
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+
+# Linux execve() enforces MAX_ARG_STRLEN (128 KiB) per individual argv/envp entry.
+# Cap hook environment variable payloads well below that limit so large tool
+# diffs or file writes never fail subprocess launch with E2BIG.
+_MAX_ENV_BYTES = 32_768
+_JSON_STRING_LIMITS = (4096, 1024, 256, 64)
 
 
 class HookDefinition(BaseModel):
@@ -53,6 +60,42 @@ class HookEvent(BaseModel):
 def _stringify(value: Any) -> str:
     """Render a context value for string comparison, treating ``None`` as empty."""
     return "" if value is None else str(value)
+
+
+def _truncate_utf8_bytes(value: str, max_bytes: int = _MAX_ENV_BYTES) -> str:
+    """Truncate ``value`` so its UTF-8 encoding fits within ``max_bytes``."""
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _shrink_json_strings(obj: Any, max_chars: int) -> Any:
+    """Recursively cap oversized string leaves in a parsed JSON structure."""
+    if isinstance(obj, str):
+        return obj if len(obj) <= max_chars else obj[:max_chars]
+    if isinstance(obj, dict):
+        return {k: _shrink_json_strings(v, max_chars) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_shrink_json_strings(item, max_chars) for item in obj]
+    return obj
+
+
+def _bound_env_payload(value: str, max_bytes: int = _MAX_ENV_BYTES) -> str:
+    """Bound a serialized hook payload to ``max_bytes`` while preserving JSON when possible."""
+    if len(value.encode("utf-8")) <= max_bytes:
+        return value
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return _truncate_utf8_bytes(value, max_bytes)
+    for limit in _JSON_STRING_LIMITS:
+        compact = json.dumps(
+            _shrink_json_strings(parsed, limit), default=str, sort_keys=True
+        )
+        if len(compact.encode("utf-8")) <= max_bytes:
+            return compact
+    return _truncate_utf8_bytes(value, max_bytes)
 
 
 def _to_float(value: Any) -> float | None:
@@ -152,7 +195,8 @@ async def run_hooks(
     env["ACPTERM_TRANSCRIPT"] = (
         str(event.transcript_path.absolute()) if event.transcript_path else ""
     )
-    env["ACPTERM_PROMPT"] = event.prompt_text or ""
+    prompt_text = event.prompt_text or ""
+    env["ACPTERM_PROMPT"] = _truncate_utf8_bytes(prompt_text)
     env["ACPTERM_DURATION_SECONDS"] = (
         f"{event.duration_seconds:.2f}" if event.duration_seconds is not None else ""
     )
@@ -165,7 +209,7 @@ async def run_hooks(
         "stop_reason": env["ACPTERM_STOP_REASON"],
         "transcript_path": env["ACPTERM_TRANSCRIPT"],
         "transcript": env["ACPTERM_TRANSCRIPT"],
-        "prompt": env["ACPTERM_PROMPT"],
+        "prompt": prompt_text,
         "duration": env["ACPTERM_DURATION_SECONDS"],
         "cwd": env["ACPTERM_CWD"],
     }
@@ -270,12 +314,22 @@ async def run_permission_hook(
     env["ACPTERM_EVENT"] = "permission"
     env["ACPTERM_SESSION_ID"] = event.session_id or ""
     env["ACPTERM_AGENT"] = event.agent_name
-    env["ACPTERM_PERMISSION_TITLE"] = str(event.extra.get("title", ""))
+    env["ACPTERM_PERMISSION_TITLE"] = _truncate_utf8_bytes(
+        str(event.extra.get("title", ""))
+    )
     env["ACPTERM_PERMISSION_KIND"] = str(event.extra.get("kind", ""))
-    env["ACPTERM_PERMISSION_PATH"] = str(event.extra.get("path", ""))
-    env["ACPTERM_PERMISSION_COMMAND"] = str(event.extra.get("command", ""))
-    env["ACPTERM_PERMISSION_RAW_INPUT"] = str(event.extra.get("raw_input", ""))
-    env["ACPTERM_PERMISSION_CONTENT"] = str(event.extra.get("content", ""))
+    env["ACPTERM_PERMISSION_PATH"] = _truncate_utf8_bytes(
+        str(event.extra.get("path", ""))
+    )
+    env["ACPTERM_PERMISSION_COMMAND"] = _truncate_utf8_bytes(
+        str(event.extra.get("command", ""))
+    )
+    env["ACPTERM_PERMISSION_RAW_INPUT"] = _bound_env_payload(
+        str(event.extra.get("raw_input", ""))
+    )
+    env["ACPTERM_PERMISSION_CONTENT"] = _bound_env_payload(
+        str(event.extra.get("content", ""))
+    )
     env["ACPTERM_CWD"] = str(event.cwd.absolute())
 
     context = {
@@ -289,6 +343,9 @@ async def run_permission_hook(
         "raw_input": event.extra.get("raw_input", ""),
         "content": event.extra.get("content", ""),
     }
+    stdin_payload = json.dumps(
+        {**context, "cwd": env["ACPTERM_CWD"]}, default=str, sort_keys=True
+    ).encode("utf-8")
 
     for hook in matching_hooks:
         hook_label = hook.name or hook.run or "permission_hook"
@@ -309,12 +366,13 @@ async def run_permission_hook(
             try:
                 proc = await asyncio.create_subprocess_shell(
                     hook.run,
+                    stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     env=env,
                     cwd=event.cwd,
                 )
-                _stdout, _stderr = await proc.communicate()
+                _stdout, _stderr = await proc.communicate(input=stdin_payload)
 
                 if proc.returncode == 0:
                     _console.print(
