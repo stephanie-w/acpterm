@@ -375,9 +375,10 @@ async def run_permission_hook(
                 _stdout, _stderr = await proc.communicate(input=stdin_payload)
 
                 if proc.returncode == 0:
-                    _console.print(
-                        f"[green][perm:allowed][/green] Approved by policy hook '{hook_label}'"
-                    )
+                    if verbose:
+                        _console.print(
+                            f"[green][perm:allowed][/green] Approved by policy hook '{hook_label}'"
+                        )
                     return 0
                 if proc.returncode == 1:
                     _console.print(

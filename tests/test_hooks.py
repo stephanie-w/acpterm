@@ -154,6 +154,46 @@ async def test_defined_exit_codes_keep_their_meaning(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("verbose", "reports_approval"),
+    [
+        pytest.param(False, False, id="silent"),
+        pytest.param(True, True, id="verbose"),
+    ],
+)
+async def test_approval_log_only_when_verbose(
+    verbose: bool,
+    reports_approval: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Silent runs must not emit approval chatter, but verbose runs still do."""
+    stream = _capture_console(monkeypatch)
+
+    result = await run_permission_hook(
+        _permission_event(tmp_path), _permission_hooks("exit 0"), verbose=verbose
+    )
+
+    assert result == 0
+    assert ("Approved by policy hook" in stream.getvalue()) is reports_approval
+
+
+@pytest.mark.asyncio
+async def test_denial_log_stays_visible_when_silent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Denials are policy outcomes, so they are reported even without verbose."""
+    stream = _capture_console(monkeypatch)
+
+    result = await run_permission_hook(
+        _permission_event(tmp_path), _permission_hooks("exit 1"), verbose=False
+    )
+
+    assert result == 1
+    assert "Denied by policy hook" in stream.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "hooks",
     [
         pytest.param([], id="no-hooks"),
