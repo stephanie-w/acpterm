@@ -10,11 +10,13 @@ import logging
 from pathlib import Path
 from typing import Any
 
+import acp
 from acp import schema as acp_schema
 from acp.client.connection import ClientSideConnection
 from acp.connection import StreamDirection, StreamEvent
 from acp.exceptions import RequestError
 from acp.transports import spawn_stdio_transport
+from pydantic import BaseModel
 from rich.console import Console
 from rich.markup import escape
 from rich.prompt import Confirm
@@ -68,7 +70,17 @@ _MAX_CACHED_TOOL_CALLS = 256
 _TERMINAL_TOOL_CALL_STATUSES: frozenset[str] = frozenset({"completed", "failed"})
 
 
-def _select_allow_option_id(options: Sequence[Any]) -> str | None:
+type ToolContentBlock = (
+    acp_schema.ContentToolCallContent
+    | acp_schema.FileEditToolCallContent
+    | acp_schema.TerminalToolCallContent
+    | acp_schema.ToolCallContentSession
+)
+
+
+def _select_allow_option_id(
+    options: Sequence[acp_schema.PermissionOption],
+) -> str | None:
     """Return the agent's first allow-kind option id.
 
     Empty option lists fall back to ``"allow_always"`` so explicit approvals
@@ -79,14 +91,14 @@ def _select_allow_option_id(options: Sequence[Any]) -> str | None:
     if not options:
         return "allow_always"
     for option in options:
-        kind = getattr(option, "kind", None)
-        kind_value = getattr(kind, "value", kind)
-        if kind_value in _ALLOW_OPTION_KINDS:
+        if option.kind in _ALLOW_OPTION_KINDS:
             return str(option.option_id)
     return None
 
 
-def _select_reject_option_id(options: Sequence[Any]) -> str | None:
+def _select_reject_option_id(
+    options: Sequence[acp_schema.PermissionOption],
+) -> str | None:
     """Return the agent's first reject-kind option id, if one was offered.
 
     Selecting a reject option tells the agent the call was declined, so it can
@@ -94,9 +106,7 @@ def _select_reject_option_id(options: Sequence[Any]) -> str | None:
     reject option and would otherwise be told the user aborted.
     """
     for option in options:
-        kind = getattr(option, "kind", None)
-        kind_value = getattr(kind, "value", kind)
-        if kind_value in _REJECT_OPTION_KINDS:
+        if option.kind in _REJECT_OPTION_KINDS:
             return str(option.option_id)
     return None
 
@@ -179,34 +189,28 @@ def _supports_delete_session(
     agent_caps = _agent_capabilities(init_resp)
     if agent_caps is None:
         return False
-    session_caps = getattr(agent_caps, "session_capabilities", None)
-    return (
-        session_caps is not None and getattr(session_caps, "delete", None) is not None
-    )
+    session_caps = agent_caps.session_capabilities
+    return session_caps is not None and session_caps.delete is not None
 
 
 def _supports_close_session(
     init_resp: acp_schema.InitializeResponse | None,
 ) -> bool:
     """Return whether the agent advertises support for ``session/close``."""
-    if init_resp is None:
-        return False
-    agent_caps = getattr(init_resp, "agent_capabilities", None)
+    agent_caps = _agent_capabilities(init_resp)
     if agent_caps is None:
         return False
-    session_caps = getattr(agent_caps, "session_capabilities", None)
-    return session_caps is not None and getattr(session_caps, "close", None) is not None
+    session_caps = agent_caps.session_capabilities
+    return session_caps is not None and session_caps.close is not None
 
 
 def _supports_session_title(init_resp: acp_schema.InitializeResponse | None) -> bool:
     """Return whether the agent advertises support for ``session/set_title``."""
-    if init_resp is None:
-        return False
-    agent_caps = getattr(init_resp, "agent_capabilities", None)
+    agent_caps = _agent_capabilities(init_resp)
     if agent_caps is None:
         return False
-    session_caps = getattr(agent_caps, "session_capabilities", None)
-    return session_caps is not None and getattr(session_caps, "title", None) is not None
+    session_caps = agent_caps.session_capabilities
+    return session_caps is not None and session_caps.title is not None
 
 
 def _supports_additional_directories(
@@ -245,19 +249,22 @@ _USAGE_TOKEN_FIELDS: tuple[str, ...] = (
 )
 
 
-def _extract_usage_tokens(usage: Any) -> dict[str, Any]:
+def _extract_usage_tokens(
+    usage: acp_schema.Usage | Mapping[str, object] | None,
+) -> dict[str, int]:
     """Extract non-None token-count fields from an ACP ``Usage`` payload."""
     if usage is None:
         return {}
-    if hasattr(usage, "model_dump"):
-        data = usage.model_dump(exclude_none=True)
-    elif isinstance(usage, dict):
-        data = usage
+    if isinstance(usage, acp_schema.Usage):
+        data: Mapping[str, object] = usage.model_dump(exclude_none=True)
     else:
-        data = {name: getattr(usage, name, None) for name in _USAGE_TOKEN_FIELDS}
-    return {
-        name: data[name] for name in _USAGE_TOKEN_FIELDS if data.get(name) is not None
-    }
+        data = usage
+    result: dict[str, int] = {}
+    for name in _USAGE_TOKEN_FIELDS:
+        val = data.get(name)
+        if isinstance(val, int) and not isinstance(val, bool):
+            result[name] = val
+    return result
 
 
 def _verbose_stream_observer(event: StreamEvent) -> None:
@@ -309,7 +316,7 @@ def _validate_max_read_lines(max_read_lines: int | None) -> None:
         raise ValueError("max_read_lines must be non-negative or None")
 
 
-def _permission_payload_text(value: Any) -> str:
+def _permission_payload_text(value: object) -> str:
     """Serialize an agent-supplied tool-call payload for hook evaluation.
 
     ``rawInput``/``content`` are untyped protocol fields. Only JSON-like values
@@ -318,7 +325,7 @@ def _permission_payload_text(value: Any) -> str:
     """
     if value is None:
         return ""
-    if hasattr(value, "model_dump"):
+    if isinstance(value, BaseModel):
         value = value.model_dump(exclude_none=True)
     if not isinstance(value, str | Mapping | list | tuple):
         return ""
@@ -328,7 +335,7 @@ def _permission_payload_text(value: Any) -> str:
         return ""
 
 
-def _permission_command(raw_input: Any) -> str:
+def _permission_command(raw_input: object) -> str:
     """Return the shell command carried by ``rawInput``, or an empty string."""
     if not isinstance(raw_input, Mapping):
         return ""
@@ -339,7 +346,7 @@ def _permission_command(raw_input: Any) -> str:
     return ""
 
 
-def _permission_path_value(value: Any) -> str:
+def _permission_path_value(value: object) -> str:
     """Normalize one candidate permission path, rejecting blank or non-path values."""
     if isinstance(value, Path):
         return str(value)
@@ -355,34 +362,27 @@ class _CachedToolCall:
     kind: str | None = None
     title: str | None = None
     name: str | None = None
-    locations: Sequence[Any] | None = None
-    raw_input: Any = None
-    content: Sequence[Any] | None = None
+    locations: Sequence[acp_schema.ToolCallLocation] | None = None
+    raw_input: object = None
+    content: Sequence[ToolContentBlock] | None = None
 
 
-def _permission_path(tool_call: Any, raw_input: Any, *, locations: Any = None) -> str:
+def _permission_path(
+    tool_call: acp_schema.ToolCallUpdate,
+    raw_input: object,
+    *,
+    locations: Sequence[acp_schema.ToolCallLocation] | None = None,
+) -> str:
     """Resolve the path an agent-supplied permission request refers to.
 
-    Sources are tried in order: legacy ``path``/``uri`` attributes, then the
-    first non-empty entry in ``locations`` (falling back to the tool call's own
-    ``locations`` when no override is supplied), then common path keys in raw
-    input.
+    Sources are tried in order: the first non-empty entry in ``locations``
+    (falling back to the tool call's own ``locations`` when no override is
+    supplied), then common path keys in raw input.
     """
-    for attribute in ("path", "uri"):
-        path = _permission_path_value(getattr(tool_call, attribute, None))
-        if path:
-            return path
-
-    if locations is None:
-        locations = getattr(tool_call, "locations", None)
-    if isinstance(locations, Sequence) and not isinstance(locations, str | bytes):
-        for location in locations:
-            candidate = (
-                location.get("path")
-                if isinstance(location, Mapping)
-                else getattr(location, "path", None)
-            )
-            path = _permission_path_value(candidate)
+    effective_locations = tool_call.locations if locations is None else locations
+    if effective_locations is not None:
+        for location in effective_locations:
+            path = _permission_path_value(location.path)
             if path:
                 return path
 
@@ -442,25 +442,29 @@ class AgentClient:
         self._observers: list[SessionEventObserver] = list(observers)
         self._observers.extend(extra_observers or ())
 
-    def on_connect(self, conn: Any) -> None:
+    def on_connect(self, conn: acp.Agent) -> None:
         pass
 
     def _record_cached_tool_call(
-        self, session_id: str, update: Any, *, replace: bool
+        self,
+        session_id: str,
+        update: acp_schema.ToolCallStart | acp_schema.ToolCallProgress,
+        *,
+        replace: bool,
     ) -> None:
         """Store or merge metadata from a raw tool-call session update."""
-        tool_call_id = getattr(update, "tool_call_id", None)
-        if not isinstance(tool_call_id, str) or not tool_call_id.strip():
+        tool_call_id = update.tool_call_id
+        if not tool_call_id.strip():
             return
 
         session_cache = self._tool_call_cache.setdefault(session_id, {})
         previous = None if replace else session_cache.get(tool_call_id)
-        kind = getattr(update, "kind", None)
-        title = getattr(update, "title", None)
-        name = getattr(update, "name", None)
-        locations = getattr(update, "locations", None)
-        raw_input = getattr(update, "raw_input", None)
-        content = getattr(update, "content", None)
+        kind = update.kind
+        title = update.title
+        name = update.name
+        locations = update.locations
+        raw_input = update.raw_input
+        content = update.content
         if previous is not None:
             kind = kind if kind is not None else previous.kind
             title = title if title is not None else previous.title
@@ -482,10 +486,14 @@ class AgentClient:
         while len(session_cache) > _MAX_CACHED_TOOL_CALLS:
             del session_cache[next(iter(session_cache))]
 
-    def _evict_cached_tool_call(self, session_id: str, update: Any) -> None:
+    def _evict_cached_tool_call(
+        self,
+        session_id: str,
+        update: acp_schema.ToolCallStart | acp_schema.ToolCallProgress,
+    ) -> None:
         """Drop a tool call once it reaches a terminal status."""
-        tool_call_id = getattr(update, "tool_call_id", None)
-        if not isinstance(tool_call_id, str) or not tool_call_id.strip():
+        tool_call_id = update.tool_call_id
+        if not tool_call_id.strip():
             return
         session_cache = self._tool_call_cache.get(session_id)
         if not session_cache:
@@ -500,8 +508,7 @@ class AgentClient:
             update, acp_schema.ToolCallStart | acp_schema.ToolCallProgress
         ):
             return
-        status = getattr(update, "status", None)
-        if status in _TERMINAL_TOOL_CALL_STATUSES:
+        if update.status in _TERMINAL_TOOL_CALL_STATUSES:
             self._evict_cached_tool_call(session_id, update)
             return
         self._record_cached_tool_call(
@@ -530,7 +537,7 @@ class AgentClient:
         self,
         session_id: str,
         update: SessionUpdate,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> None:
         self._update_tool_call_cache(session_id, update)
         event = normalize_session_update(update)
@@ -592,7 +599,7 @@ class AgentClient:
         self,
         title: str,
         kind_str: str,
-        options: Sequence[Any],
+        options: Sequence[acp_schema.PermissionOption],
     ) -> acp_schema.RequestPermissionResponse:
         """Record and build a response selecting an allow-kind option if any."""
         option_id = _select_allow_option_id(options)
@@ -611,7 +618,7 @@ class AgentClient:
         self,
         title: str,
         kind_str: str,
-        options: Sequence[Any],
+        options: Sequence[acp_schema.PermissionOption],
     ) -> acp_schema.RequestPermissionResponse:
         """Record a denial and decline via the agent's reject option if offered.
 
@@ -640,9 +647,9 @@ class AgentClient:
         title: str,
         kind_str: str,
         name: str | None,
-        target_path: Any,
-        raw_input: Any = None,
-        content: Any = None,
+        target_path: str | Path | None,
+        raw_input: object = None,
+        content: object = None,
     ) -> int | None:
         """Evaluate the registered permission hooks for a request."""
         from .hooks import HookEvent, run_permission_hook
@@ -670,15 +677,11 @@ class AgentClient:
         self,
         session_id: str,
         tool_call: acp_schema.ToolCallUpdate,
-        options: list[Any],
-        **kwargs: Any,
+        options: list[acp_schema.PermissionOption],
+        **kwargs: object,
     ) -> acp_schema.RequestPermissionResponse:
-        tool_call_id = getattr(tool_call, "tool_call_id", None)
-        cached = (
-            self._tool_call_cache.get(session_id, {}).get(tool_call_id)
-            if isinstance(tool_call_id, str)
-            else None
-        )
+        tool_call_id = tool_call.tool_call_id
+        cached = self._tool_call_cache.get(session_id, {}).get(tool_call_id)
         title = tool_call.title or (cached.title if cached else None) or "unknown"
         name = (
             tool_call.name
@@ -821,7 +824,7 @@ class AgentClient:
         return resolved
 
     async def write_text_file(
-        self, session_id: str, path: str, content: str, **kwargs: Any
+        self, session_id: str, path: str, content: str, **kwargs: object
     ) -> acp_schema.WriteTextFileResponse:
         if self._read_only:
             raise RequestError.invalid_params(
@@ -848,7 +851,7 @@ class AgentClient:
         path: str,
         line: int | None = None,
         limit: int | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> acp_schema.ReadTextFileResponse:
         if limit is not None and limit < 0:
             raise ValueError("limit must be non-negative")
@@ -905,40 +908,44 @@ class AgentClient:
         env: list[acp_schema.EnvVariable] | None = None,
         cwd: str | None = None,
         output_byte_limit: int | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> acp_schema.CreateTerminalResponse:
         raise RequestError.method_not_found("terminal/create")
 
     async def terminal_output(
-        self, session_id: str, terminal_id: str, **kwargs: Any
+        self, session_id: str, terminal_id: str, **kwargs: object
     ) -> acp_schema.TerminalOutputResponse:
         raise RequestError.method_not_found("terminal/output")
 
     async def release_terminal(
-        self, session_id: str, terminal_id: str, **kwargs: Any
+        self, session_id: str, terminal_id: str, **kwargs: object
     ) -> acp_schema.ReleaseTerminalResponse | None:
         raise RequestError.method_not_found("terminal/release")
 
     async def wait_for_terminal_exit(
-        self, session_id: str, terminal_id: str, **kwargs: Any
+        self, session_id: str, terminal_id: str, **kwargs: object
     ) -> acp_schema.WaitForTerminalExitResponse:
         raise RequestError.method_not_found("terminal/wait_for_exit")
 
     async def kill_terminal(
-        self, session_id: str, terminal_id: str, **kwargs: Any
+        self, session_id: str, terminal_id: str, **kwargs: object
     ) -> acp_schema.KillTerminalResponse | None:
         raise RequestError.method_not_found("terminal/kill")
 
     async def create_elicitation(
-        self, message: str, mode: acp_schema.ElicitationMode, **kwargs: Any
+        self, message: str, mode: acp_schema.ElicitationMode, **kwargs: object
     ) -> acp_schema.CreateElicitationResponse:
         if not self._enable_elicitation:
             return acp_schema.DeclineElicitationResponse(action="decline")
 
         # URL mode is not supported by this CLI client
-        requested_schema = getattr(mode, "requested_schema", None)
-        if requested_schema is None:
+        if not isinstance(
+            mode,
+            acp_schema.ElicitationFormSessionMode
+            | acp_schema.ElicitationFormRequestMode,
+        ):
             return acp_schema.DeclineElicitationResponse(action="decline")
+        requested_schema = mode.requested_schema
 
         if self._silent:
             return acp_schema.DeclineElicitationResponse(action="decline")
@@ -954,7 +961,7 @@ class AgentClient:
             return acp_schema.DeclineElicitationResponse(action="decline")
         return acp_schema.AcceptElicitationResponse(action="accept", content=result)
 
-    async def complete_elicitation(self, elicitation_id: str, **kwargs: Any) -> None:
+    async def complete_elicitation(self, elicitation_id: str, **kwargs: object) -> None:
         pass
 
     # MCP-over-ACP is an unstable extension this client does not opt into
@@ -970,7 +977,7 @@ class AgentClient:
         params: dict[str, Any] | None = None,
         session_id: str | None = None,
         tool_call_id: str | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> acp_schema.MessageMcpResponse:
         raise RequestError.method_not_found("mcp/message")
 
@@ -978,7 +985,7 @@ class AgentClient:
         self,
         state: str,
         accounts: list[acp_schema.AuthAccount] | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> None:
         pass
 
@@ -1153,8 +1160,8 @@ class ACPAgent:
     async def _initialize_session(
         self,
         client: AgentClient,
-        reader: Any,
-        writer: Any,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
         capabilities: acp_schema.ClientCapabilities,
         *,
         target: str | None,
@@ -1553,7 +1560,7 @@ class ACPAgent:
                 blocks,
             )
             stop_reason = str(resp.stop_reason)
-            usage = _extract_usage_tokens(getattr(resp, "usage", None))
+            usage = _extract_usage_tokens(resp.usage)
             format_stop_reason(stop_reason, usage=usage)
             if self._transcript_recorder:
                 self._transcript_recorder.set_stop_reason(stop_reason)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine
 import contextlib
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -39,7 +40,7 @@ sessions_app = typer.Typer(help="Session management")
 app.add_typer(sessions_app, name="sessions")
 
 
-def _run_async(coro: Any) -> None:
+def _run_async(coro: Coroutine[object, object, object]) -> None:
     asyncio.run(coro)
 
 
@@ -430,7 +431,7 @@ async def _fetch_and_cache_agent_info(
             self,
             session_id: str,
             update: SessionUpdate,
-            **kwargs: Any,
+            **kwargs: object,
         ) -> None:
             if update.session_update == "available_commands_update":
                 cmds = update.available_commands
@@ -507,7 +508,7 @@ def _refresh_cache_if_stale(ctx: typer.Context, agent_binary: str) -> None:
 # ── options ───────────────────────────────────────────────────────────────────
 
 
-def _format_config_current(value: Any) -> str:
+def _format_config_current(value: object) -> str:
     """Format a config option's current value for table display."""
     if isinstance(value, bool):
         return "true" if value else "false"

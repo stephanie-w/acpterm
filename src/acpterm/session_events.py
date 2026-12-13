@@ -17,7 +17,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import difflib
 import json
-from typing import Any, cast
+from typing import cast
 
 from acp import schema as acp_schema
 
@@ -90,7 +90,7 @@ class ToolCallStartEvent:
     kind: str | None
     status: str | None
     name: str | None
-    raw_input: Any | None
+    raw_input: object
     content_text: str | None = None
     diff_operations: tuple[FileOperation, ...] = ()
 
@@ -105,8 +105,8 @@ class ToolCallProgressEvent:
     status: str | None
     name: str | None
     content_text: str | None
-    raw_input: Any | None
-    raw_output: Any | None
+    raw_input: object
+    raw_output: object
     diff_operations: tuple[FileOperation, ...]
 
 
@@ -116,7 +116,7 @@ class UsageEvent:
 
     used: int | None
     size: int | None
-    cost: Any | None
+    cost: acp_schema.Cost | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,14 +144,14 @@ class ConfigOptionsEvent:
 class PlanEvent:
     """A full snapshot of the agent's plan."""
 
-    entries: tuple[Any, ...]
+    entries: tuple[acp_schema.PlanEntry, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class AvailableCommandsEvent:
     """The agent advertised its available slash commands."""
 
-    commands: list[Any]
+    commands: list[acp_schema.AvailableCommand]
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,7 +228,7 @@ def _format_diff(path: str, old_text: str | None, new_text: str) -> str:
     return "\n".join(lines)
 
 
-def _format_diff_object(content: Any) -> str:
+def _format_diff_object(content: object) -> str:
     """Render a duck-typed v1/v2 diff object that is not an ACP schema class."""
     path = getattr(content, "path", None)
     new_text = getattr(content, "new_text", None)
@@ -250,7 +250,7 @@ def _format_diff_object(content: Any) -> str:
     return "\n".join(lines)
 
 
-def _extract_mapping_text(content: Mapping[Any, Any]) -> str:
+def _extract_mapping_text(content: Mapping[object, object]) -> str:
     """Extract text from a mapping content block, including diff payloads."""
     has_snake_diff_keys = "path" in content and "new_text" in content
     has_camel_diff_keys = "path" in content and "newText" in content
@@ -273,7 +273,7 @@ def _extract_mapping_text(content: Mapping[Any, Any]) -> str:
     return ""
 
 
-def extract_text(content: Any) -> str:
+def extract_text(content: object) -> str:
     """Extract plain text from an ACP content block."""
     if isinstance(content, acp_schema.TextContentBlock):
         return content.text or ""

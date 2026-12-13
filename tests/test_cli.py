@@ -743,7 +743,9 @@ class _FakeCachingConnection:
     def __init__(self) -> None:
         self.initialize = AsyncMock()
         self.new_session = AsyncMock(
-            return_value=SimpleNamespace(session_id=None, config_options=[], modes=None)
+            return_value=acp_schema.NewSessionResponse(
+                session_id="", config_options=[], modes=None
+            )
         )
         self.close_session = AsyncMock()
         self.close = AsyncMock()
@@ -803,7 +805,7 @@ async def test_fetch_and_cache_gates_close_on_session_capability(
             session_capabilities=acp_schema.SessionCapabilities(close=close),
         ),
     )
-    conn.new_session.return_value = SimpleNamespace(
+    conn.new_session.return_value = acp_schema.NewSessionResponse(
         session_id="sid-cache", config_options=[], modes=None
     )
     monkeypatch.setattr(

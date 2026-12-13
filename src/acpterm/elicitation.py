@@ -9,11 +9,28 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any
 
 from acp import schema as acp_schema
 from rich.console import Console
 from rich.prompt import Confirm, FloatPrompt, IntPrompt, Prompt
+
+
+type ElicitationProperty = (
+    acp_schema.ElicitationStringPropertySchema
+    | acp_schema.ElicitationNumberPropertySchema
+    | acp_schema.ElicitationIntegerPropertySchema
+    | acp_schema.ElicitationBooleanPropertySchema
+    | acp_schema.ElicitationMultiSelectPropertySchema
+    | acp_schema.ElicitationOtherPropertySchema
+)
+type ElicitationLabeledProperty = (
+    acp_schema.ElicitationStringPropertySchema
+    | acp_schema.ElicitationNumberPropertySchema
+    | acp_schema.ElicitationIntegerPropertySchema
+    | acp_schema.ElicitationBooleanPropertySchema
+    | acp_schema.ElicitationMultiSelectPropertySchema
+)
+type ElicitationValue = str | int | float | bool | list[str]
 
 
 _console = Console(highlight=False)
@@ -34,7 +51,7 @@ def render_form(
     message: str,
     schema: acp_schema.ElicitationSchema,
     auto_accept: bool = False,
-) -> dict[str, Any] | None:
+) -> dict[str, ElicitationValue] | None:
     """Render an elicitation form in the terminal.
 
     Args:
@@ -56,7 +73,7 @@ def render_form(
         return {}
 
     required_fields = set(schema.required or [])
-    result: dict[str, Any] = {}
+    result: dict[str, ElicitationValue] = {}
 
     for field_name, field_schema in properties.items():
         is_required = field_name in required_fields
@@ -75,11 +92,11 @@ def render_form(
     return result
 
 
-def _field_label(name: str, schema: Any, required: bool) -> str:
+def _field_label(name: str, schema: ElicitationLabeledProperty, required: bool) -> str:
     """Build a Rich-formatted label for a form field."""
-    title = getattr(schema, "title", None) or name
+    title = schema.title or name
     suffix = " [dim](required)[/dim]" if required else ""
-    description = getattr(schema, "description", None)
+    description = schema.description
     label = f"  [bold]{title}{suffix}[/bold]"
     if description:
         label += f"\n  [dim]{description}[/dim]"
@@ -88,39 +105,38 @@ def _field_label(name: str, schema: Any, required: bool) -> str:
 
 def _render_field(
     name: str,
-    schema: Any,
+    schema: ElicitationProperty,
     required: bool,
     auto_accept: bool,
-) -> Any:
+) -> ElicitationValue | None:
     """Dispatch to the correct renderer based on field type."""
-    field_type = getattr(schema, "type", None)
-
-    renderers: dict[str, Any] = {
-        "string": _render_string,
-        "integer": _render_integer,
-        "number": _render_number,
-        "boolean": _render_boolean,
-        "array": _render_multi_select,
-    }
-
-    renderer = renderers.get(field_type)
-    if renderer is None:
-        _console.print(f"  [dim]Skipping unsupported field type: {field_type}[/dim]")
-        return None
-
-    return renderer(name, schema, required, auto_accept)
+    if isinstance(schema, acp_schema.ElicitationStringPropertySchema):
+        return _render_string(name, schema, required, auto_accept)
+    if isinstance(schema, acp_schema.ElicitationIntegerPropertySchema):
+        return _render_integer(name, schema, required, auto_accept)
+    if isinstance(schema, acp_schema.ElicitationNumberPropertySchema):
+        return _render_number(name, schema, required, auto_accept)
+    if isinstance(schema, acp_schema.ElicitationBooleanPropertySchema):
+        return _render_boolean(name, schema, required, auto_accept)
+    if isinstance(schema, acp_schema.ElicitationMultiSelectPropertySchema):
+        return _render_multi_select(name, schema, required, auto_accept)
+    _console.print(f"  [dim]Skipping unsupported field type: {schema.type}[/dim]")
+    return None
 
 
 # ── String ────────────────────────────────────────────────────────────────────
 
 
 def _render_string(
-    name: str, schema: Any, required: bool, auto_accept: bool
+    name: str,
+    schema: acp_schema.ElicitationStringPropertySchema,
+    required: bool,
+    auto_accept: bool,
 ) -> str | None:
     """Render a string field — free-form or enum/oneOf selection."""
-    default: str | None = getattr(schema, "default", None)
-    enum_values: list[str] | None = getattr(schema, "enum", None)
-    one_of: list[Any] | None = getattr(schema, "one_of", None)
+    default = schema.default
+    enum_values = schema.enum
+    one_of = schema.one_of
 
     if enum_values or one_of:
         return _render_select(name, schema, required, auto_accept, enum_values, one_of)
@@ -130,9 +146,9 @@ def _render_string(
 
     _console.print(_field_label(name, schema, required))
 
-    min_length: int | None = getattr(schema, "min_length", None)
-    max_length: int | None = getattr(schema, "max_length", None)
-    pattern: str | None = getattr(schema, "pattern", None)
+    min_length = schema.min_length
+    max_length = schema.max_length
+    pattern = schema.pattern
 
     compiled_pattern: re.Pattern[str] | None = None
     if pattern:
@@ -168,25 +184,19 @@ def _render_string(
 
 def _render_select(
     name: str,
-    schema: Any,
+    schema: acp_schema.ElicitationStringPropertySchema,
     required: bool,
     auto_accept: bool,
     enum_values: list[str] | None,
-    one_of: list[Any] | None,
+    one_of: list[acp_schema.EnumOption] | None,
 ) -> str | None:
     """Render a string field with enumerated choices as a numbered menu."""
-    default: str | None = getattr(schema, "default", None)
+    default = schema.default
 
     options: list[tuple[str, str]] = []
     if one_of:
         for opt in one_of:
-            opt_value = (
-                getattr(opt, "const", None) or getattr(opt, "value", None) or str(opt)
-            )
-            opt_title = (
-                getattr(opt, "title", None) or getattr(opt, "label", None) or opt_value
-            )
-            options.append((opt_value, opt_title))
+            options.append((opt.const, opt.title or opt.const))
     elif enum_values:
         options = [(v, v) for v in enum_values]
 
@@ -226,18 +236,21 @@ def _render_select(
 
 
 def _render_integer(
-    name: str, schema: Any, required: bool, auto_accept: bool
+    name: str,
+    schema: acp_schema.ElicitationIntegerPropertySchema,
+    required: bool,
+    auto_accept: bool,
 ) -> int | None:
     """Render an integer field with optional min/max bounds."""
-    default: int | None = getattr(schema, "default", None)
+    default = schema.default
 
     if auto_accept:
         return default
 
     _console.print(_field_label(name, schema, required))
 
-    minimum: int | None = getattr(schema, "minimum", None)
-    maximum: int | None = getattr(schema, "maximum", None)
+    minimum = schema.minimum
+    maximum = schema.maximum
 
     if minimum is not None and maximum is not None:
         hint = f"  {name} [{minimum}-{maximum}]"
@@ -268,18 +281,21 @@ def _render_integer(
 
 
 def _render_number(
-    name: str, schema: Any, required: bool, auto_accept: bool
+    name: str,
+    schema: acp_schema.ElicitationNumberPropertySchema,
+    required: bool,
+    auto_accept: bool,
 ) -> float | None:
     """Render a number (float) field with optional min/max bounds."""
-    default: float | None = getattr(schema, "default", None)
+    default = schema.default
 
     if auto_accept:
         return default
 
     _console.print(_field_label(name, schema, required))
 
-    minimum: float | None = getattr(schema, "minimum", None)
-    maximum: float | None = getattr(schema, "maximum", None)
+    minimum = schema.minimum
+    maximum = schema.maximum
 
     if minimum is not None and maximum is not None:
         hint = f"  {name} [{minimum}-{maximum}]"
@@ -310,10 +326,13 @@ def _render_number(
 
 
 def _render_boolean(
-    name: str, schema: Any, required: bool, auto_accept: bool
+    name: str,
+    schema: acp_schema.ElicitationBooleanPropertySchema,
+    required: bool,
+    auto_accept: bool,
 ) -> bool | None:
     """Render a boolean field as a yes/no confirmation."""
-    default: bool | None = getattr(schema, "default", None)
+    default = schema.default
 
     if auto_accept:
         return default if default is not None else True
@@ -330,35 +349,20 @@ def _render_boolean(
 
 
 def _render_multi_select(
-    name: str, schema: Any, required: bool, auto_accept: bool
+    name: str,
+    schema: acp_schema.ElicitationMultiSelectPropertySchema,
+    required: bool,
+    auto_accept: bool,
 ) -> list[str] | None:
     """Render a multi-select field as a numbered checklist."""
-    default: list[str] | None = getattr(schema, "default", None)
-    items = getattr(schema, "items", None)
+    default = schema.default
+    items = schema.items
 
     options: list[tuple[str, str]] = []
     if isinstance(items, acp_schema.TitledMultiSelectItems):
         options = [(opt.const, opt.title or opt.const) for opt in items.any_of]
-    elif items:
-        titled_options = getattr(items, "any_of", None) or getattr(
-            items, "one_of", None
-        )
-        enum_values = getattr(items, "enum", None)
-        if titled_options:
-            for opt in titled_options:
-                opt_value = (
-                    getattr(opt, "const", None)
-                    or getattr(opt, "value", None)
-                    or str(opt)
-                )
-                opt_label = (
-                    getattr(opt, "title", None)
-                    or getattr(opt, "label", None)
-                    or opt_value
-                )
-                options.append((opt_value, opt_label))
-        elif enum_values:
-            options = [(v, v) for v in enum_values]
+    elif isinstance(items, acp_schema.StringMultiSelectItems):
+        options = [(v, v) for v in items.enum]
 
     if not options:
         return default
@@ -375,8 +379,8 @@ def _render_multi_select(
         marker = " ★" if value in default_set else ""
         _console.print(f"    {i}. {label}{marker}")
 
-    min_items: int | None = getattr(schema, "min_items", None)
-    max_items: int | None = getattr(schema, "max_items", None)
+    min_items = schema.min_items
+    max_items = schema.max_items
 
     _console.print("  [dim]Enter numbers separated by commas (e.g. 1,3,4)[/dim]")
 

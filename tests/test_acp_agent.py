@@ -79,11 +79,12 @@ def _make_tool_call(
 
 def _make_option(
     option_id: str = "allow_always", kind: str = "allow_once"
-) -> MagicMock:
-    opt = MagicMock()
-    opt.option_id = option_id
-    opt.kind = kind
-    return opt
+) -> acp_schema.PermissionOption:
+    return acp_schema.PermissionOption(
+        option_id=option_id,
+        name=option_id,
+        kind=cast(Any, kind),
+    )
 
 
 _APPROVAL_PATHS = ("read_only", "hook", "auto_approve", "interactive")
@@ -472,7 +473,9 @@ class _FakeCachingConnection:
     def __init__(self) -> None:
         self.initialize = AsyncMock()
         self.new_session = AsyncMock(
-            return_value=SimpleNamespace(session_id=None, config_options=[], modes=None)
+            return_value=acp_schema.NewSessionResponse(
+                session_id="", config_options=[], modes=None
+            )
         )
         self.close_session = AsyncMock()
         self.close = AsyncMock()
@@ -949,87 +952,64 @@ async def test_tool_call_cache_cleared_on_agent_cleanup(
     ("tool_call", "raw_input", "expected"),
     [
         pytest.param(
-            SimpleNamespace(
-                path="/legacy/path",
-                uri="/legacy/uri",
-                locations=[{"path": "/loc"}],
-            ),
-            {"path": "/raw"},
-            "/legacy/path",
-            id="tool-call-path",
-        ),
-        pytest.param(
-            SimpleNamespace(path=None, uri="/legacy/uri", locations=[{"path": "/loc"}]),
-            {"path": "/raw"},
-            "/legacy/uri",
-            id="tool-call-uri",
-        ),
-        pytest.param(
-            SimpleNamespace(path=None, uri=None, locations=[{"path": "/loc"}]),
-            {"path": "/raw"},
-            "/loc",
-            id="locations-mapping",
-        ),
-        pytest.param(
-            SimpleNamespace(
-                path=None,
-                uri=None,
-                locations=[SimpleNamespace(path="/loc/object")],
+            acp_schema.ToolCallUpdate(
+                tool_call_id="tc-1",
+                locations=[acp_schema.ToolCallLocation(path="/loc/object")],
             ),
             {"path": "/raw"},
             "/loc/object",
             id="locations-object",
         ),
         pytest.param(
-            SimpleNamespace(
+            acp_schema.ToolCallUpdate(
+                tool_call_id="tc-2",
                 locations=[
-                    {"path": "   "},
-                    {"path": 42},
-                    SimpleNamespace(path="/loc/second"),
-                ]
+                    acp_schema.ToolCallLocation(path="   "),
+                    acp_schema.ToolCallLocation(path="/loc/second"),
+                ],
             ),
             None,
             "/loc/second",
-            id="locations-skip-invalid",
+            id="locations-skip-blank",
         ),
         pytest.param(
-            SimpleNamespace(path=Path("/path/object")),
-            None,
-            "/path/object",
-            id="path-object",
-        ),
-        pytest.param(
-            SimpleNamespace(),
+            acp_schema.ToolCallUpdate(tool_call_id="tc-3"),
             {"path": "/raw/path", "file_path": "/raw/file"},
             "/raw/path",
             id="raw-input-path",
         ),
         pytest.param(
-            SimpleNamespace(),
+            acp_schema.ToolCallUpdate(tool_call_id="tc-4"),
             {"file_path": "/raw/file", "filePath": "/raw/f2"},
             "/raw/file",
             id="raw-input-file-path",
         ),
         pytest.param(
-            SimpleNamespace(),
+            acp_schema.ToolCallUpdate(tool_call_id="tc-5"),
             {"filePath": "/raw/f2", "uri": "/raw/uri"},
             "/raw/f2",
             id="raw-input-file-path-camel",
         ),
         pytest.param(
-            SimpleNamespace(),
+            acp_schema.ToolCallUpdate(tool_call_id="tc-6"),
             {"uri": "/raw/uri", "target_path": "/raw/target"},
             "/raw/uri",
             id="raw-input-uri",
         ),
         pytest.param(
-            SimpleNamespace(),
+            acp_schema.ToolCallUpdate(tool_call_id="tc-7"),
             {"target_path": "/raw/target"},
             "/raw/target",
             id="raw-input-target-path",
         ),
         pytest.param(
-            SimpleNamespace(path=MagicMock(), uri="   ", locations=[]),
+            acp_schema.ToolCallUpdate(tool_call_id="tc-8"),
+            {"path": Path("/path/object")},
+            "/path/object",
+            id="raw-input-path-object",
+        ),
+        pytest.param(
+            acp_schema.ToolCallUpdate(tool_call_id="tc-9", locations=[]),
             {
                 "path": 7,
                 "file_path": None,
@@ -1040,11 +1020,13 @@ async def test_tool_call_cache_cleared_on_agent_cleanup(
             "",
             id="rejects-non-path-types",
         ),
-        pytest.param(SimpleNamespace(), None, "", id="missing"),
+        pytest.param(
+            acp_schema.ToolCallUpdate(tool_call_id="tc-10"), None, "", id="missing"
+        ),
     ],
 )
 def test_permission_path_precedence_and_bad_inputs(
-    tool_call: Any, raw_input: Any, expected: str
+    tool_call: acp_schema.ToolCallUpdate, raw_input: Any, expected: str
 ) -> None:
     """Path sources follow strict precedence and reject blank or non-path values."""
     assert _permission_path(tool_call, raw_input) == expected
@@ -1981,11 +1963,10 @@ async def test_permission_skips_reject_first_options(
 
 
 @pytest.mark.asyncio
-async def test_permission_accepts_enum_like_option_kind(tmp_path: Path) -> None:
+async def test_permission_accepts_allow_always_option_kind(tmp_path: Path) -> None:
     client = AgentClient(silent=True, auto_approve=True, project_root=tmp_path)
     tool_call = _make_tool_call("edit")
-    option = _make_option("allow-always")
-    option.kind = SimpleNamespace(value="allow_always")
+    option = _make_option("allow-always", kind="allow_always")
 
     resp = await client.request_permission(
         session_id="s1", tool_call=tool_call, options=[option]
@@ -2509,13 +2490,18 @@ def test_supports_fork_reads_session_capabilities() -> None:
         _supports_fork(_init_response(fork=acp_schema.SessionForkCapabilities()))
         is True
     )
-    assert _supports_fork(cast(Any, SimpleNamespace(agent_capabilities=None))) is False
     assert (
         _supports_fork(
-            cast(
-                Any,
-                SimpleNamespace(
-                    agent_capabilities=SimpleNamespace(session_capabilities=None)
+            acp_schema.InitializeResponse(protocol_version=1, agent_capabilities=None)
+        )
+        is False
+    )
+    assert (
+        _supports_fork(
+            acp_schema.InitializeResponse(
+                protocol_version=1,
+                agent_capabilities=acp_schema.AgentCapabilities(
+                    session_capabilities=None
                 ),
             )
         )
@@ -2533,15 +2519,17 @@ def test_supports_delete_session_reads_session_capabilities() -> None:
         is True
     )
     assert (
-        _supports_delete_session(cast(Any, SimpleNamespace(agent_capabilities=None)))
+        _supports_delete_session(
+            acp_schema.InitializeResponse(protocol_version=1, agent_capabilities=None)
+        )
         is False
     )
     assert (
         _supports_delete_session(
-            cast(
-                Any,
-                SimpleNamespace(
-                    agent_capabilities=SimpleNamespace(session_capabilities=None)
+            acp_schema.InitializeResponse(
+                protocol_version=1,
+                agent_capabilities=acp_schema.AgentCapabilities(
+                    session_capabilities=None
                 ),
             )
         )
@@ -2679,16 +2667,17 @@ def test_supports_close_session_reads_session_capabilities() -> None:
         is True
     )
     assert (
-        _supports_close_session(cast(Any, SimpleNamespace(agent_capabilities=None)))
+        _supports_close_session(
+            acp_schema.InitializeResponse(protocol_version=1, agent_capabilities=None)
+        )
         is False
     )
-    assert _supports_close_session(cast(Any, SimpleNamespace())) is False
     assert (
         _supports_close_session(
-            cast(
-                Any,
-                SimpleNamespace(
-                    agent_capabilities=SimpleNamespace(session_capabilities=None)
+            acp_schema.InitializeResponse(
+                protocol_version=1,
+                agent_capabilities=acp_schema.AgentCapabilities(
+                    session_capabilities=None
                 ),
             )
         )
@@ -2696,12 +2685,10 @@ def test_supports_close_session_reads_session_capabilities() -> None:
     )
     assert (
         _supports_close_session(
-            cast(
-                Any,
-                SimpleNamespace(
-                    agent_capabilities=SimpleNamespace(
-                        session_capabilities=SimpleNamespace(close=None)
-                    )
+            acp_schema.InitializeResponse(
+                protocol_version=1,
+                agent_capabilities=acp_schema.AgentCapabilities(
+                    session_capabilities=acp_schema.SessionCapabilities(close=None)
                 ),
             )
         )
@@ -2815,16 +2802,17 @@ def test_supports_session_title_reads_session_capabilities() -> None:
         is True
     )
     assert (
-        _supports_session_title(cast(Any, SimpleNamespace(agent_capabilities=None)))
+        _supports_session_title(
+            acp_schema.InitializeResponse(protocol_version=1, agent_capabilities=None)
+        )
         is False
     )
-    assert _supports_session_title(cast(Any, SimpleNamespace())) is False
     assert (
         _supports_session_title(
-            cast(
-                Any,
-                SimpleNamespace(
-                    agent_capabilities=SimpleNamespace(session_capabilities=None)
+            acp_schema.InitializeResponse(
+                protocol_version=1,
+                agent_capabilities=acp_schema.AgentCapabilities(
+                    session_capabilities=None
                 ),
             )
         )
@@ -2832,12 +2820,10 @@ def test_supports_session_title_reads_session_capabilities() -> None:
     )
     assert (
         _supports_session_title(
-            cast(
-                Any,
-                SimpleNamespace(
-                    agent_capabilities=SimpleNamespace(
-                        session_capabilities=SimpleNamespace(title=None)
-                    )
+            acp_schema.InitializeResponse(
+                protocol_version=1,
+                agent_capabilities=acp_schema.AgentCapabilities(
+                    session_capabilities=acp_schema.SessionCapabilities(title=None)
                 ),
             )
         )
@@ -3839,7 +3825,7 @@ async def test_send_prompt_records_usage() -> None:
 async def test_send_prompt_preserves_existing_cost_and_usage_update() -> None:
     agent, conn = _agent_with_conn()
     recorder = TranscriptRecorder("prompt")
-    cost = SimpleNamespace(amount=0.42, currency="USD")
+    cost = acp_schema.Cost(amount=0.42, currency="USD")
     recorder.set_usage({"used": 100, "size": 1000, "cost": cost})
     agent._transcript_recorder = recorder
     conn.prompt = AsyncMock(return_value=_prompt_response(usage=_usage_tokens()))
@@ -3859,7 +3845,7 @@ async def test_send_prompt_preserves_existing_cost_and_usage_update() -> None:
 async def test_send_prompt_leaves_usage_none_when_resp_usage_is_none() -> None:
     agent, conn = _agent_with_conn()
     recorder = TranscriptRecorder("prompt")
-    cost = SimpleNamespace(amount=0.42, currency="USD")
+    cost = acp_schema.Cost(amount=0.42, currency="USD")
     recorder.set_usage({"used": 100, "size": 1000, "cost": cost})
     agent._transcript_recorder = recorder
     conn.prompt = AsyncMock(return_value=_prompt_response(usage=None))
@@ -4099,7 +4085,7 @@ def test_transcript_recorder_derives_token_total_from_breakdown() -> None:
 
 def test_transcript_recorder_merges_usage_without_clobbering_cost() -> None:
     recorder = TranscriptRecorder("prompt")
-    cost = SimpleNamespace(amount=0.42, currency="USD")
+    cost = acp_schema.Cost(amount=0.42, currency="USD")
     recorder.set_usage({"used": 100, "size": 1000, "cost": cost})
 
     recorder.set_usage({"total_tokens": 150, "input_tokens": 100, "output_tokens": 40})
@@ -4549,16 +4535,16 @@ def test_supports_additional_directories_reads_session_capabilities() -> None:
     assert _supports_additional_directories(None) is False
     assert (
         _supports_additional_directories(
-            cast(Any, SimpleNamespace(agent_capabilities=None))
+            acp_schema.InitializeResponse(protocol_version=1, agent_capabilities=None)
         )
         is False
     )
     assert (
         _supports_additional_directories(
-            cast(
-                Any,
-                SimpleNamespace(
-                    agent_capabilities=SimpleNamespace(session_capabilities=None)
+            acp_schema.InitializeResponse(
+                protocol_version=1,
+                agent_capabilities=acp_schema.AgentCapabilities(
+                    session_capabilities=None
                 ),
             )
         )

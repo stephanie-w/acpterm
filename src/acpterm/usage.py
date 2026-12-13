@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from acp import schema as acp_schema
+
 
 _TOKEN_BREAKDOWN: tuple[tuple[str, str], ...] = (
     ("input_tokens", "input"),
@@ -16,7 +18,7 @@ _TOKEN_BREAKDOWN: tuple[tuple[str, str], ...] = (
 )
 
 
-def token_count(value: Any) -> int | None:
+def token_count(value: object) -> int | None:
     """Return a valid non-negative token count, or ``None`` for malformed input."""
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return None
@@ -55,10 +57,8 @@ def format_context_usage(usage: dict[str, Any]) -> str | None:
 def format_cost(usage: dict[str, Any]) -> str | None:
     """Return a ``$amount currency`` summary, or ``None`` if unavailable."""
     cost = usage.get("cost")
-    if cost is None:
+    if not isinstance(cost, acp_schema.Cost):
         return None
-    amount = getattr(cost, "amount", None)
-    currency = getattr(cost, "currency", None)
-    if amount is None or not currency:
+    if not cost.currency:
         return None
-    return f"${amount:.2f} {currency}"
+    return f"${cost.amount:.2f} {cost.currency}"

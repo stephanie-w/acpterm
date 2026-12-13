@@ -57,7 +57,12 @@ class HookEvent(BaseModel):
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
-def _stringify(value: Any) -> str:
+type JsonValue = (
+    bool | int | float | str | list[JsonValue] | dict[str, JsonValue] | None
+)
+
+
+def _stringify(value: object) -> str:
     """Render a context value for string comparison, treating ``None`` as empty."""
     return "" if value is None else str(value)
 
@@ -70,7 +75,7 @@ def _truncate_utf8_bytes(value: str, max_bytes: int = _MAX_ENV_BYTES) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
-def _shrink_json_strings(obj: Any, max_chars: int) -> Any:
+def _shrink_json_strings(obj: JsonValue, max_chars: int) -> JsonValue:
     """Recursively cap oversized string leaves in a parsed JSON structure."""
     if isinstance(obj, str):
         return obj if len(obj) <= max_chars else obj[:max_chars]
@@ -98,8 +103,10 @@ def _bound_env_payload(value: str, max_bytes: int = _MAX_ENV_BYTES) -> str:
     return _truncate_utf8_bytes(value, max_bytes)
 
 
-def _to_float(value: Any) -> float | None:
+def _to_float(value: object) -> float | None:
     """Convert a condition operand to a float, or ``None`` when not numeric."""
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return None
     try:
         return float(value)
     except (TypeError, ValueError):

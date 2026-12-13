@@ -12,6 +12,8 @@ from pathlib import Path
 import time
 from typing import Any
 
+from acp import schema as acp_schema
+
 from .session_events import (
     CompactionSummaryChunkEvent,
     CompactionUpdateEvent,
@@ -29,7 +31,7 @@ from .usage import format_context_usage, format_cost, format_token_breakdown
 _TERMINAL_TOOL_CALL_STATUSES = frozenset({"completed", "failed", "error", "cancelled"})
 
 
-def _is_empty_raw_input(value: Any) -> bool:
+def _is_empty_raw_input(value: object) -> bool:
     """Return whether a raw input payload carries no data."""
     return value is None or (isinstance(value, (str, list, dict)) and not value)
 
@@ -44,7 +46,7 @@ class TranscriptRecorder:
         self.messages: list[str] = []
         self.tool_calls: dict[str, dict[str, Any]] = {}
         self._tool_call_starts: dict[str, float] = {}
-        self.plan_entries: list[Any] = []
+        self.plan_entries: list[acp_schema.PlanEntry] = []
         self.file_operations: list[dict[str, str | None]] = []
         self.permissions: list[dict[str, str]] = []
         self.compactions: dict[str, dict[str, Any]] = {}
@@ -65,7 +67,7 @@ class TranscriptRecorder:
         tool_call_id: str,
         title: str,
         kind: str,
-        raw_input: Any | None = None,
+        raw_input: object = None,
         name: str | None = None,
         content: str | None = None,
     ) -> None:
@@ -88,8 +90,8 @@ class TranscriptRecorder:
         status: str | None = None,
         title: str | None = None,
         content: str | None = None,
-        raw_output: Any | None = None,
-        raw_input: Any | None = None,
+        raw_output: object = None,
+        raw_input: object = None,
         name: str | None = None,
     ) -> None:
         """Update an existing tool call's status or append output content."""
@@ -142,7 +144,7 @@ class TranscriptRecorder:
         """Set the turn's execution duration in seconds."""
         self.duration_seconds = seconds
 
-    def set_plan(self, entries: list[Any]) -> None:
+    def set_plan(self, entries: list[acp_schema.PlanEntry]) -> None:
         """Replace the current plan entries (each update is a full snapshot)."""
         self.plan_entries = entries
 
@@ -281,9 +283,9 @@ class TranscriptRecorder:
         if self.plan_entries:
             lines.append("## Plan")
             for entry in self.plan_entries:
-                content = getattr(entry, "content", str(entry))
-                status = getattr(entry, "status", "pending")
-                priority = getattr(entry, "priority", "medium")
+                content = entry.content
+                status = entry.status
+                priority = entry.priority
                 icon = {"completed": "x", "in_progress": "/"}.get(status, " ")
                 priority_suffix = ""
                 if priority == "high":
