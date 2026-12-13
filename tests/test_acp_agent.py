@@ -34,6 +34,7 @@ from acpterm.acp_agent import (
     _supports_fork,
     _supports_load_session,
     _supports_resume,
+    _supports_session_title,
     _verbose_stream_observer,
     ACPAgent,
     AgentClient,
@@ -2165,6 +2166,7 @@ class _FakeConnection:
         self.set_session_mode = AsyncMock()
         self.delete_session = AsyncMock()
         self.close_session = AsyncMock()
+        self.set_session_title = AsyncMock()
         self.close = AsyncMock()
         self._conn = SimpleNamespace(send_request=AsyncMock())
 
@@ -2204,6 +2206,7 @@ def _init_response(
     ) = None,
     delete: acp_schema.SessionDeleteCapabilities | None = None,
     close: acp_schema.SessionCloseCapabilities | None = None,
+    title: acp_schema.SessionTitleCapabilities | None = None,
 ) -> acp_schema.InitializeResponse:
     return acp_schema.InitializeResponse(
         protocol_version=1,
@@ -2215,6 +2218,7 @@ def _init_response(
                 additional_directories=additional_directories,
                 delete=delete,
                 close=close,
+                title=title,
             ),
         ),
     )
@@ -2799,6 +2803,144 @@ async def test_close_session_returns_false_on_error(error: Exception) -> None:
     assert await agent.close_session() is False
 
     assert agent.session_id == "session-1"
+
+
+def test_supports_session_title_reads_session_capabilities() -> None:
+    assert _supports_session_title(None) is False
+    assert _supports_session_title(_init_response()) is False
+    assert (
+        _supports_session_title(
+            _init_response(title=acp_schema.SessionTitleCapabilities())
+        )
+        is True
+    )
+    assert (
+        _supports_session_title(cast(Any, SimpleNamespace(agent_capabilities=None)))
+        is False
+    )
+    assert _supports_session_title(cast(Any, SimpleNamespace())) is False
+    assert (
+        _supports_session_title(
+            cast(
+                Any,
+                SimpleNamespace(
+                    agent_capabilities=SimpleNamespace(session_capabilities=None)
+                ),
+            )
+        )
+        is False
+    )
+    assert (
+        _supports_session_title(
+            cast(
+                Any,
+                SimpleNamespace(
+                    agent_capabilities=SimpleNamespace(
+                        session_capabilities=SimpleNamespace(title=None)
+                    )
+                ),
+            )
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_retains_session_title_capability_and_stop_resets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        title=acp_schema.SessionTitleCapabilities()
+    )
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    await agent.start(load_existing=False)
+
+    assert agent.supports_session_title is True
+
+    await agent.stop()
+
+    assert agent.supports_session_title is False
+
+
+@pytest.mark.asyncio
+async def test_set_session_title_strips_and_sends_when_supported() -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_session_title = True
+
+    assert await agent.set_session_title("  Release planning \n") is True
+
+    conn.set_session_title.assert_awaited_once_with(
+        session_id="session-1", title="Release planning"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "title", ["", "   ", "\n\t "], ids=["empty", "whitespace", "mixed-whitespace"]
+)
+async def test_set_session_title_refuses_blank_titles(title: str) -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_session_title = True
+
+    assert await agent.set_session_title(title) is False
+
+    conn.set_session_title.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_set_session_title_returns_false_when_unsupported() -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_session_title = False
+
+    assert await agent.set_session_title("Release planning") is False
+
+    conn.set_session_title.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "session_id", [None, "", "   "], ids=["missing", "empty", "whitespace"]
+)
+async def test_set_session_title_without_session_does_not_call_agent(
+    session_id: str | None,
+) -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_session_title = True
+    agent._session_id = session_id
+
+    assert await agent.set_session_title("Release planning") is False
+
+    conn.set_session_title.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [RequestError(-32601, "Method not found"), OSError("broken pipe")],
+    ids=["request-error", "transport-error"],
+)
+async def test_set_session_title_returns_false_on_error(error: Exception) -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_session_title = True
+    conn.set_session_title.side_effect = error
+
+    assert await agent.set_session_title("Release planning") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", [None, 0, b"title"], ids=["none", "int", "bytes"])
+async def test_set_session_title_rejects_non_string_titles(title: Any) -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_session_title = True
+
+    with pytest.raises(TypeError, match="title must be a string"):
+        await agent.set_session_title(title)
+
+    conn.set_session_title.assert_not_awaited()
 
 
 def test_has_model_config_option_detects_model_entry() -> None:

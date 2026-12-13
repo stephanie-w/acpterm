@@ -198,6 +198,17 @@ def _supports_close_session(
     return session_caps is not None and getattr(session_caps, "close", None) is not None
 
 
+def _supports_session_title(init_resp: acp_schema.InitializeResponse | None) -> bool:
+    """Return whether the agent advertises support for ``session/set_title``."""
+    if init_resp is None:
+        return False
+    agent_caps = getattr(init_resp, "agent_capabilities", None)
+    if agent_caps is None:
+        return False
+    session_caps = getattr(agent_caps, "session_capabilities", None)
+    return session_caps is not None and getattr(session_caps, "title", None) is not None
+
+
 def _supports_additional_directories(
     init_resp: acp_schema.InitializeResponse | None,
 ) -> bool:
@@ -1031,6 +1042,7 @@ class ACPAgent:
         self._model_uses_config_option: bool | None = None
         self._supports_delete: bool = False
         self._supports_close: bool = False
+        self._supports_session_title: bool = False
 
     @property
     def compaction_events(self) -> tuple[CompactionEvent, ...]:
@@ -1170,6 +1182,7 @@ class ACPAgent:
         cwd = str(self.project_root_path.absolute())
         self._supports_delete = False
         self._supports_close = False
+        self._supports_session_title = False
         init_resp = await self._conn.initialize(
             protocol_version=PROTOCOL_VERSION,
             client_capabilities=capabilities,
@@ -1181,6 +1194,7 @@ class ACPAgent:
         )
         self._supports_delete = _supports_delete_session(init_resp)
         self._supports_close = _supports_close_session(init_resp)
+        self._supports_session_title = _supports_session_title(init_resp)
 
         additional_kwargs: dict[str, Any] = {}
         if self._additional_directories:
@@ -1647,6 +1661,47 @@ class ACPAgent:
         """Return whether the current agent connection supports ``session/close``."""
         return self._supports_close
 
+    @property
+    def supports_session_title(self) -> bool:
+        """Return whether the agent supports ``session/set_title``."""
+        return self._supports_session_title
+
+    async def set_session_title(self, title: str) -> bool:
+        """Set the active session's title when the agent advertises support.
+
+        Args:
+            title: The requested title. Surrounding whitespace is removed before
+                sending.
+
+        Returns:
+            ``True`` when the agent accepted the title, otherwise ``False``.
+            Unsupported agents, missing sessions, blank titles, and RPC failures
+            are treated as no-ops so callers can always attempt a retitle.
+        """
+        if not isinstance(title, str):
+            raise TypeError("title must be a string.")
+        stripped_title = title.strip()
+        if (
+            not stripped_title
+            or self._conn is None
+            or not self._session_id
+            or not self._session_id.strip()
+            or not self._supports_session_title
+        ):
+            return False
+
+        try:
+            await self._conn.set_session_title(
+                session_id=self._session_id, title=stripped_title
+            )
+        except RequestError as exc:
+            logger.debug("session/set_title failed: %s", exc)
+            return False
+        except Exception as exc:
+            logger.debug("session/set_title transport error: %s", exc)
+            return False
+        return True
+
     async def close_session(self) -> bool:
         """Close the active session when the agent advertises support.
 
@@ -1748,6 +1803,7 @@ class ACPAgent:
         self._session_id = None
         self._supports_delete = False
         self._supports_close = False
+        self._supports_session_title = False
         if self._client is not None:
             self._client.clear_tool_call_cache()
             self._client = None
