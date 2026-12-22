@@ -238,6 +238,8 @@ Permission handling can be selected explicitly with mutually exclusive global fl
 
 Only one of `--approve-all` (`-y`/`--yes`), `--approve-reads`, `--deny-all`, and `--read-only` may be combined at a time. Passing conflicting flags (for example `-y --read-only` or `--approve-all --deny-all`) exits with status code `2` and a usage error before any agent is spawned.
 
+`--approve-reads` (and the omitted-`kind` heuristic described under [Read-Only Mode](#read-only-mode)) trusts agent-supplied `kind`, `title`, and `name` fields when classifying a request as a read or search. Unlike `--read-only`, it does not enable write-blocking interception or advertise write-disabled client capabilities, so a non-compliant agent that misclassifies a mutating tool call can still execute it. Use `--read-only` when you need a hard filesystem boundary.
+
 When no permission mode is selected, interactive permission prompts use `y/N` (`default=False`): pressing Enter fails closed and denies the request. Closed stdin (`EOFError`) and `Ctrl-C` also deny.
 
 ### Config Default
@@ -264,7 +266,7 @@ In read-only mode:
 - The client advertises `writeTextFile: false` capability during the initial connection handshake. Compliant agents will automatically disable file-writing tools.
 - If the agent attempts to call a write operation regardless, the client intercepts and blocks it, raising a runtime error to protect your codebase from any modifications.
 - Permission requests for `kind="read"` and `kind="search"` are auto-approved after registered `permission_hooks` run; a hook denial blocks the request. Every other permission kind is denied by default.
-- When an agent omits `tool_call.kind`, read-only mode applies a conservative leading-word heuristic (`read`, `search`, `find`, `grep`, `glob`, `list`, `view`, `inspect`) anchored at the start of the title/name. Safe examples include `Read src/app.py`, `read_file`, and `grep_search`; substrings and mutating actions such as `README.md`, `Truncate log.txt`, and `Edit README.md` are rejected. When both title and tool name are present, both must match.
+- When an agent omits `tool_call.kind`, read-only mode applies a conservative leading-word heuristic (`read`, `search`, `find`, `grep`, `glob`, `list`, `view`, `inspect`) anchored at the start of the title/name. Safe examples include `Read src/app.py`, `read_file`, and `grep_search`; substrings and mutating actions such as `README.md`, `Truncate log.txt`, and `Edit README.md` are rejected. Titles or names that begin with a safe verb but contain a trailing mutating verb (such as `List then delete all files` or `Search and overwrite`) are also rejected. When both title and tool name are present, both must match.
 
 If you use the Python API and need shell commands (`kind="execute"`) evaluated by your own policy, pass `read_only_delegate_execute=True` to `ACPAgent`:
 

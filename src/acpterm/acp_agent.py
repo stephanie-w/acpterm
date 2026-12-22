@@ -65,6 +65,66 @@ _READ_ONLY_LEADING_WORDS: frozenset[str] = frozenset(
     {"read", "search", "find", "grep", "glob", "list", "view", "inspect"}
 )
 
+# Mutating verbs that disqualify an omitted-kind request even when its first
+# word looks read-only (e.g. "List then delete all files"). This is a fail-closed
+# guard against agent-supplied titles that smuggle a mutation behind a safe verb.
+_READ_ONLY_TRAILING_DENY_WORDS: frozenset[str] = frozenset(
+    {
+        "append",
+        "apply",
+        "bash",
+        "chmod",
+        "chown",
+        "commit",
+        "copy",
+        "create",
+        "del",
+        "delete",
+        "drop",
+        "edit",
+        "exec",
+        "execute",
+        "insert",
+        "kill",
+        "modify",
+        "move",
+        "mv",
+        "overwrite",
+        "patch",
+        "remove",
+        "rename",
+        "replace",
+        "rm",
+        "run",
+        "shell",
+        "sh",
+        "truncate",
+        "update",
+        "write",
+    }
+)
+
+
+def _trailing_words(text: str) -> set[str]:
+    """Split trailing text into lowercase word tokens on separators and camelCase."""
+    tokens: set[str] = set()
+    start = 0
+    for index, char in enumerate(text):
+        if not char.isalnum():
+            if index > start:
+                tokens.add(text[start:index].casefold())
+            start = index + 1
+        elif (
+            index > start
+            and char.isupper()
+            and (text[index - 1].islower() or text[index - 1].isdigit())
+        ):
+            tokens.add(text[start:index].casefold())
+            start = index
+    if start < len(text):
+        tokens.add(text[start:].casefold())
+    return tokens
+
 
 def _has_safe_leading_word(text: str | None) -> bool:
     """Return whether ``text`` begins with a conservative read/search verb."""
@@ -78,10 +138,20 @@ def _has_safe_leading_word(text: str | None) -> bool:
         if index == len(text):
             return True
         next_char = text[index]
-        if next_char.isspace() or next_char in "_-/:":
-            return True
-        if index + 1 < len(text) and next_char.isupper() and text[index + 1].islower():
-            return True
+        if not (
+            next_char.isspace()
+            or next_char in "_-/:"
+            or (
+                index + 1 < len(text)
+                and next_char.isupper()
+                and text[index + 1].islower()
+            )
+        ):
+            continue
+        trailing = _trailing_words(text[index:])
+        if trailing & _READ_ONLY_TRAILING_DENY_WORDS:
+            return False
+        return True
     return False
 
 
@@ -450,7 +520,6 @@ class AgentClient:
     def __init__(
         self,
         auto_approve: bool = False,
-        permission_mode: PermissionMode | None = None,
         silent: bool = False,
         read_only: bool = False,
         recorder: TranscriptRecorder | None = None,
@@ -465,6 +534,7 @@ class AgentClient:
         extra_observers: Sequence[SessionEventObserver] | None = None,
         read_only_delegate_execute: bool = False,
         enable_elicitation: bool = True,
+        permission_mode: PermissionMode | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._permission_mode = permission_mode
@@ -1076,7 +1146,6 @@ class ACPAgent:
         agent_binary: str = "opencode",
         session_name: str = "default",
         auto_approve: bool = False,
-        permission_mode: PermissionMode | None = None,
         verbose: bool = False,
         read_only: bool = False,
         silent: bool = False,
@@ -1089,6 +1158,7 @@ class ACPAgent:
         on_compaction: Callable[[CompactionEvent], None] | None = None,
         read_only_delegate_execute: bool = False,
         enable_elicitation: bool = True,
+        permission_mode: PermissionMode | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self.project_root_path = project_root

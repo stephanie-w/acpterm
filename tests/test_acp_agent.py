@@ -5729,6 +5729,23 @@ async def test_permission_mode_runs_hooks_before_mode_policy(
     assert resp.outcome.outcome == expected_outcome
 
 
+def test_constructor_positional_compatibility_with_permission_mode(
+    tmp_path: Path,
+) -> None:
+    client = AgentClient(True, True, False, project_root=tmp_path)
+    assert client._auto_approve is True
+    assert client._silent is True
+    assert client._read_only is False
+    assert client._permission_mode == "approve-all"
+
+    agent = ACPAgent(tmp_path, "opencode", "default", True, True, True, True)
+    assert agent._auto_approve is True
+    assert agent._verbose is True
+    assert agent._read_only is True
+    assert agent._silent is True
+    assert agent._permission_mode is None
+
+
 def test_read_only_safe_kinds_include_search_kind() -> None:
     assert _READ_ONLY_SAFE_KINDS == frozenset({"read", "search"})
 
@@ -5780,6 +5797,10 @@ async def test_read_only_search_kind_auto_approves(
         (None, "reader", None, False),
         (None, "read2", None, False),
         (None, "Read then edit", "edit_file", False),
+        (None, "Read then edit", None, False),
+        (None, "List then delete all files", None, False),
+        (None, "Search and overwrite", None, False),
+        (None, "ReadWrite", None, False),
         (None, "", None, False),
         (None, "   ", None, False),
         ("edit", "Read foo", None, False),
@@ -5813,6 +5834,10 @@ async def test_read_only_search_kind_auto_approves(
         "reader",
         "read-digit",
         "both-title-safe-name-unsafe",
+        "title-safe-trailing-edit",
+        "title-safe-trailing-delete",
+        "title-safe-trailing-overwrite",
+        "title-safe-trailing-camel-write",
         "empty-title",
         "whitespace-title",
         "explicit-edit-kind",
