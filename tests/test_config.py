@@ -327,6 +327,23 @@ def test_structured_argv_preserves_exact_argument_boundaries(
     assert env == {"PATH": "/bin", "EXTRA": "1"}
 
 
+def test_resolve_agent_spawn_fails_closed_on_invalid_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_file = tmp_path / "config.json"
+    config_file.write_text(
+        '{"agents": {"opencode": {"argv": ["opencode"], "env_alow": ["SECRET"]}}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("acpterm.config.CONFIG_FILE", config_file)
+
+    with pytest.raises(RuntimeError, match="could not be parsed"):
+        resolve_agent_spawn("opencode", base_env={"PATH": "/bin", "SECRET": "x"})
+    capsys.readouterr()
+
+
 def test_unconfigured_agent_inherits_full_base_env() -> None:
     config = Config(agents={})
     base = {"PATH": "/bin", "SECRET": "x"}

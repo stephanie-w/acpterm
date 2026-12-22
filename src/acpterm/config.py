@@ -272,8 +272,20 @@ def resolve_agent_spawn(
     agent_name: str,
     base_env: Mapping[str, str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Resolve command and environment for an agent with a single config load."""
+    """Resolve command and environment for an agent with a single config load.
+
+    Raises:
+        RuntimeError: If the configuration file failed to parse. Spawning must
+            fail closed instead of falling back to PATH resolution with the full
+            host environment.
+    """
     config = Config.load()
+    if config._load_failed:
+        msg = (
+            f"Refusing to resolve agent '{agent_name}' because {CONFIG_FILE} "
+            "could not be parsed. Fix the configuration file first."
+        )
+        raise RuntimeError(msg)
     return (
         config.get_agent_command(agent_name),
         config.get_agent_env(agent_name, base_env=base_env),
