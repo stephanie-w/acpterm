@@ -2457,6 +2457,107 @@ async def test_json_verbose_stream_logs_go_to_stderr_or_are_suppressed(
         assert "initialize" in err.getvalue()
 
 
+@pytest.mark.asyncio
+async def test_stream_observer_receives_events_when_verbose_false_and_silent_true(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    seen: list[StreamEvent] = []
+    event = StreamEvent(
+        direction=StreamDirection.INCOMING,
+        message={"jsonrpc": "2.0", "method": "session/update", "params": {}},
+    )
+    agent = ACPAgent(
+        project_root=tmp_path,
+        verbose=False,
+        silent=True,
+        stream_observer=seen.append,
+    )
+    try:
+        await agent.start(load_existing=False)
+        conn._conn.add_observer.assert_called_once_with(seen.append)
+        conn._conn.add_observer.call_args.args[0](event)
+    finally:
+        await agent.stop()
+
+    assert seen == [event]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("json_strict", [False, True], ids=["json", "json-strict"])
+async def test_stream_observer_coexists_with_verbose_and_json_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    json_strict: bool,
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    out, err = _capture_agent_consoles(monkeypatch)
+    seen: list[StreamEvent] = []
+    event = StreamEvent(
+        direction=StreamDirection.OUTGOING,
+        message={"jsonrpc": "2.0", "method": "initialize", "id": 0},
+    )
+    agent = ACPAgent(
+        project_root=tmp_path,
+        verbose=True,
+        output_format="json",
+        json_strict=json_strict,
+        stream_observer=seen.append,
+    )
+    try:
+        await agent.start(load_existing=False)
+        callbacks = [call.args[0] for call in conn._conn.add_observer.call_args_list]
+        assert seen.append in callbacks
+        assert len(callbacks) == (2 if json_strict else 3)
+        for callback in callbacks:
+            callback(event)
+    finally:
+        await agent.stop()
+
+    assert seen == [event]
+    assert out.getvalue() == '{"jsonrpc":"2.0","method":"initialize","id":0}\n'
+    if json_strict:
+        assert err.getvalue() == ""
+    else:
+        assert "initialize" in err.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "expected_count"),
+    [
+        pytest.param({}, 0, id="default"),
+        pytest.param({"silent": True}, 0, id="silent"),
+        pytest.param({"output_format": "json"}, 1, id="json"),
+        pytest.param({"verbose": True}, 1, id="verbose"),
+        pytest.param({"verbose": True, "output_format": "json"}, 2, id="json-verbose"),
+    ],
+)
+async def test_stream_observer_none_leaves_observer_registration_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kwargs: dict[str, Any],
+    expected_count: int,
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    _capture_agent_consoles(monkeypatch)
+    agent = ACPAgent(project_root=tmp_path, stream_observer=None, **kwargs)
+    try:
+        await agent.start(load_existing=False)
+        assert conn._conn.add_observer.call_count == expected_count
+    finally:
+        await agent.stop()
+
+
 @pytest.mark.parametrize(
     ("params", "expected_body"),
     [

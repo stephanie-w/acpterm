@@ -1260,10 +1260,12 @@ class ACPAgent:
         enable_fs: bool = True,
         output_format: OutputFormat = "text",
         json_strict: bool = False,
+        stream_observer: Callable[[StreamEvent], None] | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._output_format = output_format
         self._json_strict = json_strict
+        self._stream_observer = stream_observer
         self.project_root_path = project_root
         self.agent_binary = agent_binary
         self.session_name = session_name
@@ -1461,6 +1463,9 @@ class ACPAgent:
             self._conn._conn.add_observer(
                 partial(_verbose_stream_observer, console=verbose_console)
             )
+
+        if self._stream_observer is not None:
+            self._conn._conn.add_observer(self._stream_observer)
 
         cwd = str(self.project_root_path.absolute())
         self._supports_delete = False
