@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from pathlib import Path
 import re
+import signal
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -25,6 +28,7 @@ from acpterm.cli import (
     _set_model_on_agent,
     app,
     complete_session,
+    ExitCode,
 )
 
 
@@ -44,6 +48,22 @@ def _invoke(args: list[str]) -> Any:
 
 def _save_session(agent: str, directory: Path, name: str, session_id: str) -> None:
     session_store.save(agent, str(directory.resolve()), session_id, name)
+
+
+def test_exit_code_enum_values_and_no_magic_exit_literals() -> None:
+    assert {member.name: member.value for member in ExitCode} == {
+        "SUCCESS": 0,
+        "RUNTIME_ERROR": 1,
+        "USAGE_ERROR": 2,
+        "TIMEOUT": 3,
+        "SESSION_NOT_FOUND": 4,
+        "PERMISSION_DENIED": 5,
+        "INTERRUPTED": 130,
+    }
+    cli_source = (
+        Path(__file__).parent.parent / "src" / "acpterm" / "cli.py"
+    ).read_text(encoding="utf-8")
+    assert re.search(r"typer\.Exit\(code=[0-9]", cli_source) is None
 
 
 def test_help_lists_cwd_option(cli_env: Path) -> None:
@@ -1224,6 +1244,22 @@ def test_readme_documents_fork_option(cli_env: Path) -> None:
     assert "--fork" in readme.read_text(encoding="utf-8")
 
 
+def test_readme_documents_exit_codes(cli_env: Path) -> None:
+    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+
+    assert "## Exit Codes" in readme
+    for value, name in [
+        (0, "SUCCESS"),
+        (1, "RUNTIME_ERROR"),
+        (2, "USAGE_ERROR"),
+        (3, "TIMEOUT"),
+        (4, "SESSION_NOT_FOUND"),
+        (5, "PERMISSION_DENIED"),
+        (130, "INTERRUPTED"),
+    ]:
+        assert f"| `{value}` | `{name}` |" in readme
+
+
 class _FakePromptAgent:
     """Minimal agent double whose prompt turn can fail on demand."""
 
@@ -1346,6 +1382,106 @@ async def test_run_prompt_ephemeral_deletes_session_on_interrupt(
         ("delete", None),
         ("stop", None),
     ]
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_sigterm_cancels_cleans_up_and_exits_130(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    calls: list[tuple[str, None]] = []
+
+    class _SigtermAgent:
+        def __init__(self, **_kwargs: object) -> None:
+            self.session_id: str | None = None
+
+        async def start(self, **_kwargs: object) -> None:
+            self.session_id = "sid-sigterm"
+
+        async def send_prompt(self, _prompt_text: str, **_kwargs: object) -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.Future()
+
+        async def cancel(self) -> None:
+            calls.append(("cancel", None))
+
+        async def delete_session(self, _session_id: str | None = None) -> bool:
+            calls.append(("delete", None))
+            return True
+
+        async def stop(self) -> None:
+            calls.append(("stop", None))
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _SigtermAgent)
+    monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())
+
+    loop = asyncio.get_running_loop()
+    added: list[int] = []
+    removed: list[int] = []
+    original_add = loop.add_signal_handler
+    original_remove = loop.remove_signal_handler
+
+    def add_handler(sig: int, callback: Any, *args: Any) -> None:
+        added.append(sig)
+        original_add(sig, callback, *args)
+
+    def remove_handler(sig: int) -> bool:
+        removed.append(sig)
+        return original_remove(sig)
+
+    monkeypatch.setattr(loop, "add_signal_handler", add_handler)
+    monkeypatch.setattr(loop, "remove_signal_handler", remove_handler)
+
+    with pytest.raises(typer.Exit) as exit_info:
+        await _run_prompt("fake-agent", "hello", persist=False, project_root=target)
+
+    assert exit_info.value.exit_code == ExitCode.INTERRUPTED
+    assert calls == [("cancel", None), ("delete", None), ("stop", None)]
+    assert added == [signal.SIGTERM]
+    assert removed == [signal.SIGTERM]
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_duplicate_sigterm_ignored_during_cleanup(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    real_sleep = asyncio.sleep
+    calls: list[tuple[str, None]] = []
+
+    class _DoubleSigtermAgent:
+        def __init__(self, **_kwargs: object) -> None:
+            self.session_id: str | None = None
+
+        async def start(self, **_kwargs: object) -> None:
+            self.session_id = "sid-sigterm"
+
+        async def send_prompt(self, _prompt_text: str, **_kwargs: object) -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+            await real_sleep(10)
+
+        async def cancel(self) -> None:
+            calls.append(("cancel", None))
+
+        async def delete_session(self, _session_id: str | None = None) -> bool:
+            calls.append(("delete", None))
+            os.kill(os.getpid(), signal.SIGTERM)
+            await real_sleep(0)
+            return True
+
+        async def stop(self) -> None:
+            calls.append(("stop", None))
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _DoubleSigtermAgent)
+    monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())
+
+    with pytest.raises(typer.Exit) as exit_info:
+        await _run_prompt("fake-agent", "hello", persist=False, project_root=target)
+
+    assert exit_info.value.exit_code == ExitCode.INTERRUPTED
+    assert calls == [("cancel", None), ("delete", None), ("stop", None)]
 
 
 @pytest.mark.asyncio
@@ -1486,7 +1622,7 @@ def test_prompt_fork_raw_id_with_ephemeral(
     assert kwargs["persist"] is False
 
 
-def test_prompt_blank_fork_exits_1_without_spawning(
+def test_prompt_blank_fork_exits_2_without_spawning(
     cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = tmp_path / "target-repo"
@@ -1498,12 +1634,12 @@ def test_prompt_blank_fork_exits_1_without_spawning(
         ["-a", "fake-agent", "-C", str(target), "prompt", "--fork", "   ", "hello"]
     )
 
-    assert result.exit_code == 1
+    assert result.exit_code == ExitCode.USAGE_ERROR
     assert "[error]" in result.output
     run_prompt.assert_not_awaited()
 
 
-def test_prompt_fork_with_resume_exits_1_without_spawning(
+def test_prompt_fork_with_resume_exits_2_without_spawning(
     cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = tmp_path / "target-repo"
@@ -1528,12 +1664,12 @@ def test_prompt_fork_with_resume_exits_1_without_spawning(
         ]
     )
 
-    assert result.exit_code == 1
+    assert result.exit_code == ExitCode.USAGE_ERROR
     assert "--resume" in result.output
     run_prompt.assert_not_awaited()
 
 
-def test_prompt_fork_same_session_name_without_ephemeral_exits_1(
+def test_prompt_fork_same_session_name_without_ephemeral_exits_2(
     cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = tmp_path / "target-repo"
@@ -1546,7 +1682,7 @@ def test_prompt_fork_same_session_name_without_ephemeral_exits_1(
         ["-a", "fake-agent", "-C", str(target), "prompt", "--fork", "default", "hello"]
     )
 
-    assert result.exit_code == 1
+    assert result.exit_code == ExitCode.USAGE_ERROR
     assert "same session name" in result.output
     run_prompt.assert_not_awaited()
 
@@ -1878,7 +2014,7 @@ def test_prompt_file_directory_exits_2(
     run_prompt.assert_not_awaited()
 
 
-def test_close_missing_session_exits_1(cli_env: Path, tmp_path: Path) -> None:
+def test_close_missing_session_exits_4(cli_env: Path, tmp_path: Path) -> None:
     target = tmp_path / "target-repo"
     target.mkdir()
 
@@ -1894,7 +2030,7 @@ def test_close_missing_session_exits_1(cli_env: Path, tmp_path: Path) -> None:
         ]
     )
 
-    assert result.exit_code == 1
+    assert result.exit_code == ExitCode.SESSION_NOT_FOUND
     assert "not found" in result.output
 
 
@@ -2256,7 +2392,7 @@ def test_prompt_rejects_malformed_config_without_spawning_agent(
         ["-a", "fake-agent", "-C", str(target), "prompt", "--config", raw, "hello"]
     )
 
-    assert result.exit_code == 1
+    assert result.exit_code == ExitCode.USAGE_ERROR
     assert "Invalid --config value" in result.output
     assert "Expected key=value" in result.output
     run_prompt.assert_not_awaited()
@@ -3323,7 +3459,7 @@ def test_prompt_non_text_validation_error_is_single_line_on_stderr(
         ]
     )
 
-    assert result.exit_code == 1
+    assert result.exit_code == ExitCode.USAGE_ERROR
     assert result.stdout == ""
     assert result.stderr == "error: Invalid --config value 'bad'. Expected key=value.\n"
     run_prompt.assert_not_awaited()
@@ -3753,11 +3889,23 @@ def test_sessions_show_missing_json_quiet_writes_stderr(
         ]
     )
 
-    assert result.exit_code == 1
+    assert result.exit_code == ExitCode.SESSION_NOT_FOUND
     assert result.stdout == ""
     assert result.stderr == (
         f"error: Session 'missing' not found for fake-agent in {cwd}\n"
     )
+
+
+def test_sessions_show_missing_text_exits_4(cli_env: Path, tmp_path: Path) -> None:
+    cwd = str(tmp_path.resolve())
+
+    result = _invoke(
+        ["-a", "fake-agent", "-C", str(tmp_path), "sessions", "show", "missing"]
+    )
+
+    assert result.exit_code == ExitCode.SESSION_NOT_FOUND
+    assert result.stdout == (f"Session 'missing' not found for fake-agent in {cwd}\n")
+    assert result.stderr == ""
 
 
 def test_models_list_json_and_quiet_current_model(

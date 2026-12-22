@@ -103,6 +103,20 @@ acpterm -a agy prompt --config thought_level=medium "explain this repo" # set a 
 acpterm -a agy prompt --config thought_level=high --config auto_approve=true "plan the refactor"
 ```
 
+## Exit Codes
+
+`acpterm` uses stable exit codes so scripts and CI pipelines can branch on outcomes:
+
+| Code | Constant | Meaning |
+| --- | --- | --- |
+| `0` | `SUCCESS` | Success |
+| `1` | `RUNTIME_ERROR` | Agent / protocol / runtime error |
+| `2` | `USAGE_ERROR` | CLI usage error (bad/conflicting flags, missing agent) |
+| `3` | `TIMEOUT` | Prompt timeout exceeded (reserved for upcoming timeout handling) |
+| `4` | `SESSION_NOT_FOUND` | Requested session not found |
+| `5` | `PERMISSION_DENIED` | Every permission request denied/cancelled, none approved (reserved for upcoming permission tracking) |
+| `130` | `INTERRUPTED` | Interrupted (`SIGINT` / `SIGTERM`) |
+
 ## Supported Agents
 
 Any binary that implements the [ACP protocol][acp] works out of the box:
