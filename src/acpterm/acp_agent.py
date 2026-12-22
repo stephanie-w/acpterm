@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import json
 import logging
 from pathlib import Path
+import stat
 from typing import Any
 
 import acp
@@ -498,6 +499,45 @@ class _CachedToolCall:
     content: Sequence[ToolContentBlock] | None = None
 
 
+def _sanitize_terminal_text(text: str) -> str:
+    """Escape terminal control characters so untrusted text cannot drive the TTY.
+
+    C0 controls (including ESC and newlines), DEL, and C1 controls are rendered
+    as visible lowercase ``\\xNN`` sequences. Printable Unicode is unchanged.
+    """
+    sanitized: list[str] = []
+    for char in text:
+        code = ord(char)
+        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            sanitized.append(f"\\x{code:02x}")
+        else:
+            sanitized.append(char)
+    return "".join(sanitized)
+
+
+def _validate_fs_target(file_path: Path, raw_path: str, *, write: bool) -> None:
+    """Reject special files and hardlinked write targets before touching disk."""
+    try:
+        file_stat = file_path.stat()
+    except FileNotFoundError:
+        if write:
+            return
+        raise
+    if (
+        stat.S_ISFIFO(file_stat.st_mode)
+        or stat.S_ISSOCK(file_stat.st_mode)
+        or stat.S_ISBLK(file_stat.st_mode)
+        or stat.S_ISCHR(file_stat.st_mode)
+    ):
+        raise RequestError.invalid_params(
+            {"path": raw_path, "reason": "Special files are not supported"}
+        )
+    if write and file_stat.st_nlink > 1:
+        raise RequestError.invalid_params(
+            {"path": raw_path, "reason": "Refusing to write to hardlinked file"}
+        )
+
+
 def _permission_path(
     tool_call: acp_schema.ToolCallUpdate,
     raw_input: object,
@@ -546,6 +586,7 @@ class AgentClient:
         read_only_delegate_execute: bool = False,
         enable_elicitation: bool = True,
         permission_mode: PermissionMode | None = None,
+        enable_fs: bool = True,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._permission_mode = permission_mode
@@ -556,6 +597,8 @@ class AgentClient:
         self._read_only = read_only
         self._read_only_delegate_execute = read_only_delegate_execute
         self._enable_elicitation = enable_elicitation
+        self._enable_fs = enable_fs
+        self._permission_prompt_lock = asyncio.Lock()
         self._recorder = recorder
         self._agent_binary = agent_binary
         self._permission_hooks = permission_hooks or []
@@ -844,17 +887,66 @@ class AgentClient:
         )
         target_path = _permission_path(tool_call, raw_input, locations=locations)
 
-        if not self._silent:
-            name_suffix = f" {_tag(name)}" if name else ""
-            _console.print(
-                f"\n[yellow][perm][/yellow] {escape(title)}{name_suffix} "
-                f"[dim]({kind_str})[/dim]"
-            )
+        async with self._permission_prompt_lock:
+            if not self._silent:
+                safe_title = escape(_sanitize_terminal_text(title))
+                name_suffix = f" {_tag(_sanitize_terminal_text(name))}" if name else ""
+                safe_kind = escape(_sanitize_terminal_text(kind_str))
+                _console.print(
+                    f"\n[yellow][perm][/yellow] {safe_title}{name_suffix} "
+                    f"[dim]({safe_kind})[/dim]"
+                )
 
-        # In read-only mode, auto-approve non-mutating reads without prompting.
-        # Registered permission hooks still get the first say so policies such as
-        # workspace-boundary checks apply to reads too.
-        if self._read_only and is_read_safe:
+            # In read-only mode, auto-approve non-mutating reads without prompting.
+            # Registered permission hooks still get the first say so policies such as
+            # workspace-boundary checks apply to reads too.
+            if self._read_only and is_read_safe:
+                if self._permission_hooks:
+                    hook_code = await self._run_permission_hooks(
+                        session_id,
+                        title=title,
+                        kind_str=kind_str,
+                        name=name,
+                        target_path=target_path,
+                        raw_input=raw_input,
+                        content=content,
+                    )
+                    if hook_code == 0:
+                        return self._permission_response(title, kind_str, options)
+                    if hook_code not in (None, 2):
+                        return self._deny_response(title, kind_str, options)
+                if not self._silent:
+                    _console.print("[dim]  Auto-approved (read-only safe)[/dim]")
+                return self._permission_response(title, kind_str, options)
+
+            # Read-only is a hard boundary for mutating kinds. An explicit opt-in may
+            # delegate shell-command decisions to permission hooks. Hooks only see
+            # agent-supplied fields and rawInput.command, which are not verified
+            # against the command the agent actually executes. Hooks, --yes/silent
+            # auto-approval, and the interactive prompt must never approve anything
+            # else.
+            if self._read_only:
+                if (
+                    self._read_only_delegate_execute
+                    and kind_str == "execute"
+                    and self._permission_hooks
+                ):
+                    hook_code = await self._run_permission_hooks(
+                        session_id,
+                        title=title,
+                        kind_str=kind_str,
+                        name=name,
+                        target_path=target_path,
+                        raw_input=raw_input,
+                        content=content,
+                    )
+                    if hook_code == 0:
+                        return self._permission_response(title, kind_str, options)
+                if not self._silent:
+                    _console.print("[dim]  Denied (read-only)[/dim]")
+                return self._deny_response(title, kind_str, options)
+
+            # Check for permission hooks if defined
             if self._permission_hooks:
                 hook_code = await self._run_permission_hooks(
                     session_id,
@@ -867,85 +959,41 @@ class AgentClient:
                 )
                 if hook_code == 0:
                     return self._permission_response(title, kind_str, options)
+                # A broken hook now returns 1 too, so anything but an explicit
+                # fallback must deny rather than silently reach --yes or the prompt.
                 if hook_code not in (None, 2):
                     return self._deny_response(title, kind_str, options)
-            if not self._silent:
-                _console.print("[dim]  Auto-approved (read-only safe)[/dim]")
-            return self._permission_response(title, kind_str, options)
 
-        # Read-only is a hard boundary for mutating kinds. An explicit opt-in may
-        # delegate shell-command decisions to permission hooks. Hooks only see
-        # agent-supplied fields and rawInput.command, which are not verified
-        # against the command the agent actually executes. Hooks, --yes/silent
-        # auto-approval, and the interactive prompt must never approve anything
-        # else.
-        if self._read_only:
-            if (
-                self._read_only_delegate_execute
-                and kind_str == "execute"
-                and self._permission_hooks
-            ):
-                hook_code = await self._run_permission_hooks(
-                    session_id,
-                    title=title,
-                    kind_str=kind_str,
-                    name=name,
-                    target_path=target_path,
-                    raw_input=raw_input,
-                    content=content,
-                )
-                if hook_code == 0:
-                    return self._permission_response(title, kind_str, options)
-            if not self._silent:
-                _console.print("[dim]  Denied (read-only)[/dim]")
-            return self._deny_response(title, kind_str, options)
-
-        # Check for permission hooks if defined
-        if self._permission_hooks:
-            hook_code = await self._run_permission_hooks(
-                session_id,
-                title=title,
-                kind_str=kind_str,
-                name=name,
-                target_path=target_path,
-                raw_input=raw_input,
-                content=content,
-            )
-            if hook_code == 0:
-                return self._permission_response(title, kind_str, options)
-            # A broken hook now returns 1 too, so anything but an explicit
-            # fallback must deny rather than silently reach --yes or the prompt.
-            if hook_code not in (None, 2):
-                return self._deny_response(title, kind_str, options)
-
-        if self._permission_mode == "deny-all":
-            if not self._silent:
-                _console.print("[dim]  Denied (--deny-all)[/dim]")
-            return self._deny_response(title, kind_str, options)
-
-        if self._permission_mode == "approve-reads":
-            if is_read_safe:
+            if self._permission_mode == "deny-all":
                 if not self._silent:
-                    _console.print("[dim]  Auto-approved (--approve-reads)[/dim]")
-                return self._permission_response(title, kind_str, options)
-            if self._silent:
+                    _console.print("[dim]  Denied (--deny-all)[/dim]")
                 return self._deny_response(title, kind_str, options)
-        elif (
-            self._permission_mode == "approve-all" or self._auto_approve or self._silent
-        ):
-            if not self._silent:
-                _console.print("[dim]  Auto-approved (--yes)[/dim]")
-            return self._permission_response(title, kind_str, options)
 
-        # A non-TTY stdin makes Confirm.ask raise EOFError; Ctrl-C raises
-        # KeyboardInterrupt. Both must fail closed inside the RPC handler.
-        try:
-            approved = Confirm.ask("  Allow?", default=False)
-        except (EOFError, KeyboardInterrupt):
-            approved = False
-        if approved:
-            return self._permission_response(title, kind_str, options)
-        return self._deny_response(title, kind_str, options)
+            if self._permission_mode == "approve-reads":
+                if is_read_safe:
+                    if not self._silent:
+                        _console.print("[dim]  Auto-approved (--approve-reads)[/dim]")
+                    return self._permission_response(title, kind_str, options)
+                if self._silent:
+                    return self._deny_response(title, kind_str, options)
+            elif (
+                self._permission_mode == "approve-all"
+                or self._auto_approve
+                or self._silent
+            ):
+                if not self._silent:
+                    _console.print("[dim]  Auto-approved (--yes)[/dim]")
+                return self._permission_response(title, kind_str, options)
+
+            # A non-TTY stdin makes Confirm.ask raise EOFError; Ctrl-C raises
+            # KeyboardInterrupt. Both must fail closed inside the RPC handler.
+            try:
+                approved = Confirm.ask("  Allow?", default=False)
+            except (EOFError, KeyboardInterrupt):
+                approved = False
+            if approved:
+                return self._permission_response(title, kind_str, options)
+            return self._deny_response(title, kind_str, options)
 
     def _resolve_workspace_path(
         self, path: str, *, allow_additional: bool = False
@@ -978,6 +1026,8 @@ class AgentClient:
     async def write_text_file(
         self, session_id: str, path: str, content: str, **kwargs: object
     ) -> acp_schema.WriteTextFileResponse:
+        if not self._enable_fs:
+            raise RequestError.method_not_found("fs/write_text_file")
         if self._read_only:
             raise RequestError.invalid_params(
                 {
@@ -987,6 +1037,7 @@ class AgentClient:
             )
         try:
             file_path = self._resolve_workspace_path(path)
+            _validate_fs_target(file_path, path, write=True)
             file_path.parent.mkdir(parents=True, exist_ok=True)
             file_path.write_text(content)
         except PermissionError as exc:
@@ -1005,6 +1056,8 @@ class AgentClient:
         limit: int | None = None,
         **kwargs: object,
     ) -> acp_schema.ReadTextFileResponse:
+        if not self._enable_fs:
+            raise RequestError.method_not_found("fs/read_text_file")
         if limit is not None and limit < 0:
             raise ValueError("limit must be non-negative")
         start = max(0, line - 1) if line else 0
@@ -1019,6 +1072,7 @@ class AgentClient:
                 {"path": path, "reason": str(exc)}
             ) from exc
         try:
+            _validate_fs_target(file_path, path, write=False)
             with file_path.open(encoding="utf-8") as f:
                 for idx, raw_line in enumerate(f):
                     if idx < start:
@@ -1170,6 +1224,7 @@ class ACPAgent:
         read_only_delegate_execute: bool = False,
         enable_elicitation: bool = True,
         permission_mode: PermissionMode | None = None,
+        enable_fs: bool = True,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self.project_root_path = project_root
@@ -1181,6 +1236,7 @@ class ACPAgent:
         self._read_only = read_only
         self._read_only_delegate_execute = read_only_delegate_execute
         self._enable_elicitation = enable_elicitation
+        self._enable_fs = enable_fs
         self._silent = silent
         self._transcript_recorder = transcript_recorder
         self._permission_hooks = permission_hooks or []
@@ -1240,8 +1296,8 @@ class ACPAgent:
         self._compaction_events = []
         capabilities = acp_schema.ClientCapabilities(
             fs=acp_schema.FileSystemCapabilities(
-                read_text_file=True,
-                write_text_file=not self._read_only,
+                read_text_file=self._enable_fs,
+                write_text_file=self._enable_fs and not self._read_only,
             ),
             elicitation=(
                 acp_schema.ElicitationCapabilities(
@@ -1281,6 +1337,7 @@ class ACPAgent:
             extra_observers=(self._handle_compaction_event,),
             read_only_delegate_execute=self._read_only_delegate_execute,
             enable_elicitation=self._enable_elicitation,
+            enable_fs=self._enable_fs,
         )
         self._client = client
 

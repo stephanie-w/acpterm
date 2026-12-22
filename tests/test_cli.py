@@ -2534,3 +2534,131 @@ async def test_run_prompt_permission_precedence_passes_effective_mode_to_agent(
     assert captured[0]["permission_mode"] == expected_mode
     assert captured[0]["auto_approve"] is expected_auto
     assert captured[0]["read_only"] is expected_read_only
+
+
+def test_help_lists_no_fs_option(cli_env: Path) -> None:
+    result = _invoke(["--help"])
+
+    assert result.exit_code == 0
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--no-fs" in plain_output
+    flattened = re.sub(r"\s+", " ", re.sub(r"[│╭╮╰╯─]", " ", plain_output))
+    assert "Disable client filesystem capabilities" in flattened
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_read_only"),
+    [([], False), (["--read-only"], True)],
+    ids=["no-fs", "no-fs-read-only"],
+)
+def test_prompt_no_fs_forwards_enable_fs_false(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_args: list[str],
+    expected_read_only: bool,
+) -> None:
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(["-a", "fake-agent", "--no-fs", *extra_args, "prompt", "hello"])
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    kwargs = run_prompt.await_args.kwargs
+    assert kwargs["enable_fs"] is False
+    assert kwargs["read_only"] is expected_read_only
+
+
+def test_prompt_defaults_enable_fs_true(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(["-a", "fake-agent", "prompt", "hello"])
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["enable_fs"] is True
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_enable_fs"),
+    [(["--no-fs"], False), ([], True)],
+    ids=["no-fs", "default"],
+)
+def test_cache_refresh_no_fs_forwards_enable_fs(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_args: list[str],
+    expected_enable_fs: bool,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    fetch = AsyncMock()
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: False)
+    monkeypatch.setattr("acpterm.cli._fetch_and_cache_agent_info", fetch)
+    monkeypatch.setattr("acpterm.cli.agent_cache.get_config_options", lambda _agent: [])
+
+    result = _invoke(
+        ["-a", "fake-agent", "-C", str(target), *extra_args, "options", "list"]
+    )
+
+    assert result.exit_code == 0
+    assert fetch.await_args is not None
+    assert fetch.await_args.kwargs["enable_fs"] is expected_enable_fs
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_no_fs_forwards_enable_fs_to_agent(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    captured: list[dict[str, Any]] = []
+
+    class _CapturingAgent(_FakeForkAgent):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            captured.append(kwargs)
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _CapturingAgent)
+
+    await _run_prompt(
+        "fake-agent", "hello", persist=False, project_root=target, enable_fs=False
+    )
+
+    assert captured[0]["enable_fs"] is False
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_cache_no_fs_disables_capabilities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    conn = _FakeCachingConnection()
+    created_clients = []
+
+    def make_connection(client: Any, *_args: Any, **_kwargs: Any) -> Any:
+        created_clients.append(client)
+        return conn
+
+    monkeypatch.setattr("acp.client.connection.ClientSideConnection", make_connection)
+    monkeypatch.setattr(
+        "acp.transports.spawn_stdio_transport", lambda *_a, **_k: _FakeTransport()
+    )
+    monkeypatch.setattr(
+        "acpterm.config.resolve_agent_command", lambda _name: ["fake-agent"]
+    )
+    monkeypatch.setattr("acpterm.cli.agent_cache.store", lambda *_a, **_k: None)
+    monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())
+
+    await _fetch_and_cache_agent_info("fake-agent", cwd=target, enable_fs=False)
+
+    assert conn.initialize.await_args is not None
+    capabilities = conn.initialize.await_args.kwargs["client_capabilities"]
+    assert capabilities.fs.read_text_file is False
+    assert capabilities.fs.write_text_file is False
+    assert created_clients[0]._enable_fs is False
