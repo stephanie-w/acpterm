@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import difflib
 import json
+import re
 from typing import cast
 
 from acp import schema as acp_schema
@@ -24,6 +25,8 @@ from acp import schema as acp_schema
 
 CONTENT_TRUNCATE_LEN = 300
 DIFF_MAX_LINES = 50
+_UTF8_ENCODE_CHUNK_SIZE = 64 * 1024
+_LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]")
 
 SessionUpdate = (
     acp_schema.UserMessageChunk
@@ -340,6 +343,71 @@ def extract_text(content: object) -> str:
     return ""
 
 
+def _utf8_byte_length(text: str) -> int:
+    """Return the UTF-8 byte length without allocating a full-size copy."""
+    total = 0
+    for start in range(0, len(text), _UTF8_ENCODE_CHUNK_SIZE):
+        chunk = text[start : start + _UTF8_ENCODE_CHUNK_SIZE]
+        total += len(chunk.encode("utf-8"))
+    return total
+
+
+class _ContentStatsAccumulator:
+    """Measure line breaks and bytes incrementally across joined text parts.
+
+    Mirrors ``"\\n".join(parts)`` without retaining the full untruncated body
+    or materializing the joined/encoded copies, so a large tool output cannot
+    force multiple full-size transient allocations.
+    """
+
+    __slots__ = (
+        "_break_count",
+        "_byte_size",
+        "_has_parts",
+        "_last_is_break",
+        "_last_is_cr",
+    )
+
+    def __init__(self) -> None:
+        self._break_count = 0
+        self._byte_size = 0
+        self._has_parts = False
+        self._last_is_break = False
+        self._last_is_cr = False
+
+    def add_part(self, text: str) -> None:
+        """Append one rendered part as ``"\\n".join`` would concatenate it."""
+        if self._has_parts:
+            self._byte_size += 1
+            if self._last_is_cr:
+                # The separator completes an existing "\r" into one "\r\n".
+                self._last_is_cr = False
+            else:
+                self._break_count += 1
+            self._last_is_break = True
+        self._has_parts = True
+        if not text:
+            return
+        self._byte_size += _utf8_byte_length(text)
+        last_end = 0
+        for match in _LINE_BREAK_RE.finditer(text):
+            self._break_count += 1
+            last_end = match.end()
+        if last_end:
+            self._last_is_break = last_end == len(text)
+            self._last_is_cr = self._last_is_break and text.endswith("\r")
+        else:
+            self._last_is_break = False
+            self._last_is_cr = False
+
+    def stats(self) -> ContentStats:
+        """Return collected stats matching ``str.splitlines`` and UTF-8 bytes."""
+        if not self._has_parts:
+            return ContentStats(line_count=0, byte_size=0)
+        line_count = self._break_count + (0 if self._last_is_break else 1)
+        return ContentStats(line_count=line_count, byte_size=self._byte_size)
+
+
 def format_content_blocks_with_stats(
     content_blocks: list[ToolContentBlock],
     *,
@@ -349,16 +417,16 @@ def format_content_blocks_with_stats(
 
     ``tool_kind`` controls read-tool truncation; it is passed explicitly so
     formatting has no hidden dependency on terminal rendering state. Stats are
-    measured from the full rendered text before truncation.
+    measured incrementally from the full rendered text before truncation.
     """
-    raw_parts: list[str] = []
+    stats_accumulator = _ContentStatsAccumulator()
     parts: list[str] = []
     for block in content_blocks:
         # Handle terminal content references (type="terminal", terminal_id=...)
         if block.type == "terminal":
             terminal_id = block.terminal_id
             text = f"[terminal {terminal_id or 'unknown'}]"
-            raw_parts.append(text)
+            stats_accumulator.add_part(text)
             parts.append(text)
             continue
 
@@ -368,24 +436,19 @@ def format_content_blocks_with_stats(
             inner = block
         text = extract_text(inner)
         if text:
-            raw_parts.append(text)
+            stats_accumulator.add_part(text)
             if tool_kind == "read" and len(text) > CONTENT_TRUNCATE_LEN:
                 text = text[:CONTENT_TRUNCATE_LEN].rstrip() + "\n  ..."
             parts.append(text)
         elif isinstance(inner, Mapping):
             text = json.dumps(dict(inner), indent=2, sort_keys=True, default=str)
-            raw_parts.append(text)
+            stats_accumulator.add_part(text)
             parts.append(text)
         else:
             text = repr(inner)
-            raw_parts.append(text)
+            stats_accumulator.add_part(text)
             parts.append(text)
-    full_text = "\n".join(raw_parts)
-    stats = ContentStats(
-        line_count=len(full_text.splitlines()),
-        byte_size=len(full_text.encode("utf-8")),
-    )
-    return "\n".join(parts), stats
+    return "\n".join(parts), stats_accumulator.stats()
 
 
 def format_content_blocks(

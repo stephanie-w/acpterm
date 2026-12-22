@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from io import StringIO
 import json
+import tracemalloc
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -338,6 +339,49 @@ def test_format_content_blocks_with_stats_measures_before_truncation() -> None:
     assert content_text == format_content_blocks(
         [_read_content(full_text)], tool_kind="read"
     )
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        ["one\ntwo\nthree"],
+        ["a", "b", "c"],
+        ["a\n", "b\r", "c"],
+        ["a\r", "b"],
+        ["a\r\nb\vc\fd\x1ce\x1df\x1eg\x85h\u2028i\u2029j"],
+        ["h\u00e9llo\n", "w\u00f6rld"],
+        ["\n", "\n"],
+        ["no trailing newline"],
+    ],
+)
+def test_format_content_blocks_with_stats_matches_full_text_metrics(
+    parts: list[str],
+) -> None:
+    full_text = "\n".join(parts)
+
+    _, stats = format_content_blocks_with_stats(
+        [_read_content(part) for part in parts], tool_kind="edit"
+    )
+
+    assert stats == ContentStats(
+        line_count=len(full_text.splitlines()),
+        byte_size=len(full_text.encode("utf-8")),
+    )
+
+
+def test_format_content_blocks_with_stats_avoids_full_content_copy() -> None:
+    full_text = "x = 1\n" * (512 * 1024)
+    content: list[Any] = [_read_content(full_text)]
+
+    tracemalloc.start()
+    try:
+        _, stats = format_content_blocks_with_stats(content, tool_kind="read")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert stats == ContentStats(line_count=512 * 1024, byte_size=len(full_text))
+    assert peak < len(full_text)
 
 
 @pytest.mark.parametrize("update_kind", ["tool_call", "tool_call_update"])
