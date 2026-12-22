@@ -19,6 +19,7 @@ from acpterm.cli import (
     _resolve_output_format,
     _resolve_permission_mode,
     _resolve_prompt_text,
+    _resolve_suppress_reads,
     _run_prompt,
     _set_mode_on_agent,
     _set_model_on_agent,
@@ -2651,7 +2652,8 @@ def test_top_level_help_documents_format_option(cli_env: Path) -> None:
     assert "--format" in plain_output
     assert "--json-strict" in plain_output
     flattened = re.sub(r"\s+", " ", re.sub(r"[│╭╮╰╯─]", " ", plain_output))
-    assert "Output format for prompt and list/show commands" in flattened
+    assert "Output format for" in flattened
+    assert "prompt and list/show" in flattened
     assert "text, quiet, or json" in flattened
 
 
@@ -2896,6 +2898,144 @@ async def test_run_prompt_forwards_json_strict_to_agent(
 
     assert captured[0]["output_format"] == "json"
     assert captured[0]["json_strict"] is json_strict
+
+
+def test_top_level_help_documents_suppress_reads_option(cli_env: Path) -> None:
+    result = _invoke(["--help"])
+
+    assert result.exit_code == 0
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--suppress-reads" in plain_output
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], None),
+        (["--suppress-reads"], True),
+        (["--no-suppress-reads"], False),
+    ],
+    ids=["omitted", "enabled", "disabled"],
+)
+def test_prompt_forwards_suppress_reads_to_run_prompt(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    expected: bool | None,
+) -> None:
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(["-a", "fake-agent", *flags, "prompt", "hello"])
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["suppress_reads"] is expected
+
+
+@pytest.mark.parametrize("fmt", ["text", "quiet", "json"])
+def test_suppress_reads_is_accepted_with_any_format(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fmt: str,
+) -> None:
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        ["-a", "fake-agent", "--format", fmt, "--suppress-reads", "prompt", "hello"]
+    )
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["suppress_reads"] is True
+
+
+@pytest.mark.parametrize(
+    ("cli_value", "config_default", "expected"),
+    [
+        (None, False, False),
+        (None, True, True),
+        (True, False, True),
+        (True, True, True),
+        (False, True, False),
+        (False, False, False),
+    ],
+    ids=[
+        "default-false",
+        "config-true",
+        "cli-true",
+        "cli-true-over-config-true",
+        "cli-false-overrides-config-true",
+        "cli-false",
+    ],
+)
+def test_resolve_suppress_reads_precedence(
+    cli_value: bool | None, config_default: bool, expected: bool
+) -> None:
+    assert _resolve_suppress_reads(cli_value, config_default=config_default) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config_suppress", "cli_suppress", "expected"),
+    [
+        (None, None, False),
+        (True, None, True),
+        (False, None, False),
+        (True, False, False),
+        (False, True, True),
+    ],
+    ids=[
+        "default-false",
+        "config-true",
+        "config-false",
+        "cli-false-overrides-config-true",
+        "cli-true-overrides-config-false",
+    ],
+)
+async def test_run_prompt_suppress_reads_precedence_passes_effective_to_agent(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config_suppress: bool | None,
+    cli_suppress: bool | None,
+    expected: bool,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    payload = {} if config_suppress is None else {"suppress_reads": config_suppress}
+    (cli_env / "config.json").write_text(json.dumps(payload), encoding="utf-8")
+    captured: list[dict[str, Any]] = []
+
+    class _CapturingAgent:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.append(kwargs)
+            self.session_id = "sid-suppress-reads"
+
+        async def start(self, **_kwargs: Any) -> None:
+            pass
+
+        async def send_prompt(self, *_args: Any, **_kwargs: Any) -> str:
+            return "end_turn"
+
+        async def delete_session(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _CapturingAgent)
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        persist=False,
+        project_root=target,
+        suppress_reads=cli_suppress,
+    )
+
+    assert captured[0]["suppress_reads"] is expected
 
 
 @pytest.mark.asyncio

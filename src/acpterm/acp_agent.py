@@ -1260,11 +1260,13 @@ class ACPAgent:
         enable_fs: bool = True,
         output_format: OutputFormat = "text",
         json_strict: bool = False,
+        suppress_reads: bool = False,
         stream_observer: Callable[[StreamEvent], None] | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._output_format = output_format
         self._json_strict = json_strict
+        self._suppress_reads = suppress_reads
         self._stream_observer = stream_observer
         self.project_root_path = project_root
         self.agent_binary = agent_binary
@@ -1347,7 +1349,9 @@ class ACPAgent:
                 raise ValueError("fork_from must be a non-empty session ID.")
         if not self._silent:
             reset_state(
-                output_format=self._output_format, json_strict=self._json_strict
+                output_format=self._output_format,
+                json_strict=self._json_strict,
+                suppress_reads=self._suppress_reads,
             )
         self._compaction_events = []
         capabilities = acp_schema.ClientCapabilities(

@@ -12,11 +12,13 @@ from acpterm.session_events import (
     CompactionSummaryChunkEvent,
     CompactionUpdateEvent,
     ConfigOptionsEvent,
+    ContentStats,
     CurrentModeEvent,
     MessageChunkEvent,
     ModelConfigEvent,
     PlanEvent,
     ThoughtChunkEvent,
+    ToolCallProgressEvent,
     ToolCallStartEvent,
     UsageEvent,
 )
@@ -577,6 +579,180 @@ def test_format_session_update_escapes_tool_call_markup(
     text = rendered.getvalue()
     assert "Run [red]shell[/red]" in text
     assert "[bold]bash[/bold]" in text
+
+
+def _start_event(
+    tool_call_id: str, title: str, kind: str | None, status: str = "pending"
+) -> ToolCallStartEvent:
+    return ToolCallStartEvent(
+        tool_call_id=tool_call_id,
+        title=title,
+        kind=kind,
+        status=status,
+        name=None,
+        raw_input=None,
+    )
+
+
+def _progress_event(
+    tool_call_id: str,
+    *,
+    title: str | None = None,
+    kind: str | None = None,
+    status: str | None = "completed",
+    content_text: str | None = "raw output",
+    content_stats: ContentStats | None = None,
+) -> ToolCallProgressEvent:
+    return ToolCallProgressEvent(
+        tool_call_id=tool_call_id,
+        title=title,
+        kind=kind,
+        status=status,
+        name=None,
+        content_text=content_text,
+        raw_input=None,
+        raw_output=None,
+        diff_operations=(),
+        content_stats=content_stats,
+    )
+
+
+def test_suppress_reads_masks_read_like_progress_with_start_metadata(
+    rendered: StringIO,
+) -> None:
+    output.reset_state(suppress_reads=True)
+    output.render_session_event(_start_event("tc-1", "Read pyproject.toml", "read"))
+    output.render_session_event(
+        _progress_event(
+            "tc-1",
+            content_text="secret file contents",
+            content_stats=ContentStats(line_count=248, byte_size=8602),
+        )
+    )
+
+    text = rendered.getvalue()
+    assert "secret file contents" not in text
+    assert "[read] Read pyproject.toml (completed)" in text
+    assert "  [read output suppressed: 248 lines, 8.4 KB]" in text
+
+
+def test_suppress_reads_resolves_interleaved_calls_and_leaves_non_read_unmasked(
+    rendered: StringIO,
+) -> None:
+    output.reset_state(suppress_reads=True)
+    output.render_session_event(_start_event("tc-read", "Read a.py", "read"))
+    output.render_session_event(_start_event("tc-run", "Run shell", "execute"))
+    output.render_session_event(
+        _progress_event(
+            "tc-read",
+            content_text="raw read body",
+            content_stats=ContentStats(line_count=1, byte_size=512),
+        )
+    )
+    output.render_session_event(
+        _progress_event("tc-run", content_text="command output")
+    )
+
+    text = rendered.getvalue()
+    assert "raw read body" not in text
+    assert "[read] Read a.py (completed)" in text
+    assert "  [read output suppressed: 1 line, 512 B]" in text
+    assert "[execute] Run shell (completed)" in text
+    assert "  command output" in text
+
+
+def test_suppress_reads_uses_title_heuristic_for_other_kind(rendered: StringIO) -> None:
+    output.reset_state(suppress_reads=True)
+    output.render_session_event(
+        _progress_event("tc-1", title="Read src/app.py", kind="other")
+    )
+
+    text = rendered.getvalue()
+    assert "raw output" not in text
+    assert "  [read output suppressed: 1 line, 10 B]" in text
+
+
+@pytest.mark.parametrize(
+    ("stats", "expected"),
+    [
+        (ContentStats(line_count=1, byte_size=512), "1 line, 512 B"),
+        (ContentStats(line_count=2, byte_size=1024), "2 lines, 1.0 KB"),
+        (ContentStats(line_count=3, byte_size=1024 * 1024), "3 lines, 1.0 MB"),
+        (ContentStats(line_count=0, byte_size=0), "0 lines, 0 B"),
+    ],
+    ids=["bytes-singular", "kilobytes", "megabytes", "zero"],
+)
+def test_suppress_reads_formats_line_and_size_units(
+    rendered: StringIO, stats: ContentStats, expected: str
+) -> None:
+    output.reset_state(suppress_reads=True)
+    output.render_session_event(
+        _progress_event("tc-1", title="Read file", kind="read", content_stats=stats)
+    )
+
+    assert f"  [read output suppressed: {expected}]" in rendered.getvalue()
+
+
+def test_suppress_reads_falls_back_to_measuring_content_text(
+    rendered: StringIO,
+) -> None:
+    output.reset_state(suppress_reads=True)
+    content_text = "one\n" + "é" * 600
+    output.render_session_event(
+        _progress_event(
+            "tc-1",
+            title="Read file",
+            kind="read",
+            content_text=content_text,
+            content_stats=None,
+        )
+    )
+
+    assert "  [read output suppressed: 2 lines, 1.2 KB]" in rendered.getvalue()
+
+
+def test_suppress_reads_fallback_handles_lone_surrogates(
+    rendered: StringIO,
+) -> None:
+    output.reset_state(suppress_reads=True)
+    output.render_session_event(
+        _progress_event(
+            "tc-1",
+            title="Read file",
+            kind="read",
+            content_text="a\ud800b",
+            content_stats=None,
+        )
+    )
+
+    assert "  [read output suppressed: 1 line, 5 B]" in rendered.getvalue()
+
+
+def test_suppress_reads_is_noop_in_quiet_mode(
+    quiet_rendered: tuple[StringIO, StringIO],
+) -> None:
+    out, err = quiet_rendered
+    output.reset_state(output_format="quiet", suppress_reads=True)
+    output.render_session_event(_start_event("tc-1", "Read file", "read"))
+    output.render_session_event(
+        _progress_event(
+            "tc-1",
+            content_text="raw output",
+            content_stats=ContentStats(line_count=1, byte_size=10),
+        )
+    )
+
+    assert out.getvalue() == ""
+    assert err.getvalue() == ""
+
+
+def test_reset_state_resets_suppress_reads(rendered: StringIO) -> None:
+    output.reset_state(suppress_reads=True)
+    output.render_session_event(_start_event("tc-1", "Read file", "read"))
+    output.reset_state()
+
+    assert output._state.suppress_reads is False
+    assert output._state._tool_calls == {}
 
 
 def test_format_session_update_reads_current_mode_from_canonical_field(

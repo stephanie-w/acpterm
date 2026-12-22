@@ -67,6 +67,18 @@ def test_format_defaults_to_text() -> None:
     assert Config.model_validate_json("{}").format == "text"
 
 
+def test_suppress_reads_defaults_to_false() -> None:
+    assert Config().suppress_reads is False
+    assert Config.model_validate_json("{}").suppress_reads is False
+
+
+def test_suppress_reads_parses_from_json() -> None:
+    import json
+
+    config = Config.model_validate_json(json.dumps({"suppress_reads": True}))
+    assert config.suppress_reads is True
+
+
 @pytest.mark.parametrize("fmt", ["text", "quiet", "json"])
 def test_format_accepts_valid_values(fmt: str) -> None:
     config = Config.model_validate_json(f'{{"format": "{fmt}"}}')

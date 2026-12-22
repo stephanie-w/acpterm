@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from io import StringIO
 import json
+import tracemalloc
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -18,11 +19,14 @@ from acpterm.session_events import (
     CompactionSummaryChunkEvent,
     CompactionUpdateEvent,
     ConfigOptionsEvent,
+    ContentStats,
     CurrentModeEvent,
     extract_diff_operations,
     extract_text,
     FileOperation,
     format_content_blocks,
+    format_content_blocks_with_stats,
+    is_read_like_tool,
     MessageChunkEvent,
     ModelConfigEvent,
     normalize_session_update,
@@ -278,6 +282,161 @@ def test_tool_call_progress_normalizes_content_and_diffs() -> None:
     assert len(event.content_text) < len(long_text)
 
 
+def _read_content(text: str) -> acp_schema.ContentToolCallContent:
+    return acp_schema.ContentToolCallContent(
+        content=acp_schema.TextContentBlock(text=text)
+    )
+
+
+def _long_read_text() -> str:
+    text = "\n".join(f"line {index:03d}" for index in range(248))
+    return text + "x" * (8602 - len(text.encode("utf-8")))
+
+
+@pytest.mark.parametrize(
+    ("kind", "title", "expected"),
+    [
+        pytest.param("read", None, True, id="explicit-read"),
+        pytest.param("READ", "anything", True, id="explicit-read-uppercase"),
+        pytest.param(None, "Read src/app.py", True, id="read-verb"),
+        pytest.param("", "  cat README.md", True, id="cat-with-leading-space"),
+        pytest.param("other", "Open file", True, id="other-open"),
+        pytest.param("OTHER", "View", True, id="other-view"),
+        pytest.param("other", "read_file", True, id="underscore-boundary"),
+        pytest.param("other", "ReadFile", True, id="camel-case-boundary"),
+        pytest.param("other", "ViewFile", True, id="camel-case-view"),
+        pytest.param("other", "cat: foo", True, id="colon-boundary"),
+        pytest.param("edit", "Read src/app.py", False, id="explicit-edit"),
+        pytest.param("execute", "cat file", False, id="explicit-execute"),
+        pytest.param("search", "Open file", False, id="explicit-search"),
+        pytest.param("delete", "Read foo", False, id="explicit-delete"),
+        pytest.param(None, "README.md", False, id="readme-substring"),
+        pytest.param(None, "Reading file", False, id="reading-substring"),
+        pytest.param(None, "catalog", False, id="catalog-substring"),
+        pytest.param(None, "OpenAPI", False, id="openapi-acronym"),
+        pytest.param(None, "Edit README.md", False, id="edit-title"),
+        pytest.param(None, "Write src/reader.py", False, id="write-title"),
+        pytest.param(None, "", False, id="empty-title"),
+        pytest.param(None, None, False, id="missing-title"),
+        pytest.param("other", "catfish", False, id="verb-substring"),
+    ],
+)
+def test_is_read_like_tool(kind: str | None, title: str | None, expected: bool) -> None:
+    assert is_read_like_tool(kind, title) is expected
+
+
+def test_format_content_blocks_with_stats_measures_before_truncation() -> None:
+    full_text = _long_read_text()
+    assert len(full_text.splitlines()) == 248
+    assert len(full_text.encode("utf-8")) == 8602
+
+    content_text, stats = format_content_blocks_with_stats(
+        [_read_content(full_text)], tool_kind="read"
+    )
+
+    assert stats == ContentStats(line_count=248, byte_size=8602)
+    assert content_text.endswith("...")
+    assert content_text == format_content_blocks(
+        [_read_content(full_text)], tool_kind="read"
+    )
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        ["one\ntwo\nthree"],
+        ["a", "b", "c"],
+        ["a\n", "b\r", "c"],
+        ["a\r", "b"],
+        ["a\r\nb\vc\fd\x1ce\x1df\x1eg\x85h\u2028i\u2029j"],
+        ["h\u00e9llo\n", "w\u00f6rld"],
+        ["\n", "\n"],
+        ["no trailing newline"],
+    ],
+)
+def test_format_content_blocks_with_stats_matches_full_text_metrics(
+    parts: list[str],
+) -> None:
+    full_text = "\n".join(parts)
+
+    _, stats = format_content_blocks_with_stats(
+        [_read_content(part) for part in parts], tool_kind="edit"
+    )
+
+    assert stats == ContentStats(
+        line_count=len(full_text.splitlines()),
+        byte_size=len(full_text.encode("utf-8")),
+    )
+
+
+def test_format_content_blocks_with_stats_handles_lone_surrogates() -> None:
+    content_text, stats = format_content_blocks_with_stats(
+        [_read_content("a\ud800b")], tool_kind="read"
+    )
+
+    assert content_text == "a\ud800b"
+    assert stats == ContentStats(line_count=1, byte_size=5)
+
+
+def test_normalize_session_update_handles_lone_surrogates() -> None:
+    update = acp_schema.ToolCallProgress(
+        tool_call_id="tc-1",
+        title="Read file",
+        kind="read",
+        content=[_read_content("\ud800")],
+    )
+
+    event = cast(Any, normalize_session_update(update))
+
+    assert event.content_stats == ContentStats(line_count=1, byte_size=3)
+    assert event.content_text == "\ud800"
+
+
+def test_format_content_blocks_with_stats_avoids_full_content_copy() -> None:
+    full_text = "x = 1\n" * (512 * 1024)
+    content: list[Any] = [_read_content(full_text)]
+
+    tracemalloc.start()
+    try:
+        _, stats = format_content_blocks_with_stats(content, tool_kind="read")
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert stats == ContentStats(line_count=512 * 1024, byte_size=len(full_text))
+    assert peak < len(full_text)
+
+
+@pytest.mark.parametrize("update_kind", ["tool_call", "tool_call_update"])
+def test_normalize_session_update_captures_content_stats(
+    update_kind: str,
+) -> None:
+    full_text = _long_read_text()
+    content = [_read_content(full_text)]
+    update: Any
+    if update_kind == "tool_call":
+        update = acp_schema.ToolCallStart(
+            tool_call_id="tc-1",
+            title="Read file",
+            kind="read",
+            content=content,
+        )
+    else:
+        update = acp_schema.ToolCallProgress(
+            tool_call_id="tc-1",
+            title="Read file",
+            kind="read",
+            content=content,
+        )
+
+    event = cast(Any, normalize_session_update(update))
+
+    assert event.content_stats == ContentStats(line_count=248, byte_size=8602)
+    assert event.content_text is not None
+    assert len(event.content_text) < len(full_text)
+    assert event.content_text.endswith("...")
+
+
 def test_tool_call_start_normalizes_text_content() -> None:
     update = acp_schema.ToolCallStart(
         tool_call_id="tc-1",
@@ -329,6 +488,7 @@ def test_tool_call_start_without_content_has_no_text_or_diffs(
     event = cast(ToolCallStartEvent, normalize_session_update(update))
 
     assert event.content_text is None
+    assert event.content_stats is None
     assert event.diff_operations == ()
 
 
