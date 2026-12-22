@@ -15,13 +15,14 @@ import typer
 
 from . import agent_cache, session_store
 from .acp_agent import _supports_close_session, ACPAgent, AgentClient
-from .config import PermissionMode
+from .config import OutputFormat, PermissionMode
 from .output import SessionUpdate
 from .transcript import TranscriptRecorder
 
 
 app = typer.Typer(name="acpterm", no_args_is_help=True)
 _console = Console(highlight=False)
+_err_console = Console(stderr=True, highlight=False)
 
 models_app = typer.Typer(help="Model discovery and control")
 app.add_typer(models_app, name="models")
@@ -52,7 +53,18 @@ def _run_async_result(
     return asyncio.run(coro)
 
 
-def _parse_config_overrides(config: list[str] | None) -> dict[str, str] | None:
+def _emit_error(error: object, *, quiet: bool = False) -> None:
+    """Report an error diagnostic, collapsing multiline messages in quiet mode."""
+    if quiet:
+        message = " ".join(str(error).splitlines())
+        _err_console.print(f"error: {message}", markup=False)
+    else:
+        _console.print(f"[red]\\[error][/red] {error}")
+
+
+def _parse_config_overrides(
+    config: list[str] | None, *, quiet: bool = False
+) -> dict[str, str] | None:
     """Parse repeatable ``--config key=value`` entries into a mapping."""
     if not config:
         return None
@@ -61,9 +73,9 @@ def _parse_config_overrides(config: list[str] | None) -> dict[str, str] | None:
         key, separator, value = raw.partition("=")
         key = key.strip()
         if not separator or not key:
-            _console.print(
-                f"[red]\\[error][/red] Invalid --config value '{raw}'. "
-                "Expected key=value."
+            _emit_error(
+                f"Invalid --config value '{raw}'. Expected key=value.",
+                quiet=quiet,
             )
             raise typer.Exit(code=1)
         overrides[key] = value
@@ -97,6 +109,17 @@ def _resolve_permission_mode(
         return None
     if cli_mode is not None:
         return cli_mode
+    return config_default
+
+
+def _resolve_output_format(
+    cli_format: OutputFormat | None,
+    *,
+    config_default: OutputFormat,
+) -> OutputFormat:
+    """Resolve the effective output format from CLI flag and config default."""
+    if cli_format is not None:
+        return cli_format
     return config_default
 
 
@@ -275,6 +298,10 @@ def callback(
             autocompletion=complete_mode,
         ),
     ] = None,
+    output_format: Annotated[
+        Literal["text", "quiet"] | None,
+        typer.Option("--format", help="Output format for prompt (text or quiet)"),
+    ] = None,
 ) -> None:
     selected_permission_flags = [
         label
@@ -311,9 +338,18 @@ def callback(
         if latest:
             resolved_session = latest["name"]
             if verbose:
-                _console.print(
-                    f"[dim]Resuming last session: '{resolved_session}'[/dim]"
-                )
+                show_resume_notice = True
+                if ctx.invoked_subcommand == "prompt":
+                    from .config import Config
+
+                    effective_format = _resolve_output_format(
+                        output_format, config_default=Config.load().format
+                    )
+                    show_resume_notice = effective_format != "quiet"
+                if show_resume_notice:
+                    _console.print(
+                        f"[dim]Resuming last session: '{resolved_session}'[/dim]"
+                    )
         else:
             resolved_session = session or "default"
 
@@ -332,25 +368,27 @@ def callback(
     ctx.obj["no_fs"] = no_fs
     ctx.obj["model"] = model
     ctx.obj["mode"] = mode
+    ctx.obj["format"] = output_format
 
 
 def _export_transcript(
-    export_path: Path, recorder: TranscriptRecorder, *, announce: bool = True
+    export_path: Path,
+    recorder: TranscriptRecorder,
+    *,
+    announce: bool = True,
+    quiet: bool = False,
 ) -> bool:
     """Write the recorded Markdown transcript to disk."""
     try:
         export_path.parent.mkdir(parents=True, exist_ok=True)
         export_path.write_text(recorder.to_markdown(), encoding="utf-8")
-        if announce:
+        if announce and not quiet:
             _console.print(
                 f"\n[green][success][/green] Transcript exported to {export_path}"
             )
         return True
     except Exception as e:
-        _console.print(
-            f"\n[red][error] Failed to export transcript: {e}[/red]",
-            style="bold",
-        )
+        _emit_error(f"Failed to export transcript: {e}", quiet=quiet)
         return False
 
 
@@ -376,6 +414,7 @@ async def _run_prompt(
     additional_directories: list[Path] | None = None,
     config_overrides: dict[str, str] | None = None,
     enable_fs: bool = True,
+    output_format: OutputFormat | None = None,
 ) -> None:
     from .config import Config
     from .hooks import HookDefinition, HookEvent, run_hooks
@@ -385,6 +424,10 @@ async def _run_prompt(
 
     # Collect configured and CLI-provided hooks
     config = Config.load()
+    effective_format = _resolve_output_format(
+        output_format, config_default=config.format
+    )
+    quiet = effective_format == "quiet"
     hooks = list(config.hooks)
 
     if on_turn_end:
@@ -421,6 +464,7 @@ async def _run_prompt(
         additional_directories=additional_directories,
         tool_call_hooks=tool_call_hooks,
         enable_fs=enable_fs,
+        output_format=effective_format,
     )
     try:
         try:
@@ -433,7 +477,7 @@ async def _run_prompt(
                 config_overrides=config_overrides,
             )
         except (ValueError, RuntimeError, RequestError, OSError) as e:
-            _console.print(f"[red]\\[error][/red] {e}")
+            _emit_error(e, quiet=quiet)
             raise typer.Exit(code=1) from None
 
         # Persist before the first turn so an interrupted or failed prompt keeps the session.
@@ -448,7 +492,11 @@ async def _run_prompt(
         import time
 
         start_time = time.monotonic()
-        stop_reason = await agent.send_prompt(prompt_text, resources=resources)
+        try:
+            stop_reason = await agent.send_prompt(prompt_text, resources=resources)
+        except (ValueError, RuntimeError, RequestError, OSError) as e:
+            _emit_error(e, quiet=quiet)
+            raise typer.Exit(code=1) from None
         duration_seconds = time.monotonic() - start_time
         if recorder:
             recorder.set_duration(duration_seconds)
@@ -456,7 +504,9 @@ async def _run_prompt(
         # Write initial transcript before turn_end hooks so hooks can inspect it.
         exported_ok = False
         if export and recorder and hooks:
-            exported_ok = _export_transcript(export, recorder, announce=False)
+            exported_ok = _export_transcript(
+                export, recorder, announce=False, quiet=quiet
+            )
 
         # Collect turn_end hooks
         if hooks:
@@ -472,33 +522,43 @@ async def _run_prompt(
             )
             chained = await run_hooks(event, hooks, verbose=verbose)
             for next_prompt in chained:
-                _console.print(
-                    f"\n[cyan][chain][/cyan] Sending chained prompt: '{next_prompt}'"
-                )
-                await agent.send_prompt(next_prompt)
+                if not quiet:
+                    _console.print(
+                        f"\n[cyan][chain][/cyan] Sending chained prompt: '{next_prompt}'"
+                    )
+                try:
+                    await agent.send_prompt(next_prompt)
+                except (ValueError, RuntimeError, RequestError, OSError) as e:
+                    _emit_error(e, quiet=quiet)
+                    raise typer.Exit(code=1) from None
                 if recorder:
                     recorder.set_duration(time.monotonic() - start_time)
                     if export:
                         exported_ok = _export_transcript(
-                            export, recorder, announce=False
+                            export, recorder, announce=False, quiet=quiet
                         )
 
         if export and recorder:
             if exported_ok:
-                _console.print(
-                    f"\n[green][success][/green] Transcript exported to {export}"
-                )
+                if not quiet:
+                    _console.print(
+                        f"\n[green][success][/green] Transcript exported to {export}"
+                    )
             elif not hooks:
-                _export_transcript(export, recorder, announce=True)
+                _export_transcript(export, recorder, announce=True, quiet=quiet)
     except (KeyboardInterrupt, asyncio.CancelledError):
-        _console.print(
-            "\n[yellow]Interrupted. Cancelling agent execution gracefully...[/yellow]"
-        )
+        if not quiet:
+            _console.print(
+                "\n[yellow]Interrupted. Cancelling agent execution gracefully...[/yellow]"
+            )
         try:
             await agent.cancel()
             await asyncio.sleep(1.5)
         except Exception as e:
-            _console.print(f"[red]Failed to send cancel notification: {e}[/red]")
+            if quiet:
+                _emit_error(f"Failed to send cancel notification: {e}", quiet=True)
+            else:
+                _console.print(f"[red]Failed to send cancel notification: {e}[/red]")
         raise typer.Exit(code=130) from None
     finally:
         if not persist and agent.session_id is not None:
@@ -1496,22 +1556,30 @@ def prompt(
     """Send a prompt to the agent (saves session for subsequent prompts unless --ephemeral is used)."""
     agent_binary = _require_agent(ctx)
     prompt_text = _resolve_prompt_text(prompt, file)
-    config_overrides = _parse_config_overrides(config)
+    from .config import Config
+
+    cli_format: OutputFormat | None = ctx.obj.get("format")
+    quiet = (
+        _resolve_output_format(cli_format, config_default=Config.load().format)
+        == "quiet"
+    )
+    config_overrides = _parse_config_overrides(config, quiet=quiet)
     session_name = session or ctx.obj["session_name"]
     fork_from = fork
     if fork_from is not None:
         if ctx.obj.get("resume"):
-            _console.print("[red]\\[error][/red] Cannot combine --resume with --fork.")
+            _emit_error("Cannot combine --resume with --fork.", quiet=quiet)
             raise typer.Exit(code=1)
         if not fork_from.strip():
-            _console.print(
-                "[red]\\[error][/red] --fork requires a session name or raw session ID."
+            _emit_error(
+                "--fork requires a session name or raw session ID.", quiet=quiet
             )
             raise typer.Exit(code=1)
         if not ephemeral and session_name == fork_from:
-            _console.print(
-                f"[red]\\[error][/red] Cannot fork '{fork_from}' into the same session name. "
-                "Pass -s <new-name> or -E/--ephemeral."
+            _emit_error(
+                f"Cannot fork '{fork_from}' into the same session name. "
+                "Pass -s <new-name> or -E/--ephemeral.",
+                quiet=quiet,
             )
             raise typer.Exit(code=1)
         fork_from = _resolve_fork_source(
@@ -1541,6 +1609,7 @@ def prompt(
             additional_directories=ctx.obj.get("additional_directories"),
             config_overrides=config_overrides,
             enable_fs=not ctx.obj.get("no_fs", False),
+            output_format=cli_format,
         )
     )
 

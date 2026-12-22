@@ -66,6 +66,7 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 | `--deny-all` | Deny all permission requests without prompting |
 | `--read-only` | Run the agent in read-only mode (disables file modifications); cannot be combined with permission mode flags |
 | `--no-fs` | Disable client filesystem capabilities (`fs/read_text_file` and `fs/write_text_file`) |
+| `--format <text\|quiet>` | Output format for `prompt` (default: `text`; falls back to `format` in config) |
 
 Pass `--add-dir` repeatedly to expose directories outside `--cwd` without changing
 the session working directory. Reads are allowed from every added root, while
@@ -123,6 +124,31 @@ acpterm -a agy prompt "review this PR"
 
 `-a/--agent` always overrides `default_agent`. If neither is set, `acpterm`
 exits with an error asking you to pass `-a/--agent` or set `default_agent`.
+
+## Output Format
+
+Set the default output format with `format` in `~/.acpterm/config.json`:
+
+```json
+{
+  "default_agent": "opencode",
+  "format": "quiet"
+}
+```
+
+Valid values are `"text"` (default) and `"quiet"`. The top-level `--format`
+option overrides `format` from config, including `--format text` overriding a
+configured `"format": "quiet"`.
+
+In `quiet` mode, `acpterm prompt` writes only the assistant's raw final text to
+stdout, without Rich Markdown rendering, thinking/tool/mode/model chrome, or
+`[done]` status lines. Token, context, and cost usage summaries and single-line
+`error: ...` diagnostics are written to stderr, making stdout safe to capture
+in shell scripts:
+
+```bash
+acpterm --format quiet -y prompt -E "Reply with only the word ok" 1>out.txt 2>err.txt
+```
 
 ## Structured Agent Definitions & Environment Filtering
 

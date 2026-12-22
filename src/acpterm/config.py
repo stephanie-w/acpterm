@@ -15,6 +15,7 @@ from .hooks import HookDefinition
 CONFIG_FILE = Path.home() / ".acpterm" / "config.json"
 
 type PermissionMode = Literal["approve-all", "approve-reads", "deny-all"]
+type OutputFormat = Literal["text", "quiet"]
 
 ESSENTIAL_ENV_VARS: frozenset[str] = frozenset(
     {
@@ -107,6 +108,7 @@ class Config(BaseModel):
     agents: dict[str, AgentEntry] = Field(default_factory=dict)
     default_agent: str | None = None
     default_permissions: PermissionMode | None = None
+    format: OutputFormat = "text"
     agent_models: dict[str, list[dict[str, str]]] = Field(default_factory=dict)
     default_models: dict[str, str] = Field(default_factory=dict)
     default_modes: dict[str, str] = Field(default_factory=dict)

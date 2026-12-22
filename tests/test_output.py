@@ -15,7 +15,10 @@ from acpterm.session_events import (
     CurrentModeEvent,
     MessageChunkEvent,
     ModelConfigEvent,
+    PlanEvent,
     ThoughtChunkEvent,
+    ToolCallStartEvent,
+    UsageEvent,
 )
 
 
@@ -38,6 +41,183 @@ def rendered(monkeypatch: pytest.MonkeyPatch) -> StringIO:
     )
     monkeypatch.setattr(output, "_console", console)
     return stream
+
+
+@pytest.fixture
+def quiet_rendered(monkeypatch: pytest.MonkeyPatch) -> tuple[StringIO, StringIO]:
+    out = StringIO()
+    err = StringIO()
+    monkeypatch.setattr(
+        output,
+        "_console",
+        Console(
+            file=out,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+    monkeypatch.setattr(
+        output,
+        "_err_console",
+        Console(
+            file=err,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+    output.reset_state(output_format="quiet")
+    return out, err
+
+
+def test_quiet_mode_suppresses_chrome_and_renders_raw_assistant_text(
+    quiet_rendered: tuple[StringIO, StringIO],
+) -> None:
+    out, err = quiet_rendered
+    output.render_session_event(ThoughtChunkEvent(message_id="t", text="thinking"))
+    output.render_session_event(CurrentModeEvent(current_mode_id="build"))
+    output.render_session_event(ModelConfigEvent(model="gpt-5"))
+    output.render_session_event(
+        ConfigOptionsEvent(options=(("thought_level", "high"),))
+    )
+    output.render_session_event(
+        CompactionUpdateEvent(compaction_id="c", status="in_progress")
+    )
+    output.render_session_event(
+        CompactionSummaryChunkEvent(compaction_id="c", text="summary")
+    )
+    output.render_session_event(
+        ToolCallStartEvent(
+            tool_call_id="tc",
+            title="Run shell",
+            kind="execute",
+            status="pending",
+            name="bash",
+            raw_input=None,
+        )
+    )
+    output.render_session_event(
+        PlanEvent(
+            entries=(
+                acp_schema.PlanEntry(content="step", priority="high", status="pending"),
+            )
+        )
+    )
+    output.display_initial_session_info(
+        acp_schema.NewSessionResponse(
+            session_id="s",
+            modes=acp_schema.SessionModeState(
+                current_mode_id="build",
+                available_modes=[acp_schema.SessionMode(id="build", name="Build")],
+            ),
+            config_options=[
+                acp_schema.SessionConfigOptionSelect(
+                    id="model",
+                    name="Model",
+                    current_value="gpt-5",
+                    options=[
+                        acp_schema.SessionConfigSelectOption(
+                            value="gpt-5", name="GPT-5"
+                        )
+                    ],
+                )
+            ],
+        )
+    )
+    output.render_session_event(
+        MessageChunkEvent(message_id="m1", text="**bold** [red]raw[/red] ")
+    )
+    output.render_session_event(MessageChunkEvent(message_id="m1", text="end"))
+
+    assert out.getvalue() == ""
+
+    output.format_stop_reason("end_turn", usage={"total_tokens": 42})
+
+    assert out.getvalue() == "**bold** [red]raw[/red] end\n"
+    assert "[tokens] 42 tokens" in err.getvalue()
+    assert "[done]" not in out.getvalue()
+    assert "[done]" not in err.getvalue()
+    for label in (
+        "[thinking]",
+        "[tool]",
+        "[mode]",
+        "[model]",
+        "[config]",
+        "[plan]",
+        "[compaction]",
+    ):
+        assert label not in out.getvalue()
+
+
+def test_quiet_mode_empty_response_writes_nothing_to_stdout(
+    quiet_rendered: tuple[StringIO, StringIO],
+) -> None:
+    out, err = quiet_rendered
+    output.render_session_event(
+        UsageEvent(
+            used=100,
+            size=1000,
+            cost=acp_schema.Cost(amount=0.42, currency="USD"),
+        )
+    )
+
+    output.format_stop_reason(
+        "end_turn", usage={"total_tokens": 50, "input_tokens": 50}
+    )
+
+    assert out.getvalue() == ""
+    err_text = err.getvalue()
+    assert "[tokens] 50 tokens (input: 50)" in err_text
+    assert "[context] 100 / 1,000 tokens" in err_text
+    assert "[cost] $0.42 USD" in err_text
+    assert not err_text.startswith("\n")
+    assert "[done]" not in err_text
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        (["hello"], "hello\n"),
+        (["hello\n"], "hello\n"),
+        (["a", "b\n"], "ab\n"),
+    ],
+    ids=["adds-newline", "keeps-newline", "concatenates-chunks"],
+)
+def test_quiet_mode_flushes_assistant_text_with_single_trailing_newline(
+    quiet_rendered: tuple[StringIO, StringIO],
+    chunks: list[str],
+    expected: str,
+) -> None:
+    out, _err = quiet_rendered
+    for chunk in chunks:
+        output.render_session_event(MessageChunkEvent(message_id="m1", text=chunk))
+
+    output.flush_output()
+
+    assert out.getvalue() == expected
+
+
+def test_reset_state_restores_text_mode_after_quiet(
+    rendered: StringIO,
+) -> None:
+    output.set_output_format("quiet")
+    output.render_session_event(MessageChunkEvent(message_id="m1", text="raw"))
+    output.flush_output()
+    assert rendered.getvalue() == "raw\n"
+
+    output.reset_state()
+    output.render_session_event(CurrentModeEvent(current_mode_id="build"))
+
+    assert "[mode] build" in rendered.getvalue()
+
+
+@pytest.mark.parametrize("invalid", ["json", "", "QUIET", None])
+def test_set_output_format_rejects_invalid_values(invalid: Any) -> None:
+    with pytest.raises(ValueError, match="Unsupported output format"):
+        output.set_output_format(invalid)
 
 
 def test_format_stop_reason_renders_tokens(rendered: StringIO) -> None:
