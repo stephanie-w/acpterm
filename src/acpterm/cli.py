@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterable
 import contextlib
+import json
 from pathlib import Path
+import sys
 from typing import Annotated, Any, Literal
 import warnings
 
@@ -22,7 +24,7 @@ from .transcript import TranscriptRecorder
 
 app = typer.Typer(name="acpterm", no_args_is_help=True)
 _console = Console(highlight=False)
-_err_console = Console(stderr=True, highlight=False)
+_err_console = Console(stderr=True, highlight=False, soft_wrap=True)
 
 models_app = typer.Typer(help="Model discovery and control")
 app.add_typer(models_app, name="models")
@@ -60,6 +62,17 @@ def _emit_error(error: object, *, quiet: bool = False) -> None:
         _err_console.print(f"error: {message}", markup=False)
     else:
         _console.print(f"[red]\\[error][/red] {error}")
+
+
+def _emit_json(payload: object) -> None:
+    """Write a single formatted JSON document to stdout without Rich rendering."""
+    sys.stdout.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+
+
+def _emit_lines(lines: Iterable[str]) -> None:
+    """Write plain lines to stdout without Rich markup or ANSI escapes."""
+    for line in lines:
+        sys.stdout.write(f"{line}\n")
 
 
 def _parse_config_overrides(
@@ -121,6 +134,15 @@ def _resolve_output_format(
     if cli_format is not None:
         return cli_format
     return config_default
+
+
+def _effective_output_format(ctx: typer.Context) -> OutputFormat:
+    """Resolve the effective output format for the active CLI invocation."""
+    from .config import Config
+
+    return _resolve_output_format(
+        ctx.obj.get("format"), config_default=Config.load().format
+    )
 
 
 def _require_agent(ctx: typer.Context) -> str:
@@ -301,7 +323,8 @@ def callback(
     output_format: Annotated[
         Literal["text", "quiet", "json"] | None,
         typer.Option(
-            "--format", help="Output format for prompt (text, quiet, or json)"
+            "--format",
+            help="Output format for prompt and list/show commands (text, quiet, or json)",
         ),
     ] = None,
     json_strict: Annotated[
@@ -336,16 +359,15 @@ def callback(
     elif deny_all:
         cli_permission_mode = "deny-all"
 
-    if json_strict:
-        from .config import Config
+    from .config import Config
 
-        effective_format = _resolve_output_format(
-            output_format, config_default=Config.load().format
+    effective_format = _resolve_output_format(
+        output_format, config_default=Config.load().format
+    )
+    if json_strict and effective_format != "json":
+        raise typer.BadParameter(
+            '--json-strict requires --format json or config format "json".'
         )
-        if effective_format != "json":
-            raise typer.BadParameter(
-                '--json-strict requires --format json or config format "json".'
-            )
 
     project_root = cwd.resolve() if cwd is not None else Path.cwd()
     additional_directories = (
@@ -357,19 +379,10 @@ def callback(
         latest = session_store.get_latest(resolved_agent, str(project_root.absolute()))
         if latest:
             resolved_session = latest["name"]
-            if verbose:
-                show_resume_notice = True
-                if ctx.invoked_subcommand == "prompt":
-                    from .config import Config
-
-                    effective_format = _resolve_output_format(
-                        output_format, config_default=Config.load().format
-                    )
-                    show_resume_notice = effective_format == "text"
-                if show_resume_notice:
-                    _console.print(
-                        f"[dim]Resuming last session: '{resolved_session}'[/dim]"
-                    )
+            if verbose and effective_format == "text":
+                _console.print(
+                    f"[dim]Resuming last session: '{resolved_session}'[/dim]"
+                )
         else:
             resolved_session = session or "default"
 
@@ -594,9 +607,9 @@ async def _fetch_and_cache_agent_info(
     verbose: bool = False,
     cwd: Path | None = None,
     enable_fs: bool = True,
+    output_format: OutputFormat = "text",
+    json_strict: bool = False,
 ) -> None:
-    import json
-
     from acp import schema as acp_schema
     from acp.client.connection import ClientSideConnection
     from acp.transports import spawn_stdio_transport
@@ -649,10 +662,15 @@ async def _fetch_and_cache_agent_info(
         resp = await conn.new_session(cwd=cwd_str)
         # Give the agent a moment to emit available commands notifications
         await asyncio.sleep(0.5)
-        if verbose:
-            _console.print("[dim]--- new_session response ---[/dim]")
-            _console.print(json.dumps(resp.model_dump(mode="json"), indent=2))
-            _console.print("[dim]---[/dim]")
+        if (
+            verbose
+            and output_format != "quiet"
+            and (output_format == "text" or not json_strict)
+        ):
+            dump_console = _console if output_format == "text" else _err_console
+            dump_console.print("[dim]--- new_session response ---[/dim]")
+            dump_console.print(json.dumps(resp.model_dump(mode="json"), indent=2))
+            dump_console.print("[dim]---[/dim]")
         co = resp.config_options
         modes = resp.modes
         agent_cache.store(agent_binary, co, modes, commands_received or None)
@@ -667,6 +685,7 @@ async def _fetch_and_cache_agent_info(
 
 def _refresh_cache_if_stale(ctx: typer.Context, agent_binary: str) -> None:
     """Refresh cached agent info when stale, exiting cleanly on resolution errors."""
+    effective_format = _effective_output_format(ctx)
     try:
         if agent_cache.is_fresh(agent_binary):
             return
@@ -676,10 +695,12 @@ def _refresh_cache_if_stale(ctx: typer.Context, agent_binary: str) -> None:
                 verbose=ctx.obj.get("verbose", False),
                 cwd=ctx.obj["cwd"],
                 enable_fs=not ctx.obj.get("no_fs", False),
+                output_format=effective_format,
+                json_strict=ctx.obj.get("json_strict", False),
             )
         )
     except (ValueError, FileNotFoundError) as e:
-        _console.print(f"[red][error][/red] {e}")
+        _emit_error(e, quiet=effective_format != "text")
         raise typer.Exit(code=1) from None
 
 
@@ -712,10 +733,55 @@ def list_options(
 ) -> None:
     """List cached session config options advertised by the agent."""
     agent_binary = _require_agent(ctx)
+    effective_format = _effective_output_format(ctx)
 
     _refresh_cache_if_stale(ctx, agent_binary)
 
     config_options = agent_cache.get_config_options(agent_binary) or []
+
+    if effective_format != "text":
+        normalized_options: list[dict[str, Any]] = []
+        for opt in config_options:
+            if not isinstance(opt, dict):
+                continue
+            opt_id = str(opt.get("id") or "")
+            nested_options: list[dict[str, str]] = []
+            if opt.get("type") != "boolean":
+                raw_options = opt.get("options")
+                if isinstance(raw_options, list):
+                    for item in raw_options:
+                        if not isinstance(item, dict) or not item.get("id"):
+                            continue
+                        item_id = str(item["id"])
+                        nested_options.append(
+                            {
+                                "id": item_id,
+                                "name": str(item.get("name") or item_id),
+                            }
+                        )
+            category = opt.get("category")
+            description = opt.get("description")
+            normalized_options.append(
+                {
+                    "id": opt_id,
+                    "name": str(opt.get("name") or opt_id),
+                    "type": str(opt.get("type") or ""),
+                    "current_value": opt.get("current_value"),
+                    "options": nested_options,
+                    "category": str(category) if category is not None else None,
+                    "description": (
+                        str(description) if description is not None else None
+                    ),
+                }
+            )
+        if effective_format == "json":
+            _emit_json({"agent": agent_binary, "options": normalized_options})
+        else:
+            _emit_lines(
+                f"{option['id']}={_format_config_current(option['current_value'])}"
+                for option in normalized_options
+            )
+        return
 
     table = Table(title=f"Config Options — {agent_binary}")
     table.add_column("ID", style="bold")
@@ -750,6 +816,7 @@ def list_models(
 ) -> None:
     """List available models and show the currently selected one."""
     agent_binary = _require_agent(ctx)
+    effective_format = _effective_output_format(ctx)
 
     _refresh_cache_if_stale(ctx, agent_binary)
 
@@ -758,7 +825,7 @@ def list_models(
     # Find standard model option in cached config options
     model_opt: dict[str, Any] | None = None
     for opt in config_options:
-        if opt.get("id") == "model":
+        if isinstance(opt, dict) and opt.get("id") == "model":
             model_opt = opt
             break
 
@@ -776,6 +843,35 @@ def list_models(
                     {"id": m["id"], "name": m["name"]} for m in fallback_models
                 ],
             }
+
+    if effective_format != "text":
+        current_raw = model_opt.get("current_value", "") if model_opt else ""
+        current_model_id = str(current_raw) if current_raw not in (None, "") else None
+        normalized_models: list[dict[str, Any]] = []
+        raw_models = model_opt.get("options", []) if model_opt else []
+        if isinstance(raw_models, list):
+            for model in raw_models:
+                if not isinstance(model, dict) or not model.get("id"):
+                    continue
+                model_id = str(model["id"])
+                normalized_models.append(
+                    {
+                        "id": model_id,
+                        "name": str(model.get("name") or model_id),
+                        "current": model_id == current_model_id,
+                    }
+                )
+        if effective_format == "json":
+            _emit_json(
+                {
+                    "agent": agent_binary,
+                    "current_model_id": current_model_id,
+                    "models": normalized_models,
+                }
+            )
+        else:
+            _emit_lines(model["id"] for model in normalized_models)
+        return
 
     table = Table(title=f"Models — {agent_binary}")
     table.add_column("")
@@ -908,10 +1004,44 @@ def list_modes(
 ) -> None:
     """List available modes and show the currently active one."""
     agent_binary = _require_agent(ctx)
+    effective_format = _effective_output_format(ctx)
 
     _refresh_cache_if_stale(ctx, agent_binary)
 
     modes = agent_cache.get_modes(agent_binary)
+
+    if effective_format != "text":
+        current_raw = modes.get("current_mode_id", "") if modes else ""
+        current_mode_id = str(current_raw) if current_raw not in (None, "") else None
+        normalized_modes: list[dict[str, Any]] = []
+        available_modes = modes.get("available_modes", []) if modes else []
+        if isinstance(available_modes, list):
+            for mode in available_modes:
+                if not isinstance(mode, dict) or not mode.get("id"):
+                    continue
+                mode_id = str(mode["id"])
+                description = mode.get("description")
+                normalized_modes.append(
+                    {
+                        "id": mode_id,
+                        "name": str(mode.get("name") or mode_id),
+                        "description": (
+                            str(description) if description is not None else None
+                        ),
+                        "current": mode_id == current_mode_id,
+                    }
+                )
+        if effective_format == "json":
+            _emit_json(
+                {
+                    "agent": agent_binary,
+                    "current_mode_id": current_mode_id,
+                    "modes": normalized_modes,
+                }
+            )
+        else:
+            _emit_lines(mode["id"] for mode in normalized_modes)
+        return
 
     table = Table(title=f"Modes — {agent_binary}")
     table.add_column("")
@@ -1046,10 +1176,32 @@ def list_commands(
 ) -> None:
     """List available slash commands from the agent cache."""
     agent_binary = _require_agent(ctx)
+    effective_format = _effective_output_format(ctx)
 
     _refresh_cache_if_stale(ctx, agent_binary)
 
     commands = agent_cache.get_commands(agent_binary)
+
+    if effective_format != "text":
+        normalized_commands: list[dict[str, str]] = []
+        if commands:
+            for cmd in commands:
+                if not isinstance(cmd, dict) or not cmd.get("name"):
+                    continue
+                name = str(cmd["name"])
+                trigger = name if name.startswith("/") else f"/{name}"
+                normalized_commands.append(
+                    {
+                        "name": name,
+                        "command": trigger,
+                        "description": str(cmd.get("description") or ""),
+                    }
+                )
+        if effective_format == "json":
+            _emit_json({"agent": agent_binary, "commands": normalized_commands})
+        else:
+            _emit_lines(cmd["command"] for cmd in normalized_commands)
+        return
 
     table = Table(title=f"Slash Commands — {agent_binary}")
     table.add_column("Command", style="bold cyan")
@@ -1151,9 +1303,39 @@ def init_config(
 # ── sessions ──────────────────────────────────────────────────────────────────
 
 
-def _render_local_sessions(agent_binary: str, cwd: str) -> None:
+def _render_local_sessions(
+    agent_binary: str,
+    cwd: str,
+    output_format: OutputFormat = "text",
+) -> None:
     """Render locally saved sessions for ``agent_binary`` in ``cwd``."""
     sessions = session_store.list_sessions(agent_name=agent_binary, cwd=cwd)
+
+    if output_format == "json":
+        _emit_json(
+            {
+                "agent": agent_binary,
+                "source": "local",
+                "cwd": cwd,
+                "sessions": [
+                    {
+                        "name": s.get("name"),
+                        "session_id": s.get("session_id"),
+                        "agent_name": s.get("agent_name"),
+                        "cwd": s.get("cwd"),
+                        "created_at": s.get("created_at"),
+                        "last_used_at": s.get("last_used_at"),
+                    }
+                    for s in sessions
+                ],
+            }
+        )
+        return
+    if output_format == "quiet":
+        _emit_lines(
+            f"{s.get('name') or ''}\t{s.get('session_id') or ''}" for s in sessions
+        )
+        return
 
     table = Table(title=f"Sessions — {agent_binary}")
     table.add_column("Name", style="bold")
@@ -1174,9 +1356,33 @@ def _render_local_sessions(agent_binary: str, cwd: str) -> None:
 
 
 def _render_agent_sessions(
-    agent_binary: str, response: acp_schema.ListSessionsResponse
+    agent_binary: str,
+    response: acp_schema.ListSessionsResponse,
+    output_format: OutputFormat = "text",
 ) -> None:
     """Render agent-side sessions and a pagination hint when present."""
+    if output_format == "json":
+        _emit_json(
+            {
+                "agent": agent_binary,
+                "source": "agent",
+                "sessions": [
+                    {
+                        "session_id": session.session_id,
+                        "title": session.title,
+                        "cwd": session.cwd,
+                        "updated_at": session.updated_at,
+                    }
+                    for session in response.sessions
+                ],
+                "next_cursor": response.next_cursor,
+            }
+        )
+        return
+    if output_format == "quiet":
+        _emit_lines(session.session_id for session in response.sessions)
+        return
+
     table = Table(title=f"Sessions — {agent_binary}")
     table.add_column("Session ID", style="bold")
     table.add_column("Title")
@@ -1255,11 +1461,12 @@ def list_sessions(
         raise typer.BadParameter("--cursor must not be blank.")
 
     agent_binary = _require_agent(ctx)
+    effective_format = _effective_output_format(ctx)
     effective_cwd: Path = ctx.obj["cwd"]
     cwd = str(effective_cwd.absolute())
 
     if local:
-        _render_local_sessions(agent_binary, cwd)
+        _render_local_sessions(agent_binary, cwd, effective_format)
         return
 
     resolved_filter_cwd: str | None = None
@@ -1279,18 +1486,24 @@ def list_sessions(
             )
         )
     except (RequestError, RuntimeError, OSError) as exc:
-        _console.print(f"[red]\\[error][/red] {exc}")
+        if effective_format == "text":
+            _console.print(f"[red]\\[error][/red] {exc}")
+        else:
+            _emit_error(exc, quiet=True)
         raise typer.Exit(code=1) from exc
 
     if response is not None:
-        _render_agent_sessions(agent_binary, response)
+        _render_agent_sessions(agent_binary, response, effective_format)
         return
 
-    _console.print(
-        f"[dim]Agent '{agent_binary}' does not support session/list; "
-        "showing local sessions.[/dim]"
+    fallback_notice = (
+        f"Agent '{agent_binary}' does not support session/list; showing local sessions."
     )
-    _render_local_sessions(agent_binary, cwd)
+    if effective_format == "text":
+        _console.print(f"[dim]{fallback_notice}[/dim]")
+    elif effective_format == "json" and not ctx.obj.get("json_strict", False):
+        _err_console.print(fallback_notice, markup=False)
+    _render_local_sessions(agent_binary, cwd, effective_format)
 
 
 @sessions_app.command(name="show")
@@ -1302,12 +1515,34 @@ def show_session(
 ) -> None:
     """Show metadata for a saved session."""
     agent_binary = _require_agent(ctx)
+    effective_format = _effective_output_format(ctx)
     session_name = name or ctx.obj["session_name"]
     cwd = str(ctx.obj["cwd"].absolute())
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
-        typer.echo(f"Session '{session_name}' not found for {agent_binary} in {cwd}")
+        message = f"Session '{session_name}' not found for {agent_binary} in {cwd}"
+        if effective_format == "text":
+            typer.echo(message)
+        else:
+            _emit_error(message, quiet=True)
         raise typer.Exit(code=1)
+
+    if effective_format == "json":
+        _emit_json(
+            {
+                "name": entry.get("name"),
+                "agent_name": entry.get("agent_name"),
+                "cwd": entry.get("cwd"),
+                "session_id": entry.get("session_id"),
+                "created_at": entry.get("created_at"),
+                "last_used_at": entry.get("last_used_at"),
+            }
+        )
+        return
+    if effective_format == "quiet":
+        session_id = entry.get("session_id")
+        _emit_lines([str(session_id) if session_id else ""])
+        return
 
     _console.print(f"[bold]Session:[/bold] {entry['name']}")
     _console.print(f"  Agent:     {entry.get('agent_name')}")

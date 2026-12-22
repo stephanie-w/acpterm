@@ -66,7 +66,7 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 | `--deny-all` | Deny all permission requests without prompting |
 | `--read-only` | Run the agent in read-only mode (disables file modifications); cannot be combined with permission mode flags |
 | `--no-fs` | Disable client filesystem capabilities (`fs/read_text_file` and `fs/write_text_file`) |
-| `--format <text\|quiet\|json>` | Output format for `prompt` (default: `text`; falls back to `format` in config) |
+| `--format <text\|quiet\|json>` | Output format for `prompt` and management list/show commands (`sessions list`, `sessions show`, `models list`, `modes list`, `options list`, `commands list`) (default: `text`; falls back to `format` in config) |
 | `--json-strict` | Suppress non-error informational stderr output in `json` mode (requires effective format `json`; exits with code `2` otherwise) |
 
 Pass `--add-dir` repeatedly to expose directories outside `--cwd` without changing
@@ -173,6 +173,39 @@ config `"format": "json"`), and exits with code `2` otherwise:
 ```bash
 acpterm --format json --json-strict -y prompt -E "Reply with only the word ok" 2>err.txt | jq -c '{method: .method, id: .id}'
 ```
+
+The same `--format` and `--json-strict` options apply to the read-only management
+list/show commands: `sessions list`, `sessions show`, `models list`, `modes list`,
+`options list`, and `commands list`.
+
+- In `json` mode, each command writes a single pretty-printed JSON document to
+  stdout with no Rich tables, markup, or ANSI escape sequences. For example:
+
+  ```bash
+  acpterm -a opencode --format json --json-strict sessions list --local | jq .
+  acpterm -a opencode --format json models list | jq '.models[].id'
+  acpterm -a opencode --format json options list | jq '.options[] | {id, current_value}'
+  ```
+
+- In `quiet` mode, each command writes one plain line per entry: `<name>\t<session_id>`
+  for local `sessions list`, `<session_id>` for agent-side `sessions list` and
+  `sessions show`, `<id>` for `models list` and `modes list`,
+  `<id>=<current_value>` for `options list`, and `/<name>` for `commands list`.
+  Commands with no entries write nothing to stdout:
+
+  ```bash
+  acpterm -a opencode --format quiet sessions list --local
+  acpterm -a opencode --format quiet commands list
+  ```
+
+- In `text` mode (the default), existing Rich tables and styled output are
+  unchanged. Explicit `--format text` still overrides a configured `"format"`
+  of `"quiet"` or `"json"`.
+- Informational notices, such as the `sessions list` fallback notice when the
+  agent does not support `session/list` or verbose cache-refresh dumps, are
+  written to stderr in `json` mode and suppressed when `--json-strict` is set.
+  In `quiet` mode they are suppressed. Errors in `json` and `quiet` modes are
+  written as `error: ...` to stderr with empty stdout and exit code `1`.
 
 ## Structured Agent Definitions & Environment Filtering
 

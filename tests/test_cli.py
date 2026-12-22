@@ -2651,7 +2651,7 @@ def test_top_level_help_documents_format_option(cli_env: Path) -> None:
     assert "--format" in plain_output
     assert "--json-strict" in plain_output
     flattened = re.sub(r"\s+", " ", re.sub(r"[│╭╮╰╯─]", " ", plain_output))
-    assert "Output format for prompt" in flattened
+    assert "Output format for prompt and list/show commands" in flattened
     assert "text, quiet, or json" in flattened
 
 
@@ -3198,6 +3198,15 @@ def test_readme_documents_output_format(cli_env: Path) -> None:
     assert "quiet" in readme
     assert "--json-strict" in readme
     assert "jq" in readme
+    for command in (
+        "sessions list",
+        "sessions show",
+        "models list",
+        "modes list",
+        "options list",
+        "commands list",
+    ):
+        assert command in readme
 
 
 @pytest.mark.asyncio
@@ -3230,3 +3239,989 @@ async def test_fetch_and_cache_no_fs_disables_capabilities(
     assert capabilities.fs.read_text_file is False
     assert capabilities.fs.write_text_file is False
     assert created_clients[0]._enable_fs is False
+
+
+def _write_session_file(
+    cli_env: Path,
+    cwd: str,
+    name: str,
+    *,
+    session_id: str | None = "sid-fixed",
+) -> None:
+    entry: dict[str, Any] = {
+        "agent_name": "fake-agent",
+        "cwd": cwd,
+        "name": name,
+        "created_at": "2026-01-02T03:04:05+00:00",
+    }
+    if session_id is not None:
+        entry["session_id"] = session_id
+    (cli_env / "sessions.json").write_text(
+        json.dumps({f"fake-agent:{cwd}:{name}": entry}), encoding="utf-8"
+    )
+
+
+def test_sessions_list_local_json_and_quiet(cli_env: Path, tmp_path: Path) -> None:
+    cwd = str(tmp_path.resolve())
+    _write_session_file(cli_env, cwd, "legacy")
+
+    json_result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "json",
+            "sessions",
+            "list",
+            "--local",
+        ]
+    )
+
+    assert json_result.exit_code == 0
+    assert json_result.stderr == ""
+    assert json.loads(json_result.stdout) == {
+        "agent": "fake-agent",
+        "source": "local",
+        "cwd": cwd,
+        "sessions": [
+            {
+                "name": "legacy",
+                "session_id": "sid-fixed",
+                "agent_name": "fake-agent",
+                "cwd": cwd,
+                "created_at": "2026-01-02T03:04:05+00:00",
+                "last_used_at": None,
+            }
+        ],
+    }
+
+    quiet_result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "quiet",
+            "sessions",
+            "list",
+            "--local",
+        ]
+    )
+
+    assert quiet_result.exit_code == 0
+    assert quiet_result.stdout == "legacy\tsid-fixed\n"
+    assert quiet_result.stderr == ""
+
+    empty_dir = tmp_path / "empty-repo"
+    empty_dir.mkdir()
+    empty_quiet = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(empty_dir),
+            "--format",
+            "quiet",
+            "sessions",
+            "list",
+            "--local",
+        ]
+    )
+    assert empty_quiet.exit_code == 0
+    assert empty_quiet.stdout == ""
+
+
+def test_sessions_list_agent_json_and_quiet(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_list_agent(monkeypatch, response=_agent_sessions_response())
+
+    json_result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "json",
+            "sessions",
+            "list",
+        ]
+    )
+
+    assert json_result.exit_code == 0
+    assert json_result.stderr == ""
+    assert json.loads(json_result.stdout) == {
+        "agent": "fake-agent",
+        "source": "agent",
+        "sessions": [
+            {
+                "session_id": "sess-agent-1",
+                "title": "Fix bug",
+                "cwd": "/repo/app",
+                "updated_at": "2026-01-02T03:04:05Z",
+            },
+            {
+                "session_id": "sess-agent-2",
+                "title": None,
+                "cwd": "/repo/other",
+                "updated_at": None,
+            },
+        ],
+        "next_cursor": "cursor-token-2",
+    }
+
+    quiet_result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "quiet",
+            "sessions",
+            "list",
+        ]
+    )
+
+    assert quiet_result.exit_code == 0
+    assert quiet_result.stdout == "sess-agent-1\nsess-agent-2\n"
+    assert "cursor-token-2" not in quiet_result.stdout
+
+    _install_list_agent(
+        monkeypatch, response=_agent_sessions_response([], next_cursor=None)
+    )
+    empty_json = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "json",
+            "sessions",
+            "list",
+        ]
+    )
+    assert empty_json.exit_code == 0
+    assert json.loads(empty_json.stdout) == {
+        "agent": "fake-agent",
+        "source": "agent",
+        "sessions": [],
+        "next_cursor": None,
+    }
+
+    empty_quiet = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "quiet",
+            "sessions",
+            "list",
+        ]
+    )
+    assert empty_quiet.exit_code == 0
+    assert empty_quiet.stdout == ""
+
+
+@pytest.mark.parametrize(
+    ("format_flags", "expect_notice"),
+    [
+        (["--format", "json"], True),
+        (["--format", "json", "--json-strict"], False),
+    ],
+    ids=["json", "json-strict"],
+)
+def test_sessions_list_fallback_json_and_json_strict_keep_stdout_clean(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    format_flags: list[str],
+    expect_notice: bool,
+) -> None:
+    _save_session("fake-agent", tmp_path, "local-fallback", "sid-local")
+    _install_list_agent(monkeypatch, supports=False)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            *format_flags,
+            "sessions",
+            "list",
+        ]
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    assert payload["source"] == "local"
+    assert [s["name"] for s in payload["sessions"]] == ["local-fallback"]
+    notice = "does not support session/list; showing local sessions."
+    if expect_notice:
+        assert notice in result.stderr
+    else:
+        assert result.stderr == ""
+        assert notice not in result.stdout
+
+
+def test_sessions_list_fallback_quiet_suppresses_notice(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _save_session("fake-agent", tmp_path, "local-fallback", "sid-local")
+    _install_list_agent(monkeypatch, supports=False)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "quiet",
+            "sessions",
+            "list",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == "local-fallback\tsid-local\n"
+    assert "does not support session/list" not in result.stderr
+
+
+@pytest.mark.parametrize("output_format", ["json", "quiet"])
+def test_sessions_list_non_text_error_json_quiet_writes_stderr(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    output_format: str,
+) -> None:
+    _install_list_agent(monkeypatch, start_error=RuntimeError("spawn boom"))
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            output_format,
+            "sessions",
+            "list",
+        ]
+    )
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == "error: spawn boom\n"
+
+
+def test_sessions_show_json_and_quiet(cli_env: Path, tmp_path: Path) -> None:
+    cwd = str(tmp_path.resolve())
+    _write_session_file(cli_env, cwd, "shown")
+
+    json_result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "json",
+            "sessions",
+            "show",
+            "shown",
+        ]
+    )
+
+    assert json_result.exit_code == 0
+    assert json_result.stderr == ""
+    assert json.loads(json_result.stdout) == {
+        "name": "shown",
+        "agent_name": "fake-agent",
+        "cwd": cwd,
+        "session_id": "sid-fixed",
+        "created_at": "2026-01-02T03:04:05+00:00",
+        "last_used_at": None,
+    }
+
+    quiet_result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "quiet",
+            "sessions",
+            "show",
+            "shown",
+        ]
+    )
+    assert quiet_result.exit_code == 0
+    assert quiet_result.stdout == "sid-fixed\n"
+
+
+def test_sessions_show_quiet_unset_session_id_emits_blank_line(
+    cli_env: Path, tmp_path: Path
+) -> None:
+    cwd = str(tmp_path.resolve())
+    _write_session_file(cli_env, cwd, "unset", session_id=None)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "quiet",
+            "sessions",
+            "show",
+            "unset",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == "\n"
+
+
+@pytest.mark.parametrize("output_format", ["json", "quiet"])
+def test_sessions_show_missing_json_quiet_writes_stderr(
+    cli_env: Path, tmp_path: Path, output_format: str
+) -> None:
+    cwd = str(tmp_path.resolve())
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            output_format,
+            "sessions",
+            "show",
+            "missing",
+        ]
+    )
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == (
+        f"error: Session 'missing' not found for fake-agent in {cwd}\n"
+    )
+
+
+def test_models_list_json_and_quiet_current_model(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    options = [
+        {
+            "id": "model",
+            "name": "Model",
+            "type": "select",
+            "current_value": "pro",
+            "options": [{"id": "flash", "name": "Flash"}, {"id": "pro", "name": "Pro"}],
+        }
+    ]
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr(
+        "acpterm.cli.agent_cache.get_config_options", lambda _agent: options
+    )
+
+    json_result = _invoke(["-a", "fake-agent", "--format", "json", "models", "list"])
+    assert json_result.exit_code == 0
+    assert json_result.stderr == ""
+    assert json.loads(json_result.stdout) == {
+        "agent": "fake-agent",
+        "current_model_id": "pro",
+        "models": [
+            {"id": "flash", "name": "Flash", "current": False},
+            {"id": "pro", "name": "Pro", "current": True},
+        ],
+    }
+
+    quiet_result = _invoke(["-a", "fake-agent", "--format", "quiet", "models", "list"])
+    assert quiet_result.exit_code == 0
+    assert quiet_result.stdout == "flash\npro\n"
+
+
+def test_models_list_json_and_quiet_config_fallback_and_empty(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (cli_env / "config.json").write_text(
+        json.dumps(
+            {
+                "agent_models": {
+                    "fake-agent": [{"id": "m1", "name": "Model One"}],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr("acpterm.cli.agent_cache.get_config_options", lambda _agent: [])
+
+    fallback_json = _invoke(["-a", "fake-agent", "--format", "json", "models", "list"])
+    assert fallback_json.exit_code == 0
+    assert json.loads(fallback_json.stdout) == {
+        "agent": "fake-agent",
+        "current_model_id": None,
+        "models": [{"id": "m1", "name": "Model One", "current": False}],
+    }
+
+    fallback_quiet = _invoke(
+        ["-a", "fake-agent", "--format", "quiet", "models", "list"]
+    )
+    assert fallback_quiet.exit_code == 0
+    assert fallback_quiet.stdout == "m1\n"
+
+    empty_json = _invoke(["-a", "other-agent", "--format", "json", "models", "list"])
+    assert empty_json.exit_code == 0
+    assert json.loads(empty_json.stdout) == {
+        "agent": "other-agent",
+        "current_model_id": None,
+        "models": [],
+    }
+
+    empty_quiet = _invoke(["-a", "other-agent", "--format", "quiet", "models", "list"])
+    assert empty_quiet.exit_code == 0
+    assert empty_quiet.stdout == ""
+
+
+def test_models_list_empty_current_value_normalizes_to_null(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    options = [
+        {
+            "id": "model",
+            "name": "Model",
+            "type": "select",
+            "current_value": "",
+            "options": [{"id": "flash", "name": "Flash"}],
+        }
+    ]
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr(
+        "acpterm.cli.agent_cache.get_config_options", lambda _agent: options
+    )
+
+    result = _invoke(["-a", "fake-agent", "--format", "json", "models", "list"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    assert payload["current_model_id"] is None
+    assert payload["models"] == [{"id": "flash", "name": "Flash", "current": False}]
+
+
+def test_modes_list_json_and_quiet(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    modes = {
+        "current_mode_id": "code",
+        "available_modes": [
+            {"id": "ask", "name": "Ask", "description": "Ask questions"},
+            {"id": "code", "name": "Code", "description": None},
+        ],
+    }
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr("acpterm.cli.agent_cache.get_modes", lambda _agent: modes)
+
+    json_result = _invoke(["-a", "fake-agent", "--format", "json", "modes", "list"])
+    assert json_result.exit_code == 0
+    assert json_result.stderr == ""
+    assert json.loads(json_result.stdout) == {
+        "agent": "fake-agent",
+        "current_mode_id": "code",
+        "modes": [
+            {
+                "id": "ask",
+                "name": "Ask",
+                "description": "Ask questions",
+                "current": False,
+            },
+            {
+                "id": "code",
+                "name": "Code",
+                "description": None,
+                "current": True,
+            },
+        ],
+    }
+
+    quiet_result = _invoke(["-a", "fake-agent", "--format", "quiet", "modes", "list"])
+    assert quiet_result.exit_code == 0
+    assert quiet_result.stdout == "ask\ncode\n"
+
+
+def test_modes_list_json_and_quiet_empty_states(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr("acpterm.cli.agent_cache.get_modes", lambda _agent: None)
+
+    json_result = _invoke(["-a", "fake-agent", "--format", "json", "modes", "list"])
+    assert json_result.exit_code == 0
+    assert json.loads(json_result.stdout) == {
+        "agent": "fake-agent",
+        "current_mode_id": None,
+        "modes": [],
+    }
+
+    quiet_result = _invoke(["-a", "fake-agent", "--format", "quiet", "modes", "list"])
+    assert quiet_result.exit_code == 0
+    assert quiet_result.stdout == ""
+
+    monkeypatch.setattr(
+        "acpterm.cli.agent_cache.get_modes",
+        lambda _agent: {"current_mode_id": "", "available_modes": []},
+    )
+    empty_current = _invoke(["-a", "fake-agent", "--format", "json", "modes", "list"])
+    assert empty_current.exit_code == 0
+    assert json.loads(empty_current.stdout)["current_mode_id"] is None
+
+
+def test_options_list_json_and_quiet_preserves_value_types(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    options = [
+        {
+            "id": "model",
+            "name": "Model",
+            "type": "select",
+            "current_value": "pro",
+            "options": [{"id": "flash", "name": "Flash"}, {"id": "pro", "name": "Pro"}],
+            "category": "session",
+            "description": "Pick a model",
+        },
+        {
+            "id": "auto_approve",
+            "name": "Auto Approve",
+            "type": "boolean",
+            "current_value": False,
+            "options": [{"id": "ignored"}],
+            "category": None,
+            "description": None,
+        },
+        {
+            "id": "thought_level",
+            "name": "Thought Level",
+            "type": "select",
+            "current_value": None,
+            "options": None,
+        },
+    ]
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr(
+        "acpterm.cli.agent_cache.get_config_options", lambda _agent: options
+    )
+
+    json_result = _invoke(["-a", "fake-agent", "--format", "json", "options", "list"])
+    assert json_result.exit_code == 0
+    assert json_result.stderr == ""
+    payload = json.loads(json_result.stdout)
+    assert payload == {
+        "agent": "fake-agent",
+        "options": [
+            {
+                "id": "model",
+                "name": "Model",
+                "type": "select",
+                "current_value": "pro",
+                "options": [
+                    {"id": "flash", "name": "Flash"},
+                    {"id": "pro", "name": "Pro"},
+                ],
+                "category": "session",
+                "description": "Pick a model",
+            },
+            {
+                "id": "auto_approve",
+                "name": "Auto Approve",
+                "type": "boolean",
+                "current_value": False,
+                "options": [],
+                "category": None,
+                "description": None,
+            },
+            {
+                "id": "thought_level",
+                "name": "Thought Level",
+                "type": "select",
+                "current_value": None,
+                "options": [],
+                "category": None,
+                "description": None,
+            },
+        ],
+    }
+    assert payload["options"][1]["current_value"] is False
+    assert payload["options"][2]["current_value"] is None
+
+    quiet_result = _invoke(["-a", "fake-agent", "--format", "quiet", "options", "list"])
+    assert quiet_result.exit_code == 0
+    assert quiet_result.stdout == "model=pro\nauto_approve=false\nthought_level=\n"
+
+
+def test_options_list_json_and_quiet_empty_cache(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr("acpterm.cli.agent_cache.get_config_options", lambda _agent: [])
+
+    json_result = _invoke(["-a", "fake-agent", "--format", "json", "options", "list"])
+    assert json_result.exit_code == 0
+    assert json.loads(json_result.stdout) == {"agent": "fake-agent", "options": []}
+
+    quiet_result = _invoke(["-a", "fake-agent", "--format", "quiet", "options", "list"])
+    assert quiet_result.exit_code == 0
+    assert quiet_result.stdout == ""
+
+
+def test_commands_list_json_and_quiet(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commands = [
+        {"name": "compact", "description": "Summarize the session"},
+        {"name": "/review", "description": "Review changes"},
+    ]
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr("acpterm.cli.agent_cache.get_commands", lambda _agent: commands)
+
+    json_result = _invoke(["-a", "fake-agent", "--format", "json", "commands", "list"])
+    assert json_result.exit_code == 0
+    assert json_result.stderr == ""
+    assert json.loads(json_result.stdout) == {
+        "agent": "fake-agent",
+        "commands": [
+            {
+                "name": "compact",
+                "command": "/compact",
+                "description": "Summarize the session",
+            },
+            {
+                "name": "/review",
+                "command": "/review",
+                "description": "Review changes",
+            },
+        ],
+    }
+
+    quiet_result = _invoke(
+        ["-a", "fake-agent", "--format", "quiet", "commands", "list"]
+    )
+    assert quiet_result.exit_code == 0
+    assert quiet_result.stdout == "/compact\n/review\n"
+
+
+def test_commands_list_json_and_quiet_empty_cache(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    monkeypatch.setattr("acpterm.cli.agent_cache.get_commands", lambda _agent: [])
+
+    json_result = _invoke(["-a", "fake-agent", "--format", "json", "commands", "list"])
+    assert json_result.exit_code == 0
+    assert json.loads(json_result.stdout) == {
+        "agent": "fake-agent",
+        "commands": [],
+    }
+
+    quiet_result = _invoke(
+        ["-a", "fake-agent", "--format", "quiet", "commands", "list"]
+    )
+    assert quiet_result.exit_code == 0
+    assert quiet_result.stdout == ""
+
+
+def _management_command_args(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    flags: list[str],
+) -> list[str]:
+    _save_session("fake-agent", tmp_path, "fmt-session", "sid-fmt")
+    base = ["-a", "fake-agent", "-C", str(tmp_path), *flags]
+    if command == "sessions list":
+        return [*base, "sessions", "list", "--local"]
+    if command == "sessions show":
+        return [*base, "sessions", "show", "fmt-session"]
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: True)
+    if command == "models list":
+        monkeypatch.setattr(
+            "acpterm.cli.agent_cache.get_config_options",
+            lambda _agent: [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "type": "select",
+                    "current_value": "m1",
+                    "options": [{"id": "m1", "name": "M1"}],
+                }
+            ],
+        )
+    elif command == "modes list":
+        monkeypatch.setattr(
+            "acpterm.cli.agent_cache.get_modes",
+            lambda _agent: {
+                "current_mode_id": "ask",
+                "available_modes": [{"id": "ask", "name": "Ask"}],
+            },
+        )
+    elif command == "options list":
+        monkeypatch.setattr(
+            "acpterm.cli.agent_cache.get_config_options",
+            lambda _agent: [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "type": "select",
+                    "current_value": "m1",
+                    "options": [{"id": "m1", "name": "M1"}],
+                }
+            ],
+        )
+    elif command == "commands list":
+        monkeypatch.setattr(
+            "acpterm.cli.agent_cache.get_commands",
+            lambda _agent: [{"name": "compact", "description": "Summarize"}],
+        )
+    return [*base, *command.split()]
+
+
+@pytest.mark.parametrize(
+    ("command", "payload_key", "quiet_line", "text_marker"),
+    [
+        ("sessions list", "source", "fmt-session\tsid-fmt", "Sessions —"),
+        ("sessions show", "session_id", "sid-fmt", "Session:"),
+        ("models list", "current_model_id", "m1", "Models —"),
+        ("modes list", "current_mode_id", "ask", "Modes —"),
+        ("options list", "options", "model=m1", "Config Options —"),
+        ("commands list", "commands", "/compact", "Slash Commands —"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("config_format", "flags", "expected_mode"),
+    [
+        ("json", [], "json"),
+        ("quiet", [], "quiet"),
+        ("quiet", ["--format", "json"], "json"),
+        ("json", ["--format", "quiet"], "quiet"),
+        ("json", ["--format", "text"], "text"),
+        ("quiet", ["--format", "text"], "text"),
+        (None, ["--format", "json"], "json"),
+    ],
+    ids=[
+        "config-json",
+        "config-quiet",
+        "cli-json-over-quiet",
+        "cli-quiet-over-json",
+        "cli-text-over-json",
+        "cli-text-over-quiet",
+        "cli-json",
+    ],
+)
+def test_management_commands_format_precedence(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    payload_key: str,
+    quiet_line: str,
+    text_marker: str,
+    config_format: str | None,
+    flags: list[str],
+    expected_mode: str,
+) -> None:
+    if config_format is not None:
+        (cli_env / "config.json").write_text(
+            json.dumps({"format": config_format}), encoding="utf-8"
+        )
+    args = _management_command_args(tmp_path, monkeypatch, command, flags)
+
+    result = _invoke(args)
+
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+    if expected_mode == "json":
+        payload = json.loads(result.stdout)
+        assert isinstance(payload, dict)
+        assert payload_key in payload
+    elif expected_mode == "quiet":
+        assert result.stdout == f"{quiet_line}\n"
+    else:
+        assert text_marker in result.stdout
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(result.stdout)
+
+
+@pytest.mark.parametrize(
+    "format_flags",
+    [["--format", "json"], ["--format", "quiet"]],
+    ids=["json", "quiet"],
+)
+def test_resume_verbose_notice_suppressed_for_sessions_list_json_quiet(
+    cli_env: Path,
+    tmp_path: Path,
+    format_flags: list[str],
+) -> None:
+    _save_session("fake-agent", tmp_path, "resume-session", "sid-resume")
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "-r",
+            "-v",
+            *format_flags,
+            "sessions",
+            "list",
+            "--local",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert "Resuming last session" not in result.stdout
+    assert "Resuming last session" not in result.stderr
+    if format_flags == ["--format", "json"]:
+        payload = json.loads(result.stdout)
+        assert [s["name"] for s in payload["sessions"]] == ["resume-session"]
+    else:
+        assert result.stdout == "resume-session\tsid-resume\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output_format", "json_strict", "dump_to_stdout", "dump_to_stderr"),
+    [
+        ("text", False, True, False),
+        ("json", False, False, True),
+        ("json", True, False, False),
+        ("quiet", False, False, False),
+    ],
+    ids=["text", "json", "json-strict", "quiet"],
+)
+async def test_fetch_and_cache_verbose_output_hygiene(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    output_format: Any,
+    json_strict: bool,
+    dump_to_stdout: bool,
+    dump_to_stderr: bool,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    conn = _FakeCachingConnection()
+    monkeypatch.setattr(
+        "acp.client.connection.ClientSideConnection", lambda *_a, **_k: conn
+    )
+    monkeypatch.setattr(
+        "acp.transports.spawn_stdio_transport",
+        lambda *_a, **_k: _FakeTransport(),
+    )
+    monkeypatch.setattr(
+        "acpterm.config.resolve_agent_spawn",
+        lambda _name: (["fake-agent"], {"FAKE": "1"}),
+    )
+    monkeypatch.setattr("acpterm.cli.agent_cache.store", lambda *_a, **_k: None)
+    monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())
+
+    await _fetch_and_cache_agent_info(
+        "fake-agent",
+        verbose=True,
+        cwd=target,
+        output_format=output_format,
+        json_strict=json_strict,
+    )
+
+    captured = capsys.readouterr()
+    marker = "--- new_session response ---"
+    assert (marker in captured.out) is dump_to_stdout
+    assert (marker in captured.err) is dump_to_stderr
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected_format", "expected_strict"),
+    [
+        (["--format", "json"], "json", False),
+        (["--format", "json", "--json-strict"], "json", True),
+        (["--format", "quiet"], "quiet", False),
+        ([], "text", False),
+    ],
+    ids=["json", "json-strict", "quiet", "text"],
+)
+def test_models_list_cache_refresh_forwards_format_and_json_strict(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    expected_format: str,
+    expected_strict: bool,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    fetch = AsyncMock()
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: False)
+    monkeypatch.setattr("acpterm.cli._fetch_and_cache_agent_info", fetch)
+    monkeypatch.setattr("acpterm.cli.agent_cache.get_config_options", lambda _agent: [])
+
+    result = _invoke(["-a", "fake-agent", "-C", str(target), *flags, "models", "list"])
+
+    assert result.exit_code == 0
+    assert fetch.await_args is not None
+    assert fetch.await_args.kwargs["output_format"] == expected_format
+    assert fetch.await_args.kwargs["json_strict"] is expected_strict
+
+
+@pytest.mark.parametrize("output_format", ["json", "quiet"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["models", "list"],
+        ["modes", "list"],
+        ["options", "list"],
+        ["commands", "list"],
+    ],
+    ids=["models", "modes", "options", "commands"],
+)
+def test_cache_refresh_error_json_quiet_writes_stderr(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    output_format: str,
+    command: list[str],
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    monkeypatch.setattr("acpterm.cli.agent_cache.is_fresh", lambda _agent: False)
+    monkeypatch.setattr(
+        "acpterm.cli._fetch_and_cache_agent_info",
+        AsyncMock(side_effect=ValueError("no command configured")),
+    )
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--format",
+            output_format,
+            *command,
+        ]
+    )
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == "error: no command configured\n"
