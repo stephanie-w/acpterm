@@ -109,6 +109,7 @@ class Config(BaseModel):
     default_agent: str | None = None
     default_permissions: PermissionMode | None = None
     format: OutputFormat = "text"
+    suppress_reads: bool = False
     agent_models: dict[str, list[dict[str, str]]] = Field(default_factory=dict)
     default_models: dict[str, str] = Field(default_factory=dict)
     default_modes: dict[str, str] = Field(default_factory=dict)

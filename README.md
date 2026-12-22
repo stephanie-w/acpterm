@@ -68,6 +68,7 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 | `--no-fs` | Disable client filesystem capabilities (`fs/read_text_file` and `fs/write_text_file`) |
 | `--format <text\|quiet\|json>` | Output format for `prompt` and management list/show commands (`sessions list`, `sessions show`, `models list`, `modes list`, `options list`, `commands list`) (default: `text`; falls back to `format` in config) |
 | `--json-strict` | Suppress non-error informational stderr output in `json` mode (requires effective format `json`; exits with code `2` otherwise) |
+| `--suppress-reads / --no-suppress-reads` | Suppress file contents from read-like tool output in `text` mode, rendering a compact line-count and size summary instead (overrides `suppress_reads` in config) |
 
 Pass `--add-dir` repeatedly to expose directories outside `--cwd` without changing
 the session working directory. Reads are allowed from every added root, while
@@ -140,6 +141,13 @@ Set the default output format with `format` in `~/.acpterm/config.json`:
 Valid values are `"text"` (default), `"quiet"`, and `"json"`. The top-level
 `--format` option overrides `format` from config, including `--format text`
 overriding a configured `"format": "quiet"` or `"format": "json"`.
+
+Set `"suppress_reads": true` in `~/.acpterm/config.json` to replace read-like
+tool output contents in `text` mode with a compact summary such as
+`[read output suppressed: 248 lines, 8.4 KB]`, while keeping the tool
+title/path visible. `--suppress-reads` enables suppression for a single run,
+and `--no-suppress-reads` overrides a configured `true`. The flag is accepted
+with any `--format`; `quiet` mode already omits tool output.
 
 In `quiet` mode, `acpterm prompt` writes only the assistant's raw final text to
 stdout, without Rich Markdown rendering, thinking/tool/mode/model chrome, or
@@ -357,6 +365,16 @@ agent = ACPAgent(
     project_root=Path("."),
     agent_binary="copilot",
     enable_fs=False,
+)
+```
+
+Pass `suppress_reads=True` to `ACPAgent` to mask read-like tool output in `text` mode for library callers without changing user config:
+
+```python
+agent = ACPAgent(
+    project_root=Path("."),
+    agent_binary="copilot",
+    suppress_reads=True,
 )
 ```
 

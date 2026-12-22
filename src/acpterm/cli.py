@@ -136,6 +136,17 @@ def _resolve_output_format(
     return config_default
 
 
+def _resolve_suppress_reads(
+    cli_value: bool | None,
+    *,
+    config_default: bool,
+) -> bool:
+    """Resolve the effective read-output suppression from CLI flag and config."""
+    if cli_value is not None:
+        return cli_value
+    return config_default
+
+
 def _effective_output_format(ctx: typer.Context) -> OutputFormat:
     """Resolve the effective output format for the active CLI invocation."""
     from .config import Config
@@ -334,6 +345,13 @@ def callback(
             help="Suppress non-error informational stderr output (requires json format)",
         ),
     ] = False,
+    suppress_reads: Annotated[
+        bool | None,
+        typer.Option(
+            "--suppress-reads/--no-suppress-reads",
+            help="Suppress read-like tool output contents in text mode",
+        ),
+    ] = None,
 ) -> None:
     selected_permission_flags = [
         label
@@ -403,6 +421,7 @@ def callback(
     ctx.obj["mode"] = mode
     ctx.obj["format"] = output_format
     ctx.obj["json_strict"] = json_strict
+    ctx.obj["suppress_reads"] = suppress_reads
 
 
 def _export_transcript(
@@ -450,6 +469,7 @@ async def _run_prompt(
     enable_fs: bool = True,
     output_format: OutputFormat | None = None,
     json_strict: bool = False,
+    suppress_reads: bool | None = None,
 ) -> None:
     from .config import Config
     from .hooks import HookDefinition, HookEvent, run_hooks
@@ -461,6 +481,9 @@ async def _run_prompt(
     config = Config.load()
     effective_format = _resolve_output_format(
         output_format, config_default=config.format
+    )
+    effective_suppress_reads = _resolve_suppress_reads(
+        suppress_reads, config_default=config.suppress_reads
     )
     quiet = effective_format != "text"
     hooks = list(config.hooks)
@@ -501,6 +524,7 @@ async def _run_prompt(
         enable_fs=enable_fs,
         output_format=effective_format,
         json_strict=json_strict,
+        suppress_reads=effective_suppress_reads,
     )
     try:
         try:
@@ -1869,6 +1893,7 @@ def prompt(
             enable_fs=not ctx.obj.get("no_fs", False),
             output_format=cli_format,
             json_strict=ctx.obj.get("json_strict", False),
+            suppress_reads=ctx.obj.get("suppress_reads"),
         )
     )
 

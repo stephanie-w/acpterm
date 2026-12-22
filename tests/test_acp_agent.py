@@ -2391,6 +2391,44 @@ async def test_json_mode_registers_wire_stream_observer_and_emits_ndjson(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("suppress_reads", "expected"),
+    [(True, True), (False, False)],
+    ids=["enabled", "disabled"],
+)
+async def test_acp_agent_suppress_reads_forwards_to_reset_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suppress_reads: bool,
+    expected: bool,
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    calls: list[dict[str, Any]] = []
+
+    def capture_reset_state(*_args: Any, **kwargs: Any) -> None:
+        calls.append(kwargs)
+
+    monkeypatch.setattr("acpterm.acp_agent.reset_state", capture_reset_state)
+    agent = ACPAgent(project_root=tmp_path, silent=False, suppress_reads=suppress_reads)
+    try:
+        await agent.start(load_existing=False)
+    finally:
+        await agent.stop()
+
+    assert calls
+    assert calls[0]["suppress_reads"] is expected
+
+
+def test_acp_agent_suppress_reads_defaults_to_false(tmp_path: Path) -> None:
+    agent = ACPAgent(project_root=tmp_path)
+
+    assert agent._suppress_reads is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("output_format", "silent"),
     [("text", False), ("quiet", False), ("json", True)],
     ids=["text", "quiet", "silent-json"],

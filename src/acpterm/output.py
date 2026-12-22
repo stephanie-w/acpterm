@@ -15,9 +15,11 @@ from .session_events import (
     CompactionUpdateEvent,
     ConfigOptionsEvent,
     CONTENT_TRUNCATE_LEN,
+    ContentStats,
     CurrentModeEvent,
     extract_text as _extract_text,
     format_content_blocks,
+    is_read_like_tool,
     MessageChunkEvent,
     ModelConfigEvent,
     normalize_session_update,
@@ -93,14 +95,20 @@ class _State:
         self.reset()
 
     def reset(
-        self, output_format: OutputFormat = "text", *, json_strict: bool = False
+        self,
+        output_format: OutputFormat = "text",
+        *,
+        json_strict: bool = False,
+        suppress_reads: bool = False,
     ) -> None:
         self.output_format: OutputFormat = output_format
         self.json_strict: bool = json_strict
+        self.suppress_reads: bool = suppress_reads
         self.msg_id: str | None = None
         self.update_type: str | None = None
         self.in_stream: bool = False
         self.tool_kind: str | None = None
+        self._tool_calls: dict[str, tuple[str | None, str | None]] = {}
         self._md_buffer: dict[str, list[str]] = {}
         self._last_md_msg_id: str | None = None
         self._usage: dict[str, Any] | None = None
@@ -157,10 +165,17 @@ _state = _State()
 
 
 def reset_state(
-    output_format: OutputFormat = "text", *, json_strict: bool = False
+    output_format: OutputFormat = "text",
+    *,
+    json_strict: bool = False,
+    suppress_reads: bool = False,
 ) -> None:
     """Reset all streaming display state for a new agent run."""
-    _state.reset(output_format=output_format, json_strict=json_strict)
+    _state.reset(
+        output_format=output_format,
+        json_strict=json_strict,
+        suppress_reads=suppress_reads,
+    )
 
 
 def set_output_format(output_format: OutputFormat) -> None:
@@ -191,6 +206,24 @@ def _format_content_blocks(content_blocks: list[ToolContentBlock]) -> str:
     :func:`session_events.format_content_blocks` with an explicit ``tool_kind``.
     """
     return format_content_blocks(content_blocks, tool_kind=_state.tool_kind)
+
+
+def _format_line_count(line_count: int) -> str:
+    return "1 line" if line_count == 1 else f"{line_count} lines"
+
+
+def _format_byte_size(byte_size: int) -> str:
+    if byte_size < 1024:
+        return f"{byte_size} B"
+    if byte_size < 1024 * 1024:
+        return f"{byte_size / 1024:.1f} KB"
+    return f"{byte_size / (1024 * 1024):.1f} MB"
+
+
+def _format_content_stats(stats: ContentStats) -> str:
+    return (
+        f"{_format_line_count(stats.line_count)}, {_format_byte_size(stats.byte_size)}"
+    )
 
 
 def render_session_event(event: SessionEvent) -> None:
@@ -272,6 +305,7 @@ def render_session_event(event: SessionEvent) -> None:
         case ToolCallStartEvent():
             _state.end_stream()
             _state.flush_md()
+            _state._tool_calls[event.tool_call_id] = (event.kind, event.title)
             _state.tool_kind = event.kind
             status = event.status or "pending"
             name_suffix = f" {_tag(event.name)}" if event.name else ""
@@ -282,25 +316,43 @@ def render_session_event(event: SessionEvent) -> None:
         case ToolCallProgressEvent():
             _state.end_stream()
             _state.flush_md()
-            _state.tool_kind = event.kind
+            stored_kind, stored_title = _state._tool_calls.get(
+                event.tool_call_id, (None, None)
+            )
+            effective_kind = event.kind if event.kind is not None else stored_kind
+            effective_title = event.title if event.title is not None else stored_title
+            _state._tool_calls[event.tool_call_id] = (effective_kind, effective_title)
+            _state.tool_kind = effective_kind
 
             parts: list[str] = []
-            if event.title:
-                parts.append(escape(event.title))
+            if effective_title:
+                parts.append(escape(effective_title))
             if event.name:
                 parts.append(_tag(event.name))
             if event.status:
                 parts.append(f"({event.status})")
             header = " ".join(parts)
 
-            tag_label = _state.tool_kind if _state.tool_kind else "tool"
+            tag_label = effective_kind if effective_kind else "tool"
             if header:
                 _console.print(f"{_tag(tag_label, 'yellow')} {header}")
             if event.content_text:
-                indented = "\n".join(
-                    f"  {line}" for line in event.content_text.splitlines()
-                )
-                _console.print(indented, markup=False)
+                if _state.suppress_reads and is_read_like_tool(
+                    effective_kind, effective_title
+                ):
+                    stats = event.content_stats or ContentStats(
+                        line_count=len(event.content_text.splitlines()),
+                        byte_size=len(event.content_text.encode("utf-8")),
+                    )
+                    _console.print(
+                        f"  [read output suppressed: {_format_content_stats(stats)}]",
+                        markup=False,
+                    )
+                else:
+                    indented = "\n".join(
+                        f"  {line}" for line in event.content_text.splitlines()
+                    )
+                    _console.print(indented, markup=False)
 
         case UsageEvent():
             _state._usage = {

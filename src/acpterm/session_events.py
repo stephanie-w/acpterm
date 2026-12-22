@@ -66,6 +66,53 @@ class FileOperation:
 
 
 @dataclass(frozen=True, slots=True)
+class ContentStats:
+    """Pre-truncation line and byte size metrics for tool content."""
+
+    line_count: int
+    byte_size: int
+
+
+_READ_LIKE_KINDS = frozenset({"read"})
+_READ_LIKE_TITLE_VERBS = ("read", "cat", "open", "view")
+
+
+def is_read_like_tool(kind: str | None, title: str | None = None) -> bool:
+    """Return whether a tool call should be treated as read-like.
+
+    Explicit non-read kinds always win; title heuristics apply only when the
+    kind is omitted, empty, or ``"other"``, and require a complete-word leading
+    verb so titles such as ``README.md`` or ``OpenAPI`` do not match.
+    """
+    if isinstance(kind, str) and kind:
+        folded = kind.casefold()
+        if folded in _READ_LIKE_KINDS:
+            return True
+        if folded != "other":
+            return False
+    if not title:
+        return False
+    stripped = title.lstrip()
+    lowered = stripped.casefold()
+    for verb in _READ_LIKE_TITLE_VERBS:
+        if not lowered.startswith(verb):
+            continue
+        index = len(verb)
+        if index == len(stripped):
+            return True
+        next_char = stripped[index]
+        if next_char.isspace() or next_char in "_-/:":
+            return True
+        if (
+            next_char.isupper()
+            and index + 1 < len(stripped)
+            and stripped[index + 1].islower()
+        ):
+            return True
+    return False
+
+
+@dataclass(frozen=True, slots=True)
 class ThoughtChunkEvent:
     """A streamed chunk of the agent's reasoning."""
 
@@ -93,6 +140,7 @@ class ToolCallStartEvent:
     raw_input: object
     content_text: str | None = None
     diff_operations: tuple[FileOperation, ...] = ()
+    content_stats: ContentStats | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +156,7 @@ class ToolCallProgressEvent:
     raw_input: object
     raw_output: object
     diff_operations: tuple[FileOperation, ...]
+    content_stats: ContentStats | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,6 +340,54 @@ def extract_text(content: object) -> str:
     return ""
 
 
+def format_content_blocks_with_stats(
+    content_blocks: list[ToolContentBlock],
+    *,
+    tool_kind: str | None = None,
+) -> tuple[str, ContentStats]:
+    """Render ACP tool-call content blocks and measure pre-truncation content.
+
+    ``tool_kind`` controls read-tool truncation; it is passed explicitly so
+    formatting has no hidden dependency on terminal rendering state. Stats are
+    measured from the full rendered text before truncation.
+    """
+    raw_parts: list[str] = []
+    parts: list[str] = []
+    for block in content_blocks:
+        # Handle terminal content references (type="terminal", terminal_id=...)
+        if block.type == "terminal":
+            terminal_id = block.terminal_id
+            text = f"[terminal {terminal_id or 'unknown'}]"
+            raw_parts.append(text)
+            parts.append(text)
+            continue
+
+        if hasattr(block, "content"):
+            inner = block.content
+        else:
+            inner = block
+        text = extract_text(inner)
+        if text:
+            raw_parts.append(text)
+            if tool_kind == "read" and len(text) > CONTENT_TRUNCATE_LEN:
+                text = text[:CONTENT_TRUNCATE_LEN].rstrip() + "\n  ..."
+            parts.append(text)
+        elif isinstance(inner, Mapping):
+            text = json.dumps(dict(inner), indent=2, sort_keys=True, default=str)
+            raw_parts.append(text)
+            parts.append(text)
+        else:
+            text = repr(inner)
+            raw_parts.append(text)
+            parts.append(text)
+    full_text = "\n".join(raw_parts)
+    stats = ContentStats(
+        line_count=len(full_text.splitlines()),
+        byte_size=len(full_text.encode("utf-8")),
+    )
+    return "\n".join(parts), stats
+
+
 def format_content_blocks(
     content_blocks: list[ToolContentBlock],
     *,
@@ -301,28 +398,8 @@ def format_content_blocks(
     ``tool_kind`` controls read-tool truncation; it is passed explicitly so
     formatting has no hidden dependency on terminal rendering state.
     """
-    parts: list[str] = []
-    for block in content_blocks:
-        # Handle terminal content references (type="terminal", terminal_id=...)
-        if block.type == "terminal":
-            terminal_id = block.terminal_id
-            parts.append(f"[terminal {terminal_id or 'unknown'}]")
-            continue
-
-        if hasattr(block, "content"):
-            inner = block.content
-        else:
-            inner = block
-        text = extract_text(inner)
-        if text:
-            if tool_kind == "read" and len(text) > CONTENT_TRUNCATE_LEN:
-                text = text[:CONTENT_TRUNCATE_LEN].rstrip() + "\n  ..."
-            parts.append(text)
-        elif isinstance(inner, Mapping):
-            parts.append(json.dumps(dict(inner), indent=2, sort_keys=True, default=str))
-        else:
-            parts.append(repr(inner))
-    return "\n".join(parts)
+    text, _stats = format_content_blocks_with_stats(content_blocks, tool_kind=tool_kind)
+    return text
 
 
 def extract_diff_operations(
@@ -368,6 +445,12 @@ def normalize_session_update(update: SessionUpdate) -> SessionEvent | None:
     if session_update == "tool_call":
         tool_call = cast(acp_schema.ToolCallStart, update)
         content = tool_call.content
+        content_text: str | None = None
+        content_stats: ContentStats | None = None
+        if content:
+            content_text, content_stats = format_content_blocks_with_stats(
+                content, tool_kind=tool_call.kind
+            )
         return ToolCallStartEvent(
             tool_call_id=tool_call.tool_call_id or "call_default",
             title=tool_call.title or "Unknown tool",
@@ -375,31 +458,31 @@ def normalize_session_update(update: SessionUpdate) -> SessionEvent | None:
             status=tool_call.status,
             name=tool_call.name,
             raw_input=tool_call.raw_input or None,
-            content_text=(
-                format_content_blocks(content, tool_kind=tool_call.kind)
-                if content
-                else None
-            ),
+            content_text=content_text,
             diff_operations=extract_diff_operations(content) if content else (),
+            content_stats=content_stats,
         )
 
     if session_update == "tool_call_update":
         progress = cast(acp_schema.ToolCallProgress, update)
         content = progress.content
+        content_text = None
+        content_stats = None
+        if content:
+            content_text, content_stats = format_content_blocks_with_stats(
+                content, tool_kind=progress.kind
+            )
         return ToolCallProgressEvent(
             tool_call_id=progress.tool_call_id or "call_default",
             title=progress.title,
             kind=progress.kind,
             status=progress.status,
             name=progress.name,
-            content_text=(
-                format_content_blocks(content, tool_kind=progress.kind)
-                if content
-                else None
-            ),
+            content_text=content_text,
             raw_input=progress.raw_input or None,
             raw_output=progress.raw_output or None,
             diff_operations=extract_diff_operations(content) if content else (),
+            content_stats=content_stats,
         )
 
     if session_update == "usage_update":
