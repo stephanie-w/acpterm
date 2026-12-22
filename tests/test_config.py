@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pydantic import ValidationError
 import pytest
 from typer.testing import CliRunner
 
@@ -11,6 +12,49 @@ from acpterm.config import Config
 
 def test_default_agent_field_defaults_to_none() -> None:
     assert Config().default_agent is None
+
+
+def test_default_permissions_defaults_to_none() -> None:
+    assert Config().default_permissions is None
+
+
+@pytest.mark.parametrize(
+    "mode", ["approve-all", "approve-reads", "deny-all"], ids=lambda m: m
+)
+def test_default_permissions_accepts_valid_modes(mode: str) -> None:
+    config = Config.model_validate_json(f'{{"default_permissions": "{mode}"}}')
+    assert config.default_permissions == mode
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["", "approve", "read-only", "APPROVE-ALL", 1],
+    ids=["empty", "unknown", "read-only", "uppercase", "int"],
+)
+def test_default_permissions_rejects_invalid_values(invalid: object) -> None:
+    import json
+
+    payload = json.dumps({"default_permissions": invalid})
+    with pytest.raises(ValidationError):
+        Config.model_validate_json(payload)
+
+
+def test_default_permissions_accepts_explicit_null() -> None:
+    config = Config.model_validate_json('{"default_permissions": null}')
+    assert config.default_permissions is None
+
+
+def test_default_permissions_load_falls_back_on_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file = tmp_path / "config.json"
+    config_file.write_text('{"default_permissions": "read-only"}', encoding="utf-8")
+    monkeypatch.setattr("acpterm.config.CONFIG_FILE", config_file)
+
+    config = Config.load()
+
+    assert config.default_permissions is None
+    assert config._load_failed is True
 
 
 def test_default_agent_parsed_from_json() -> None:

@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 from acpterm import agent_cache, session_store
 from acpterm.cli import (
     _fetch_and_cache_agent_info,
+    _resolve_permission_mode,
     _resolve_prompt_text,
     _run_prompt,
     _set_mode_on_agent,
@@ -1964,3 +1965,203 @@ def test_readme_documents_config_option(cli_env: Path) -> None:
     readme = Path(__file__).parent.parent / "README.md"
 
     assert "--config thought_level=" in readme.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("flags", "conflicting"),
+    [
+        (["-y", "--read-only"], ("--approve-all", "--read-only")),
+        (["--yes", "--read-only"], ("--approve-all", "--read-only")),
+        (["--approve-all", "--deny-all"], ("--approve-all", "--deny-all")),
+        (["--approve-reads", "--read-only"], ("--approve-reads", "--read-only")),
+        (["--approve-reads", "--deny-all"], ("--approve-reads", "--deny-all")),
+        (
+            ["--approve-all", "--approve-reads", "--deny-all"],
+            ("--approve-all", "--approve-reads", "--deny-all"),
+        ),
+    ],
+    ids=[
+        "short-y-read-only",
+        "long-yes-read-only",
+        "approve-all-deny-all",
+        "approve-reads-read-only",
+        "approve-reads-deny-all",
+        "all-three-modes",
+    ],
+)
+def test_permission_mode_conflict_exits_2_without_spawning_agent(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    conflicting: tuple[str, ...],
+) -> None:
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(["-a", "fake-agent", *flags, "prompt", "hello"])
+
+    assert result.exit_code == 2
+    for flag in conflicting:
+        assert flag in result.output
+    run_prompt.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("cli_mode", "read_only", "config_default", "expected"),
+    [
+        (None, False, None, None),
+        (None, False, "approve-reads", "approve-reads"),
+        ("deny-all", False, "approve-all", "deny-all"),
+        ("approve-all", False, "deny-all", "approve-all"),
+        ("approve-reads", False, "approve-all", "approve-reads"),
+        (None, True, "approve-all", None),
+        ("approve-all", True, "approve-reads", None),
+    ],
+    ids=[
+        "no-default",
+        "config-default",
+        "cli-deny-over-all",
+        "cli-all-over-deny",
+        "cli-reads-over-all",
+        "read-only-overrides-config",
+        "read-only-overrides-cli",
+    ],
+)
+def test_resolve_permission_mode_precedence(
+    cli_mode: Any,
+    read_only: bool,
+    config_default: Any,
+    expected: Any,
+) -> None:
+    assert (
+        _resolve_permission_mode(
+            cli_mode, read_only=read_only, config_default=config_default
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected_mode"),
+    [
+        ([], None),
+        (["-y"], "approve-all"),
+        (["--yes"], "approve-all"),
+        (["--approve-all"], "approve-all"),
+        (["--approve-reads"], "approve-reads"),
+        (["--deny-all"], "deny-all"),
+    ],
+    ids=["none", "short-yes", "long-yes", "approve-all", "approve-reads", "deny-all"],
+)
+def test_prompt_permission_flags_forward_to_run_prompt(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    expected_mode: Any,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            *flags,
+            "prompt",
+            "-E",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["permission_mode"] == expected_mode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "config_default",
+        "cli_kwargs",
+        "expected_mode",
+        "expected_auto",
+        "expected_read_only",
+    ),
+    [
+        (None, {}, None, False, False),
+        ("approve-reads", {}, "approve-reads", False, False),
+        ("approve-all", {}, "approve-all", True, False),
+        ("deny-all", {}, "deny-all", False, False),
+        ("approve-all", {"permission_mode": "deny-all"}, "deny-all", False, False),
+        (
+            "approve-reads",
+            {"permission_mode": "approve-all"},
+            "approve-all",
+            True,
+            False,
+        ),
+        (
+            "deny-all",
+            {"permission_mode": "approve-reads"},
+            "approve-reads",
+            False,
+            False,
+        ),
+        ("approve-reads", {"auto_yes": True}, "approve-all", True, False),
+        ("approve-all", {"read_only": True}, None, False, True),
+        ("approve-reads", {"read_only": True}, None, False, True),
+    ],
+    ids=[
+        "no-config-no-cli",
+        "config-approve-reads",
+        "config-approve-all",
+        "config-deny-all",
+        "cli-deny-overrides-config-all",
+        "cli-all-overrides-config-reads",
+        "cli-reads-overrides-config-deny",
+        "legacy-auto-yes-overrides-config",
+        "read-only-overrides-config-all",
+        "read-only-overrides-config-reads",
+    ],
+)
+async def test_run_prompt_permission_precedence_passes_effective_mode_to_agent(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config_default: str | None,
+    cli_kwargs: dict[str, Any],
+    expected_mode: str | None,
+    expected_auto: bool,
+    expected_read_only: bool,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    config_payload = (
+        {} if config_default is None else {"default_permissions": config_default}
+    )
+    (cli_env / "config.json").write_text(json.dumps(config_payload))
+    captured: list[dict[str, Any]] = []
+
+    class _CapturingAgent(_FakeForkAgent):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            captured.append(kwargs)
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _CapturingAgent)
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        persist=False,
+        project_root=target,
+        **cli_kwargs,
+    )
+
+    assert captured[0]["permission_mode"] == expected_mode
+    assert captured[0]["auto_approve"] is expected_auto
+    assert captured[0]["read_only"] is expected_read_only

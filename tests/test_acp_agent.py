@@ -25,8 +25,10 @@ from acpterm import (
 from acpterm.acp_agent import (
     _has_model_config_option,
     _is_method_not_found,
+    _is_read_only_safe_request,
     _MAX_CACHED_TOOL_CALLS,
     _permission_path,
+    _READ_ONLY_SAFE_KINDS,
     _resolve_mode_id,
     _supports_additional_directories,
     _supports_close_session,
@@ -58,8 +60,8 @@ class _SpawnShortCircuit(RuntimeError):
 
 
 def _make_tool_call(
-    kind: str,
-    title: str = "Test tool",
+    kind: str | None,
+    title: str | None = "Test tool",
     name: str | None = None,
     raw_input: Any = None,
     content: Any = None,
@@ -5501,3 +5503,370 @@ async def test_auth_status_update_stub_is_a_noop(tmp_path: Path) -> None:
 @pytest.mark.parametrize("stub", ["connect_mcp", "disconnect_mcp", "notify_mcp"])
 def test_removed_mcp_stubs_are_absent(stub: str) -> None:
     assert not hasattr(AgentClient, stub)
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_prompt_defaults_to_false_and_denies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    def decline(prompt: str, **kwargs: object) -> bool:
+        calls.append((prompt, kwargs))
+        return False
+
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", decline)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(silent=False, recorder=recorder, project_root=tmp_path)
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="Edit File src/foo.py"),
+        options=[_make_option("allow")],
+    )
+
+    assert calls == [("  Allow?", {"default": False})]
+    assert resp.outcome.outcome == "cancelled"
+    assert recorder.permissions == [
+        {"title": "Edit File src/foo.py", "kind": "edit", "outcome": "denied"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("silent", [True, False], ids=["silent", "interactive"])
+@pytest.mark.parametrize("kind", ["read", "search", "edit"])
+async def test_permission_mode_deny_all_denies_all_requests(
+    kind: str, silent: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_prompt(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("deny-all must not prompt")
+
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fail_prompt)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        permission_mode="deny-all",
+        silent=silent,
+        recorder=recorder,
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call(kind, title=f"Tool {kind}"),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "cancelled"
+    assert recorder.permissions == [
+        {"title": f"Tool {kind}", "kind": kind, "outcome": "denied"}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "title", "name"),
+    [
+        ("read", "Read file", None),
+        ("search", "Search codebase", None),
+        (None, "Read src/app.py", None),
+        (None, "grep_search", "grep_search"),
+    ],
+    ids=["read-kind", "search-kind", "omitted-kind-title", "omitted-kind-name"],
+)
+async def test_permission_mode_approve_reads_auto_approves_safe_requests(
+    kind: str | None,
+    title: str | None,
+    name: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_prompt(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("approve-reads must not prompt for safe requests")
+
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fail_prompt)
+    client = AgentClient(
+        permission_mode="approve-reads",
+        silent=False,
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call(kind, title=title, name=name),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "allow"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approved", [True, False], ids=["allow", "deny"])
+async def test_permission_mode_approve_reads_prompts_for_non_read(
+    approved: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    def answer(_prompt: str, **kwargs: object) -> bool:
+        calls.append(kwargs)
+        return approved
+
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", answer)
+    client = AgentClient(
+        permission_mode="approve-reads",
+        silent=False,
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="Edit README.md"),
+        options=[_make_option("allow")],
+    )
+
+    assert calls == [{"default": False}]
+    if approved:
+        assert resp.outcome.outcome == "selected"
+        assert resp.outcome.option_id == "allow"
+    else:
+        assert resp.outcome.outcome == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_permission_mode_approve_reads_silent_denies_non_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_prompt(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("silent approve-reads must not prompt")
+
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fail_prompt)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        permission_mode="approve-reads",
+        silent=True,
+        recorder=recorder,
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="Edit README.md"),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "cancelled"
+    assert recorder.permissions[-1]["outcome"] == "denied"
+
+
+@pytest.mark.asyncio
+async def test_permission_mode_approve_all_auto_approves_and_enables_elicitation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_prompt(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("approve-all must not prompt")
+
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fail_prompt)
+    client = AgentClient(
+        permission_mode="approve-all",
+        silent=False,
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="Edit README.md"),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "allow"
+    assert client._auto_approve is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "kind", "hook_code", "expected_outcome"),
+    [
+        ("deny-all", "edit", 0, "selected"),
+        ("deny-all", "edit", 2, "cancelled"),
+        ("approve-reads", "edit", 0, "selected"),
+        ("approve-reads", "read", 1, "cancelled"),
+    ],
+    ids=[
+        "deny-all-hook-allow",
+        "deny-all-hook-fallback",
+        "approve-reads-hook-allow",
+        "approve-reads-hook-deny",
+    ],
+)
+async def test_permission_mode_runs_hooks_before_mode_policy(
+    mode: str,
+    kind: str,
+    hook_code: int,
+    expected_outcome: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def hook(*_args: object, **_kwargs: object) -> int:
+        return hook_code
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", hook)
+    client = AgentClient(
+        permission_mode=cast(Any, mode),
+        silent=True,
+        permission_hooks=[HookDefinition(name="policy", on="permission")],
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call(kind, title=f"Tool {kind}"),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == expected_outcome
+
+
+def test_read_only_safe_kinds_include_search_kind() -> None:
+    assert _READ_ONLY_SAFE_KINDS == frozenset({"read", "search"})
+
+
+@pytest.mark.asyncio
+async def test_read_only_search_kind_auto_approves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_prompt(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("read-only must not prompt for search")
+
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fail_prompt)
+    client = AgentClient(read_only=True, silent=False, project_root=tmp_path)
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("search", title="Search codebase"),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert resp.outcome.option_id == "allow"
+
+
+@pytest.mark.parametrize(
+    ("raw_kind", "title", "name", "expected"),
+    [
+        (None, "Read src/app.py", None, True),
+        (None, "read_file", None, True),
+        (None, "read-file", None, True),
+        (None, "readFile", None, True),
+        (None, "ReadFile", None, True),
+        (None, "Search codebase", None, True),
+        (None, "grep_search", None, True),
+        (None, "glob", None, True),
+        (None, "find_files", None, True),
+        (None, "list_dir", None, True),
+        (None, "inspect_state", None, True),
+        (None, "view_file", None, True),
+        (None, None, "grep_search", True),
+        (None, "Read src/app.py", "read_file", True),
+        (None, "README.md", None, False),
+        (None, "README", None, False),
+        (None, "Truncate log.txt", None, False),
+        (None, "Edit README.md", None, False),
+        (None, "Delete read_cache.json", None, False),
+        (None, "Write search_index.json", None, False),
+        (None, "Run grep foo", None, False),
+        (None, "reader", None, False),
+        (None, "read2", None, False),
+        (None, "Read then edit", "edit_file", False),
+        (None, "", None, False),
+        (None, "   ", None, False),
+        ("edit", "Read foo", None, False),
+        ("unknown", "Read foo", None, False),
+        ("read", "Edit foo", None, True),
+        ("search", "Edit foo", None, True),
+        ("", "Read src/app.py", None, True),
+    ],
+    ids=[
+        "title-read-space",
+        "title-read-underscore",
+        "title-read-hyphen",
+        "title-read-camel",
+        "title-read-camel-capital",
+        "title-search",
+        "title-grep",
+        "title-glob",
+        "title-find",
+        "title-list",
+        "title-inspect",
+        "title-view",
+        "name-only",
+        "both-safe",
+        "readme-ext",
+        "readme",
+        "truncate",
+        "edit-readme",
+        "delete-read-cache",
+        "write-search-index",
+        "run-grep",
+        "reader",
+        "read-digit",
+        "both-title-safe-name-unsafe",
+        "empty-title",
+        "whitespace-title",
+        "explicit-edit-kind",
+        "explicit-unknown-kind",
+        "explicit-read-kind",
+        "explicit-search-kind",
+        "empty-kind-uses-heuristic",
+    ],
+)
+def test_is_read_only_safe_request_leading_word_heuristic(
+    raw_kind: str | None,
+    title: str | None,
+    name: str | None,
+    expected: bool,
+) -> None:
+    assert _is_read_only_safe_request(raw_kind, title=title, name=name) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "title", "name", "expected_outcome"),
+    [
+        (None, "Read src/app.py", None, "selected"),
+        (None, "grep_search", "grep_search", "selected"),
+        (None, "README.md", None, "cancelled"),
+        (None, "Truncate log.txt", None, "cancelled"),
+        ("edit", "Read foo", None, "cancelled"),
+    ],
+    ids=[
+        "omitted-read-title",
+        "omitted-grep-name",
+        "readme-substring",
+        "truncate",
+        "explicit-edit-kind",
+    ],
+)
+async def test_read_only_leading_word_classification_in_request_permission(
+    kind: str | None,
+    title: str | None,
+    name: str | None,
+    expected_outcome: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_prompt(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("read-only must not prompt")
+
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fail_prompt)
+    client = AgentClient(read_only=True, silent=False, project_root=tmp_path)
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call(kind, title=title, name=name),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == expected_outcome

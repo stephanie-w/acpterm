@@ -14,6 +14,7 @@ import typer
 
 from . import agent_cache, session_store
 from .acp_agent import _supports_close_session, ACPAgent, AgentClient
+from .config import PermissionMode
 from .output import SessionUpdate
 from .transcript import TranscriptRecorder
 
@@ -72,6 +73,24 @@ def _resolve_agent(agent: str | None) -> str | None:
     from .config import Config
 
     return _pick_agent(agent, Config.load().default_agent)
+
+
+def _resolve_permission_mode(
+    cli_mode: PermissionMode | None,
+    *,
+    read_only: bool,
+    config_default: PermissionMode | None,
+) -> PermissionMode | None:
+    """Resolve the effective permission mode from CLI flags and config default.
+
+    ``--read-only`` is a capability boundary that overrides any configured
+    permission mode. Otherwise explicit CLI permission flags win over config.
+    """
+    if read_only:
+        return None
+    if cli_mode is not None:
+        return cli_mode
+    return config_default
 
 
 def _require_agent(ctx: typer.Context) -> str:
@@ -173,7 +192,24 @@ def callback(
         typer.Option("-r", "--resume", help="Resume the most recently used session"),
     ] = False,
     auto_yes: Annotated[
-        bool, typer.Option("-y", "--yes", help="Auto-approve all permission requests")
+        bool,
+        typer.Option(
+            "-y",
+            "--yes",
+            "--approve-all",
+            help="Auto-approve all permission requests",
+        ),
+    ] = False,
+    approve_reads: Annotated[
+        bool,
+        typer.Option(
+            "--approve-reads",
+            help="Auto-approve read and search permission requests",
+        ),
+    ] = False,
+    deny_all: Annotated[
+        bool,
+        typer.Option("--deny-all", help="Deny all permission requests"),
     ] = False,
     verbose: Annotated[
         bool, typer.Option("-v", "--verbose", help="Show raw agent JSON-RPC responses")
@@ -226,6 +262,30 @@ def callback(
         ),
     ] = None,
 ) -> None:
+    selected_permission_flags = [
+        label
+        for label, enabled in (
+            ("--approve-all", auto_yes),
+            ("--approve-reads", approve_reads),
+            ("--deny-all", deny_all),
+            ("--read-only", read_only),
+        )
+        if enabled
+    ]
+    if len(selected_permission_flags) > 1:
+        raise typer.BadParameter(
+            "Cannot combine permission flags: "
+            + " and ".join(selected_permission_flags)
+            + "."
+        )
+    cli_permission_mode: PermissionMode | None = None
+    if auto_yes:
+        cli_permission_mode = "approve-all"
+    elif approve_reads:
+        cli_permission_mode = "approve-reads"
+    elif deny_all:
+        cli_permission_mode = "deny-all"
+
     project_root = cwd.resolve() if cwd is not None else Path.cwd()
     additional_directories = (
         list(dict.fromkeys(add_dir)) if add_dir is not None else None
@@ -250,6 +310,9 @@ def callback(
     ctx.obj["cwd"] = project_root
     ctx.obj["additional_directories"] = additional_directories
     ctx.obj["auto_yes"] = auto_yes
+    ctx.obj["approve_reads"] = approve_reads
+    ctx.obj["deny_all"] = deny_all
+    ctx.obj["permission_mode"] = cli_permission_mode
     ctx.obj["verbose"] = verbose
     ctx.obj["read_only"] = read_only
     ctx.obj["model"] = model
@@ -281,6 +344,7 @@ async def _run_prompt(
     prompt_text: str,
     session_name: str = "default",
     auto_yes: bool = False,
+    permission_mode: PermissionMode | None = None,
     target_session_id: str | None = None,
     fork_from: str | None = None,
     persist: bool = False,
@@ -317,11 +381,23 @@ async def _run_prompt(
     permission_hooks = [h for h in hooks if h.on == "permission"]
     tool_call_hooks = [h for h in hooks if h.on == "tool_call"]
 
+    cli_permission_mode = (
+        permission_mode
+        if permission_mode is not None
+        else ("approve-all" if auto_yes else None)
+    )
+    effective_permission_mode = _resolve_permission_mode(
+        cli_permission_mode,
+        read_only=read_only,
+        config_default=config.default_permissions,
+    )
+
     agent = ACPAgent(
         project_root=project_root,
         agent_binary=agent_binary,
         session_name=session_name,
-        auto_approve=auto_yes,
+        auto_approve=effective_permission_mode == "approve-all",
+        permission_mode=effective_permission_mode,
         verbose=verbose,
         read_only=read_only,
         transcript_recorder=recorder,
@@ -1313,6 +1389,7 @@ def prompt(
             prompt_text=prompt_text,
             session_name=session_name,
             auto_yes=ctx.obj["auto_yes"],
+            permission_mode=ctx.obj.get("permission_mode"),
             persist=not ephemeral,
             fork_from=fork_from,
             verbose=ctx.obj.get("verbose", False),
