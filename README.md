@@ -492,6 +492,16 @@ the session may remain visible in the agent's own UI.
 the local metadata is still removed and the command reports that the server-side
 close was not supported or failed.
 
+`acpterm sessions list` queries agent-side sessions with `session/list` when the
+agent advertises `sessionCapabilities.list`, showing each session's ID, title,
+working directory, and last update time (plus `Next cursor:` when more pages are
+available). Use `--filter-cwd <dir>` to filter by a directory (relative paths
+resolve against `-C / --cwd`) and `--cursor <cursor>` to fetch the next page.
+When the agent does not support `session/list`, the command prints a notice and
+falls back to local `~/.acpterm/sessions.json` records for the current agent and
+working directory. Pass `--local` to skip starting the agent and list only local
+saved sessions; `--local` cannot be combined with `--filter-cwd` or `--cursor`.
+
 ## Rejected / Questionable Features
 
 *   ~~**Background Execution (`--no-wait`)**~~: Planned to allow enqueuing prompts without waiting for the response. Rejected because unattended background execution requires blind auto-approval of all agent actions (such as file modifications and shell commands), which presents significant safety risks, alongside process management complexity.

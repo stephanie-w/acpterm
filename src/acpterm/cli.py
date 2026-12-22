@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 import warnings
 
+from acp import schema as acp_schema
 from acp.exceptions import RequestError
 from rich.console import Console
 from rich.table import Table
@@ -43,6 +44,12 @@ app.add_typer(sessions_app, name="sessions")
 
 def _run_async(coro: Coroutine[object, object, object]) -> None:
     asyncio.run(coro)
+
+
+def _run_async_result(
+    coro: Coroutine[object, object, acp_schema.ListSessionsResponse | None],
+) -> acp_schema.ListSessionsResponse | None:
+    return asyncio.run(coro)
 
 
 def _parse_config_overrides(config: list[str] | None) -> dict[str, str] | None:
@@ -1045,11 +1052,8 @@ def init_config(
 # ── sessions ──────────────────────────────────────────────────────────────────
 
 
-@sessions_app.command(name="list")
-def list_sessions(ctx: typer.Context) -> None:
-    """List saved sessions for the current agent and working directory."""
-    agent_binary = _require_agent(ctx)
-    cwd = str(ctx.obj["cwd"].absolute())
+def _render_local_sessions(agent_binary: str, cwd: str) -> None:
+    """Render locally saved sessions for ``agent_binary`` in ``cwd``."""
     sessions = session_store.list_sessions(agent_name=agent_binary, cwd=cwd)
 
     table = Table(title=f"Sessions — {agent_binary}")
@@ -1068,6 +1072,126 @@ def list_sessions(ctx: typer.Context) -> None:
         _console.print("[dim]No sessions found[/dim]")
         return
     _console.print(table)
+
+
+def _render_agent_sessions(
+    agent_binary: str, response: acp_schema.ListSessionsResponse
+) -> None:
+    """Render agent-side sessions and a pagination hint when present."""
+    table = Table(title=f"Sessions — {agent_binary}")
+    table.add_column("Session ID", style="bold")
+    table.add_column("Title")
+    table.add_column("CWD")
+    table.add_column("Updated")
+
+    for session in response.sessions:
+        table.add_row(
+            session.session_id,
+            session.title or "—",
+            session.cwd,
+            session.updated_at[:19] if session.updated_at else "—",
+        )
+
+    if table.row_count:
+        _console.print(table)
+    else:
+        _console.print("[dim]No sessions found[/dim]")
+    if response.next_cursor:
+        _console.print(f"[dim]Next cursor: {response.next_cursor}[/dim]")
+
+
+async def _list_sessions_on_agent(
+    agent_binary: str,
+    project_root: Path,
+    *,
+    filter_cwd: str | None,
+    cursor: str | None,
+) -> acp_schema.ListSessionsResponse | None:
+    """Query agent-side sessions, returning ``None`` when unsupported."""
+    agent_obj = ACPAgent(
+        project_root=project_root,
+        agent_binary=agent_binary,
+        silent=True,
+    )
+    try:
+        await agent_obj.start(load_existing=False, create_if_missing=False)
+        if not agent_obj.supports_list_sessions:
+            return None
+        return await agent_obj.list_sessions(cwd=filter_cwd, cursor=cursor)
+    finally:
+        await agent_obj.stop()
+
+
+@sessions_app.command(name="list")
+def list_sessions(
+    ctx: typer.Context,
+    local: Annotated[
+        bool,
+        typer.Option(
+            "--local",
+            help="List local saved sessions without querying the agent",
+        ),
+    ] = False,
+    filter_cwd: Annotated[
+        Path | None,
+        typer.Option(
+            "--filter-cwd",
+            help="Filter agent-side sessions by directory (relative to --cwd)",
+        ),
+    ] = None,
+    cursor: Annotated[
+        str | None,
+        typer.Option(
+            "--cursor",
+            help="Opaque pagination cursor from a previous session/list response",
+        ),
+    ] = None,
+) -> None:
+    """List sessions from the agent, falling back to local saved sessions."""
+    if local and (filter_cwd is not None or cursor is not None):
+        raise typer.BadParameter(
+            "Cannot combine --local with --filter-cwd or --cursor."
+        )
+    if cursor is not None and not cursor.strip():
+        raise typer.BadParameter("--cursor must not be blank.")
+
+    agent_binary = _require_agent(ctx)
+    effective_cwd: Path = ctx.obj["cwd"]
+    cwd = str(effective_cwd.absolute())
+
+    if local:
+        _render_local_sessions(agent_binary, cwd)
+        return
+
+    resolved_filter_cwd: str | None = None
+    if filter_cwd is not None:
+        expanded = filter_cwd.expanduser()
+        if not expanded.is_absolute():
+            expanded = effective_cwd / expanded
+        resolved_filter_cwd = str(expanded.resolve(strict=False))
+
+    try:
+        response = _run_async_result(
+            _list_sessions_on_agent(
+                agent_binary,
+                effective_cwd,
+                filter_cwd=resolved_filter_cwd,
+                cursor=cursor,
+            )
+        )
+    except (RequestError, RuntimeError, OSError) as exc:
+        _console.print(f"[red]\\[error][/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if response is not None:
+        _render_agent_sessions(agent_binary, response)
+        return
+
+    _console.print(
+        f"[dim]Agent '{agent_binary}' does not support session/list; "
+        "showing local sessions.[/dim]"
+    )
+    _render_local_sessions(agent_binary, cwd)
 
 
 @sessions_app.command(name="show")

@@ -34,6 +34,7 @@ from acpterm.acp_agent import (
     _supports_close_session,
     _supports_delete_session,
     _supports_fork,
+    _supports_list_sessions,
     _supports_load_session,
     _supports_resume,
     _supports_session_title,
@@ -2181,6 +2182,7 @@ class _FakeConnection:
         self.set_session_mode = AsyncMock()
         self.delete_session = AsyncMock()
         self.close_session = AsyncMock()
+        self.list_sessions = AsyncMock()
         self.set_session_title = AsyncMock()
         self.close = AsyncMock()
         self._conn = SimpleNamespace(send_request=AsyncMock())
@@ -2234,6 +2236,7 @@ def _init_response(
     ) = None,
     delete: acp_schema.SessionDeleteCapabilities | None = None,
     close: acp_schema.SessionCloseCapabilities | None = None,
+    list_capability: acp_schema.SessionListCapabilities | None = None,
     title: acp_schema.SessionTitleCapabilities | None = None,
 ) -> acp_schema.InitializeResponse:
     return acp_schema.InitializeResponse(
@@ -2246,6 +2249,7 @@ def _init_response(
                 additional_directories=additional_directories,
                 delete=delete,
                 close=close,
+                list=list_capability,
                 title=title,
             ),
         ),
@@ -2956,6 +2960,125 @@ async def test_start_retains_close_capability_without_creating_session(
 
     assert agent.session_id is None
     assert agent.supports_close_session is True
+
+
+def test_supports_list_sessions_reads_session_capabilities() -> None:
+    assert _supports_list_sessions(None) is False
+    assert _supports_list_sessions(_init_response()) is False
+    assert (
+        _supports_list_sessions(
+            _init_response(list_capability=acp_schema.SessionListCapabilities())
+        )
+        is True
+    )
+    assert (
+        _supports_list_sessions(
+            acp_schema.InitializeResponse(protocol_version=1, agent_capabilities=None)
+        )
+        is False
+    )
+    assert (
+        _supports_list_sessions(
+            acp_schema.InitializeResponse(
+                protocol_version=1,
+                agent_capabilities=acp_schema.AgentCapabilities(
+                    session_capabilities=None
+                ),
+            )
+        )
+        is False
+    )
+    assert (
+        _supports_list_sessions(
+            acp_schema.InitializeResponse(
+                protocol_version=1,
+                agent_capabilities=acp_schema.AgentCapabilities(
+                    session_capabilities=acp_schema.SessionCapabilities(list=None)
+                ),
+            )
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_retains_list_sessions_capability_and_stop_resets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        list_capability=acp_schema.SessionListCapabilities()
+    )
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    await agent.start(load_existing=False, create_if_missing=False)
+
+    assert agent.session_id is None
+    assert agent.supports_list_sessions is True
+
+    await agent.stop()
+
+    assert agent.supports_list_sessions is False
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_returns_none_without_connection_or_capability(
+    tmp_path: Path,
+) -> None:
+    disconnected = ACPAgent(project_root=tmp_path, silent=True)
+    assert await disconnected.list_sessions() is None
+
+    agent, conn = _agent_with_conn()
+    assert await agent.list_sessions(cwd="/repo") is None
+    conn.list_sessions.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_forwards_filters_and_returns_response(
+    tmp_path: Path,
+) -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_list_sessions = True
+    response = acp_schema.ListSessionsResponse(
+        sessions=[
+            acp_schema.SessionInfo(
+                session_id="sess-1",
+                cwd="/repo",
+                title="Fix bug",
+                updated_at="2026-01-02T03:04:05Z",
+            )
+        ],
+        next_cursor="cursor-2",
+    )
+    conn.list_sessions.return_value = response
+
+    result = await agent.list_sessions(cwd="/repo", cursor="cursor-1")
+
+    assert result is response
+    conn.list_sessions.assert_awaited_once_with(cwd="/repo", cursor="cursor-1")
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_returns_none_on_method_not_found() -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_list_sessions = True
+    conn.list_sessions.side_effect = RequestError(-32601, "Method not found")
+
+    assert await agent.list_sessions() is None
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_propagates_other_request_errors() -> None:
+    agent, conn = _agent_with_conn()
+    agent._supports_list_sessions = True
+    conn.list_sessions.side_effect = RequestError(-32602, "Invalid params")
+
+    with pytest.raises(RequestError) as exc_info:
+        await agent.list_sessions(cursor="bad-cursor")
+
+    assert exc_info.value.code == -32602
 
 
 @pytest.mark.asyncio

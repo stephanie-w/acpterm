@@ -324,6 +324,17 @@ def _supports_close_session(
     return session_caps is not None and session_caps.close is not None
 
 
+def _supports_list_sessions(
+    init_resp: acp_schema.InitializeResponse | None,
+) -> bool:
+    """Return whether the agent advertises support for ``session/list``."""
+    agent_caps = _agent_capabilities(init_resp)
+    if agent_caps is None:
+        return False
+    session_caps = agent_caps.session_capabilities
+    return session_caps is not None and session_caps.list is not None
+
+
 def _supports_session_title(init_resp: acp_schema.InitializeResponse | None) -> bool:
     """Return whether the agent advertises support for ``session/set_title``."""
     agent_caps = _agent_capabilities(init_resp)
@@ -1192,6 +1203,7 @@ class ACPAgent:
         self._model_uses_config_option: bool | None = None
         self._supports_delete: bool = False
         self._supports_close: bool = False
+        self._supports_list_sessions: bool = False
         self._supports_session_title: bool = False
 
     @property
@@ -1332,6 +1344,7 @@ class ACPAgent:
         cwd = str(self.project_root_path.absolute())
         self._supports_delete = False
         self._supports_close = False
+        self._supports_list_sessions = False
         self._supports_session_title = False
         init_resp = await self._conn.initialize(
             protocol_version=PROTOCOL_VERSION,
@@ -1344,6 +1357,7 @@ class ACPAgent:
         )
         self._supports_delete = _supports_delete_session(init_resp)
         self._supports_close = _supports_close_session(init_resp)
+        self._supports_list_sessions = _supports_list_sessions(init_resp)
         self._supports_session_title = _supports_session_title(init_resp)
 
         additional_kwargs: dict[str, Any] = {}
@@ -1840,6 +1854,34 @@ class ACPAgent:
         return self._supports_close
 
     @property
+    def supports_list_sessions(self) -> bool:
+        """Return whether the current agent connection supports ``session/list``."""
+        return self._supports_list_sessions
+
+    async def list_sessions(
+        self,
+        *,
+        cwd: str | None = None,
+        cursor: str | None = None,
+    ) -> acp_schema.ListSessionsResponse | None:
+        """List sessions on the agent when it advertises ``session/list``.
+
+        Returns ``None`` when the agent is not connected, does not advertise
+        support, or reports ``Method not found`` so callers can fall back to
+        local records. Other request and transport errors propagate.
+        """
+        conn = self._conn
+        if conn is None or not self._supports_list_sessions:
+            return None
+        try:
+            return await conn.list_sessions(cwd=cwd, cursor=cursor)
+        except RequestError as exc:
+            if not _is_method_not_found(exc):
+                raise
+            logger.debug("session/list is not implemented by the agent: %s", exc)
+            return None
+
+    @property
     def supports_session_title(self) -> bool:
         """Return whether the agent supports ``session/set_title``."""
         return self._supports_session_title
@@ -1981,6 +2023,7 @@ class ACPAgent:
         self._session_id = None
         self._supports_delete = False
         self._supports_close = False
+        self._supports_list_sessions = False
         self._supports_session_title = False
         if self._client is not None:
             self._client.clear_tool_call_cache()
