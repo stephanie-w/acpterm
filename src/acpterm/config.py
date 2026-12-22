@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import shlex
 import shutil
+from typing import Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
@@ -11,12 +12,15 @@ from .hooks import HookDefinition
 
 CONFIG_FILE = Path.home() / ".acpterm" / "config.json"
 
+type PermissionMode = Literal["approve-all", "approve-reads", "deny-all"]
+
 
 class Config(BaseModel):
     """Configuration schema for acpterm."""
 
     agents: dict[str, str] = Field(default_factory=dict)
     default_agent: str | None = None
+    default_permissions: PermissionMode | None = None
     agent_models: dict[str, list[dict[str, str]]] = Field(default_factory=dict)
     default_models: dict[str, str] = Field(default_factory=dict)
     default_modes: dict[str, str] = Field(default_factory=dict)

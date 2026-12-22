@@ -21,7 +21,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.prompt import Confirm
 
-from .config import resolve_agent_command
+from .config import PermissionMode, resolve_agent_command
 from .hooks import HookDefinition
 from .output import (
     _tag,
@@ -55,8 +55,128 @@ _console = Console(highlight=False)
 logger = logging.getLogger(__name__)
 
 # Permission kinds that are safe to auto-approve in read-only mode.
-# Only non-mutating filesystem reads qualify; writes, deletes, executes, etc. remain blocked.
-_READ_ONLY_SAFE_KINDS: frozenset[str] = frozenset({"read"})
+# Only non-mutating reads and searches qualify; writes, deletes, executes, etc. remain blocked.
+_READ_ONLY_SAFE_KINDS: frozenset[str] = frozenset({"read", "search"})
+
+# Conservative leading verbs used only when an agent omits tool_call.kind.
+# Matching is anchored at the start of the string so substrings such as
+# "README.md" or "Truncate" never qualify.
+_READ_ONLY_LEADING_WORDS: frozenset[str] = frozenset(
+    {"read", "search", "find", "grep", "glob", "list", "view", "inspect"}
+)
+
+# Mutating verbs that disqualify an omitted-kind request even when its first
+# word looks read-only (e.g. "List then delete all files"). This is a fail-closed
+# guard against agent-supplied titles that smuggle a mutation behind a safe verb.
+_READ_ONLY_TRAILING_DENY_WORDS: frozenset[str] = frozenset(
+    {
+        "append",
+        "apply",
+        "bash",
+        "chmod",
+        "chown",
+        "commit",
+        "copy",
+        "create",
+        "del",
+        "delete",
+        "drop",
+        "edit",
+        "exec",
+        "execute",
+        "insert",
+        "kill",
+        "modify",
+        "move",
+        "mv",
+        "overwrite",
+        "patch",
+        "remove",
+        "rename",
+        "replace",
+        "rm",
+        "run",
+        "shell",
+        "sh",
+        "truncate",
+        "update",
+        "write",
+    }
+)
+
+
+def _trailing_words(text: str) -> set[str]:
+    """Split trailing text into lowercase word tokens on separators and camelCase."""
+    tokens: set[str] = set()
+    start = 0
+    for index, char in enumerate(text):
+        if not char.isalnum():
+            if index > start:
+                tokens.add(text[start:index].casefold())
+            start = index + 1
+        elif (
+            index > start
+            and char.isupper()
+            and (text[index - 1].islower() or text[index - 1].isdigit())
+        ):
+            tokens.add(text[start:index].casefold())
+            start = index
+    if start < len(text):
+        tokens.add(text[start:].casefold())
+    return tokens
+
+
+def _has_safe_leading_word(text: str | None) -> bool:
+    """Return whether ``text`` begins with a conservative read/search verb."""
+    if not text:
+        return False
+    lowered = text.casefold()
+    for word in _READ_ONLY_LEADING_WORDS:
+        if not lowered.startswith(word):
+            continue
+        index = len(word)
+        if index == len(text):
+            return True
+        next_char = text[index]
+        if not (
+            next_char.isspace()
+            or next_char in "_-/:"
+            or (
+                index + 1 < len(text)
+                and next_char.isupper()
+                and text[index + 1].islower()
+            )
+        ):
+            continue
+        trailing = _trailing_words(text[index:])
+        if trailing & _READ_ONLY_TRAILING_DENY_WORDS:
+            return False
+        return True
+    return False
+
+
+def _is_read_only_safe_request(
+    raw_kind: str | None,
+    *,
+    title: str | None = None,
+    name: str | None = None,
+) -> bool:
+    """Classify a permission request as a safe read/search operation.
+
+    Explicit kinds are authoritative. When the agent omits ``kind``, fall back
+    to a conservative leading-word check on the title and tool name; when both
+    are present, both must look safe.
+    """
+    if raw_kind:
+        return raw_kind in _READ_ONLY_SAFE_KINDS
+    if title and name:
+        return _has_safe_leading_word(title) and _has_safe_leading_word(name)
+    if title:
+        return _has_safe_leading_word(title)
+    if name:
+        return _has_safe_leading_word(name)
+    return False
+
 
 # Permission option kinds that represent an explicit approval.
 _ALLOW_OPTION_KINDS: frozenset[str] = frozenset({"allow_once", "allow_always"})
@@ -414,9 +534,13 @@ class AgentClient:
         extra_observers: Sequence[SessionEventObserver] | None = None,
         read_only_delegate_execute: bool = False,
         enable_elicitation: bool = True,
+        permission_mode: PermissionMode | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
-        self._auto_approve = auto_approve
+        self._permission_mode = permission_mode
+        if permission_mode is None and auto_approve and not read_only:
+            self._permission_mode = "approve-all"
+        self._auto_approve = auto_approve or self._permission_mode == "approve-all"
         self._silent = silent
         self._read_only = read_only
         self._read_only_delegate_execute = read_only_delegate_execute
@@ -682,13 +806,16 @@ class AgentClient:
     ) -> acp_schema.RequestPermissionResponse:
         tool_call_id = tool_call.tool_call_id
         cached = self._tool_call_cache.get(session_id, {}).get(tool_call_id)
-        title = tool_call.title or (cached.title if cached else None) or "unknown"
+        raw_title = tool_call.title or (cached.title if cached else None)
+        title = raw_title or "unknown"
         name = (
             tool_call.name
             if tool_call.name is not None
             else (cached.name if cached else None)
         )
-        kind_str = tool_call.kind or (cached.kind if cached else None) or "unknown"
+        raw_kind = tool_call.kind or (cached.kind if cached else None)
+        kind_str = raw_kind or "unknown"
+        is_read_safe = _is_read_only_safe_request(raw_kind, title=raw_title, name=name)
         locations = (
             tool_call.locations
             if tool_call.locations is not None
@@ -716,7 +843,7 @@ class AgentClient:
         # In read-only mode, auto-approve non-mutating reads without prompting.
         # Registered permission hooks still get the first say so policies such as
         # workspace-boundary checks apply to reads too.
-        if self._read_only and kind_str in _READ_ONLY_SAFE_KINDS:
+        if self._read_only and is_read_safe:
             if self._permission_hooks:
                 hook_code = await self._run_permission_hooks(
                     session_id,
@@ -780,7 +907,21 @@ class AgentClient:
             if hook_code not in (None, 2):
                 return self._deny_response(title, kind_str, options)
 
-        if self._silent or self._auto_approve:
+        if self._permission_mode == "deny-all":
+            if not self._silent:
+                _console.print("[dim]  Denied (--deny-all)[/dim]")
+            return self._deny_response(title, kind_str, options)
+
+        if self._permission_mode == "approve-reads":
+            if is_read_safe:
+                if not self._silent:
+                    _console.print("[dim]  Auto-approved (--approve-reads)[/dim]")
+                return self._permission_response(title, kind_str, options)
+            if self._silent:
+                return self._deny_response(title, kind_str, options)
+        elif (
+            self._permission_mode == "approve-all" or self._auto_approve or self._silent
+        ):
             if not self._silent:
                 _console.print("[dim]  Auto-approved (--yes)[/dim]")
             return self._permission_response(title, kind_str, options)
@@ -788,7 +929,7 @@ class AgentClient:
         # A non-TTY stdin makes Confirm.ask raise EOFError; Ctrl-C raises
         # KeyboardInterrupt. Both must fail closed inside the RPC handler.
         try:
-            approved = Confirm.ask("  Allow?", default=True)
+            approved = Confirm.ask("  Allow?", default=False)
         except (EOFError, KeyboardInterrupt):
             approved = False
         if approved:
@@ -1017,12 +1158,14 @@ class ACPAgent:
         on_compaction: Callable[[CompactionEvent], None] | None = None,
         read_only_delegate_execute: bool = False,
         enable_elicitation: bool = True,
+        permission_mode: PermissionMode | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self.project_root_path = project_root
         self.agent_binary = agent_binary
         self.session_name = session_name
         self._auto_approve = auto_approve
+        self._permission_mode = permission_mode
         self._verbose = verbose
         self._read_only = read_only
         self._read_only_delegate_execute = read_only_delegate_execute
@@ -1112,6 +1255,7 @@ class ACPAgent:
 
         client = AgentClient(
             auto_approve=self._auto_approve,
+            permission_mode=self._permission_mode,
             read_only=self._read_only,
             silent=self._silent,
             recorder=self._transcript_recorder,

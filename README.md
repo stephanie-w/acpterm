@@ -61,8 +61,10 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 | `-m, --model <id>` | Override or set the active model for the session |
 | `--mode <id>` | Override or set the active mode for the session |
 | `--config <key=value>` | Set an advertised session config option for `prompt`; repeat for multiple options |
-| `-y, --yes` | Auto-approve all permission requests without prompting |
-| `--read-only` | Run the agent in read-only mode (disables file modifications) |
+| `-y, --yes, --approve-all` | Auto-approve all permission requests without prompting |
+| `--approve-reads` | Auto-approve read/search permission requests without prompting |
+| `--deny-all` | Deny all permission requests without prompting |
+| `--read-only` | Run the agent in read-only mode (disables file modifications); cannot be combined with permission mode flags |
 
 Pass `--add-dir` repeatedly to expose directories outside `--cwd` without changing
 the session working directory. Reads are allowed from every added root, while
@@ -223,6 +225,35 @@ agent = ACPAgent(
 )
 ```
 
+## Permission Modes
+
+Permission handling can be selected explicitly with mutually exclusive global flags:
+
+| Flag | Behavior |
+|------|----------|
+| `-y`, `--yes`, `--approve-all` | Auto-approve every permission request |
+| `--approve-reads` | Auto-approve read/search requests; prompt for everything else |
+| `--deny-all` | Deny every permission request without prompting |
+| `--read-only` | Hard read-only boundary; safe reads/searches auto-approve, everything else is denied |
+
+Only one of `--approve-all` (`-y`/`--yes`), `--approve-reads`, `--deny-all`, and `--read-only` may be combined at a time. Passing conflicting flags (for example `-y --read-only` or `--approve-all --deny-all`) exits with status code `2` and a usage error before any agent is spawned.
+
+`--approve-reads` (and the omitted-`kind` heuristic described under [Read-Only Mode](#read-only-mode)) trusts agent-supplied `kind`, `title`, and `name` fields when classifying a request as a read or search. Unlike `--read-only`, it does not enable write-blocking interception or advertise write-disabled client capabilities, so a non-compliant agent that misclassifies a mutating tool call can still execute it. Use `--read-only` when you need a hard filesystem boundary.
+
+When no permission mode is selected, interactive permission prompts use `y/N` (`default=False`): pressing Enter fails closed and denies the request. Closed stdin (`EOFError`) and `Ctrl-C` also deny.
+
+### Config Default
+
+Set `default_permissions` in `~/.acpterm/config.json` to choose a default mode:
+
+```json
+{
+  "default_permissions": "approve-reads"
+}
+```
+
+Accepted values are `"approve-all"`, `"approve-reads"`, and `"deny-all"` (or `null`/omitted for interactive prompts). CLI permission flags always take precedence over `default_permissions`, and `--read-only` overrides any configured permission mode. Invalid values fail validation and fall back to the default configuration with a warning on stderr.
+
 ## Read-Only Mode
 
 You can run agents in read-only mode by passing the `--read-only` flag globally:
@@ -234,7 +265,8 @@ acpterm -a opencode --read-only prompt -E "analyze the entry point and list its 
 In read-only mode:
 - The client advertises `writeTextFile: false` capability during the initial connection handshake. Compliant agents will automatically disable file-writing tools.
 - If the agent attempts to call a write operation regardless, the client intercepts and blocks it, raising a runtime error to protect your codebase from any modifications.
-- Permission requests for `read` are auto-approved after registered `permission_hooks` run; a hook denial blocks the read. Every other permission kind is denied by default.
+- Permission requests for `kind="read"` and `kind="search"` are auto-approved after registered `permission_hooks` run; a hook denial blocks the request. Every other permission kind is denied by default.
+- When an agent omits `tool_call.kind`, read-only mode applies a conservative leading-word heuristic (`read`, `search`, `find`, `grep`, `glob`, `list`, `view`, `inspect`) anchored at the start of the title/name. Safe examples include `Read src/app.py`, `read_file`, and `grep_search`; substrings and mutating actions such as `README.md`, `Truncate log.txt`, and `Edit README.md` are rejected. Titles or names that begin with a safe verb but contain a trailing mutating verb (such as `List then delete all files` or `Search and overwrite`) are also rejected. When both title and tool name are present, both must match.
 
 If you use the Python API and need shell commands (`kind="execute"`) evaluated by your own policy, pass `read_only_delegate_execute=True` to `ACPAgent`:
 
