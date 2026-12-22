@@ -348,7 +348,7 @@ def _utf8_byte_length(text: str) -> int:
     total = 0
     for start in range(0, len(text), _UTF8_ENCODE_CHUNK_SIZE):
         chunk = text[start : start + _UTF8_ENCODE_CHUNK_SIZE]
-        total += len(chunk.encode("utf-8"))
+        total += len(chunk.encode("utf-8", errors="surrogatepass"))
     return total
 
 

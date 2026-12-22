@@ -342,7 +342,9 @@ def render_session_event(event: SessionEvent) -> None:
                 ):
                     stats = event.content_stats or ContentStats(
                         line_count=len(event.content_text.splitlines()),
-                        byte_size=len(event.content_text.encode("utf-8")),
+                        byte_size=len(
+                            event.content_text.encode("utf-8", errors="surrogatepass")
+                        ),
                     )
                     _console.print(
                         f"  [read output suppressed: {_format_content_stats(stats)}]",

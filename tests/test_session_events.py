@@ -369,6 +369,29 @@ def test_format_content_blocks_with_stats_matches_full_text_metrics(
     )
 
 
+def test_format_content_blocks_with_stats_handles_lone_surrogates() -> None:
+    content_text, stats = format_content_blocks_with_stats(
+        [_read_content("a\ud800b")], tool_kind="read"
+    )
+
+    assert content_text == "a\ud800b"
+    assert stats == ContentStats(line_count=1, byte_size=5)
+
+
+def test_normalize_session_update_handles_lone_surrogates() -> None:
+    update = acp_schema.ToolCallProgress(
+        tool_call_id="tc-1",
+        title="Read file",
+        kind="read",
+        content=[_read_content("\ud800")],
+    )
+
+    event = cast(Any, normalize_session_update(update))
+
+    assert event.content_stats == ContentStats(line_count=1, byte_size=3)
+    assert event.content_text == "\ud800"
+
+
 def test_format_content_blocks_with_stats_avoids_full_content_copy() -> None:
     full_text = "x = 1\n" * (512 * 1024)
     content: list[Any] = [_read_content(full_text)]

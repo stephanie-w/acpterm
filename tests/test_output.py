@@ -711,6 +711,23 @@ def test_suppress_reads_falls_back_to_measuring_content_text(
     assert "  [read output suppressed: 2 lines, 1.2 KB]" in rendered.getvalue()
 
 
+def test_suppress_reads_fallback_handles_lone_surrogates(
+    rendered: StringIO,
+) -> None:
+    output.reset_state(suppress_reads=True)
+    output.render_session_event(
+        _progress_event(
+            "tc-1",
+            title="Read file",
+            kind="read",
+            content_text="a\ud800b",
+            content_stats=None,
+        )
+    )
+
+    assert "  [read output suppressed: 1 line, 5 B]" in rendered.getvalue()
+
+
 def test_suppress_reads_is_noop_in_quiet_mode(
     quiet_rendered: tuple[StringIO, StringIO],
 ) -> None:
