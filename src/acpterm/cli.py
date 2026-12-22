@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Coroutine, Iterable
 import contextlib
+from enum import IntEnum
 import json
 from pathlib import Path
+import signal
 import sys
 from typing import Annotated, Any, Literal
 import warnings
@@ -20,6 +22,18 @@ from .acp_agent import _supports_close_session, ACPAgent, AgentClient
 from .config import OutputFormat, PermissionMode
 from .output import SessionUpdate
 from .transcript import TranscriptRecorder
+
+
+class ExitCode(IntEnum):
+    """Stable process exit codes for CLI callers."""
+
+    SUCCESS = 0
+    RUNTIME_ERROR = 1
+    USAGE_ERROR = 2
+    TIMEOUT = 3
+    SESSION_NOT_FOUND = 4
+    PERMISSION_DENIED = 5
+    INTERRUPTED = 130
 
 
 app = typer.Typer(name="acpterm", no_args_is_help=True)
@@ -90,7 +104,7 @@ def _parse_config_overrides(
                 f"Invalid --config value '{raw}'. Expected key=value.",
                 quiet=quiet,
             )
-            raise typer.Exit(code=1)
+            raise typer.Exit(code=ExitCode.USAGE_ERROR)
         overrides[key] = value
     return overrides
 
@@ -165,7 +179,7 @@ def _require_agent(ctx: typer.Context) -> str:
             "in ~/.acpterm/config.json.",
             err=True,
         )
-        raise typer.Exit(code=2)
+        raise typer.Exit(code=ExitCode.USAGE_ERROR)
     return agent_binary
 
 
@@ -526,6 +540,26 @@ async def _run_prompt(
         json_strict=json_strict,
         suppress_reads=effective_suppress_reads,
     )
+    sigterm = getattr(signal, "SIGTERM", None)
+    sigterm_loop: asyncio.AbstractEventLoop | None = None
+    if sigterm is not None:
+        try:
+            loop = asyncio.get_running_loop()
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                cancellation_requested = False
+
+                def _cancel_on_sigterm() -> None:
+                    nonlocal cancellation_requested
+                    if not cancellation_requested:
+                        cancellation_requested = True
+                        current_task.cancel()
+
+                loop.add_signal_handler(sigterm, _cancel_on_sigterm)
+                sigterm_loop = loop
+        except (NotImplementedError, ValueError, RuntimeError):
+            sigterm_loop = None
+
     try:
         try:
             await agent.start(
@@ -538,7 +572,7 @@ async def _run_prompt(
             )
         except (ValueError, RuntimeError, RequestError, OSError) as e:
             _emit_error(e, quiet=quiet)
-            raise typer.Exit(code=1) from None
+            raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from None
 
         # Persist before the first turn so an interrupted or failed prompt keeps the session.
         if persist and agent.session_id:
@@ -556,7 +590,7 @@ async def _run_prompt(
             stop_reason = await agent.send_prompt(prompt_text, resources=resources)
         except (ValueError, RuntimeError, RequestError, OSError) as e:
             _emit_error(e, quiet=quiet)
-            raise typer.Exit(code=1) from None
+            raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from None
         duration_seconds = time.monotonic() - start_time
         if recorder:
             recorder.set_duration(duration_seconds)
@@ -590,7 +624,7 @@ async def _run_prompt(
                     await agent.send_prompt(next_prompt)
                 except (ValueError, RuntimeError, RequestError, OSError) as e:
                     _emit_error(e, quiet=quiet)
-                    raise typer.Exit(code=1) from None
+                    raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from None
                 if recorder:
                     recorder.set_duration(time.monotonic() - start_time)
                     if export:
@@ -619,11 +653,15 @@ async def _run_prompt(
                 _emit_error(f"Failed to send cancel notification: {e}", quiet=True)
             else:
                 _console.print(f"[red]Failed to send cancel notification: {e}[/red]")
-        raise typer.Exit(code=130) from None
+        raise typer.Exit(code=ExitCode.INTERRUPTED) from None
     finally:
-        if not persist and agent.session_id is not None:
-            await agent.delete_session()
-        await agent.stop()
+        try:
+            if not persist and agent.session_id is not None:
+                await agent.delete_session()
+            await agent.stop()
+        finally:
+            if sigterm is not None and sigterm_loop is not None:
+                sigterm_loop.remove_signal_handler(sigterm)
 
 
 async def _fetch_and_cache_agent_info(
@@ -725,7 +763,7 @@ def _refresh_cache_if_stale(ctx: typer.Context, agent_binary: str) -> None:
         )
     except (ValueError, FileNotFoundError) as e:
         _emit_error(e, quiet=effective_format != "text")
-        raise typer.Exit(code=1) from None
+        raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from None
 
 
 # ── options ───────────────────────────────────────────────────────────────────
@@ -986,7 +1024,7 @@ def set_model(
     _run_async(run())
 
     if success is False:
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=ExitCode.RUNTIME_ERROR)
 
     # Persist only once the agent accepted the change, or when no session was active.
     from .config import Config
@@ -1001,12 +1039,12 @@ def set_model(
 
     if success is None:
         if not saved:
-            raise typer.Exit(code=1)
+            raise typer.Exit(code=ExitCode.RUNTIME_ERROR)
         typer.echo(
             f"No active session found. Saved '{model_id}' as the default"
             f" model for agent '{agent_binary}' for future sessions."
         )
-        raise typer.Exit(code=0)
+        raise typer.Exit(code=ExitCode.SUCCESS)
     elif saved:
         typer.echo(
             f"Model set to '{model_id}' for session '{session_name}', and"
@@ -1159,7 +1197,7 @@ def set_mode(
     _run_async(run())
 
     if success is False:
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=ExitCode.RUNTIME_ERROR)
 
     # Persist only once the agent accepted the change, or when no session was active.
     from .config import Config
@@ -1174,12 +1212,12 @@ def set_mode(
 
     if success is None:
         if not saved:
-            raise typer.Exit(code=1)
+            raise typer.Exit(code=ExitCode.RUNTIME_ERROR)
         typer.echo(
             f"No active session found. Saved '{mode_id}' as the default"
             f" mode for agent '{agent_binary}' for future sessions."
         )
-        raise typer.Exit(code=0)
+        raise typer.Exit(code=ExitCode.SUCCESS)
     elif saved:
         typer.echo(
             f"Mode set to '{mode_id}' for session '{session_name}', and"
@@ -1267,7 +1305,7 @@ def show_config() -> None:
         _console.print(syntax)
     except Exception as e:
         typer.echo(f"Error reading configuration file: {e}", err=True)
-        raise typer.Exit(code=1) from e
+        raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from e
 
 
 @config_app.command(name="init")
@@ -1321,7 +1359,7 @@ def init_config(
         )
     except Exception as e:
         typer.echo(f"Error initializing configuration file: {e}", err=True)
-        raise typer.Exit(code=1) from e
+        raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from e
 
 
 # ── sessions ──────────────────────────────────────────────────────────────────
@@ -1514,7 +1552,7 @@ def list_sessions(
             _console.print(f"[red]\\[error][/red] {exc}")
         else:
             _emit_error(exc, quiet=True)
-        raise typer.Exit(code=1) from exc
+        raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from exc
 
     if response is not None:
         _render_agent_sessions(agent_binary, response, effective_format)
@@ -1549,7 +1587,7 @@ def show_session(
             typer.echo(message)
         else:
             _emit_error(message, quiet=True)
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=ExitCode.SESSION_NOT_FOUND)
 
     if effective_format == "json":
         _emit_json(
@@ -1687,7 +1725,7 @@ def close_session(
         typer.echo(f"Session '{session_name}' stale entry removed.")
     else:
         typer.echo(f"Session '{session_name}' not found for {agent_binary} in {cwd}")
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=ExitCode.SESSION_NOT_FOUND)
 
 
 # ── top-level commands ────────────────────────────────────────────────────────
@@ -1851,19 +1889,19 @@ def prompt(
     if fork_from is not None:
         if ctx.obj.get("resume"):
             _emit_error("Cannot combine --resume with --fork.", quiet=quiet)
-            raise typer.Exit(code=1)
+            raise typer.Exit(code=ExitCode.USAGE_ERROR)
         if not fork_from.strip():
             _emit_error(
                 "--fork requires a session name or raw session ID.", quiet=quiet
             )
-            raise typer.Exit(code=1)
+            raise typer.Exit(code=ExitCode.USAGE_ERROR)
         if not ephemeral and session_name == fork_from:
             _emit_error(
                 f"Cannot fork '{fork_from}' into the same session name. "
                 "Pass -s <new-name> or -E/--ephemeral.",
                 quiet=quiet,
             )
-            raise typer.Exit(code=1)
+            raise typer.Exit(code=ExitCode.USAGE_ERROR)
         fork_from = _resolve_fork_source(
             agent_binary,
             str(Path(ctx.obj["cwd"]).absolute()),
