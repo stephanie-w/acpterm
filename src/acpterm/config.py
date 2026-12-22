@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+import os
 from pathlib import Path
 import shlex
 import shutil
 from typing import Literal
 
-from pydantic import BaseModel, Field, PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field, field_validator, PrivateAttr
 
 from .hooks import HookDefinition
 
@@ -14,11 +16,95 @@ CONFIG_FILE = Path.home() / ".acpterm" / "config.json"
 
 type PermissionMode = Literal["approve-all", "approve-reads", "deny-all"]
 
+ESSENTIAL_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "USERPROFILE",
+        "PATHEXT",
+    }
+)
+
+
+def _validate_env_name(name: str) -> None:
+    if name == "":
+        msg = "Environment variable name must not be empty"
+        raise ValueError(msg)
+    if "=" in name:
+        msg = f"Environment variable name {name!r} must not contain '='"
+        raise ValueError(msg)
+    if "\x00" in name:
+        msg = f"Environment variable name {name!r} must not contain a NUL byte"
+        raise ValueError(msg)
+
+
+class AgentDefinition(BaseModel):
+    """Structured agent configuration with explicit argv and env filtering."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    argv: list[str] = Field(min_length=1)
+    env_allow: list[str] | None = None
+    env_block: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("argv")
+    @classmethod
+    def _validate_argv(cls, argv: list[str]) -> list[str]:
+        if not argv[0].strip():
+            msg = "argv[0] must not be empty or whitespace-only"
+            raise ValueError(msg)
+        if any("\x00" in arg for arg in argv):
+            msg = "argv entries must not contain NUL bytes"
+            raise ValueError(msg)
+        return argv
+
+    @field_validator("env_allow", "env_block")
+    @classmethod
+    def _validate_env_names(cls, names: list[str] | None) -> list[str] | None:
+        if names is not None:
+            for name in names:
+                _validate_env_name(name)
+        return names
+
+    @field_validator("env")
+    @classmethod
+    def _validate_env(cls, env: dict[str, str]) -> dict[str, str]:
+        for name, value in env.items():
+            _validate_env_name(name)
+            if "\x00" in value:
+                # Never include the value itself; it may be a secret.
+                msg = f"Environment variable {name!r} value must not contain a NUL byte"
+                raise ValueError(msg)
+        return env
+
+
+type AgentEntry = str | AgentDefinition
+
 
 class Config(BaseModel):
     """Configuration schema for acpterm."""
 
-    agents: dict[str, str] = Field(default_factory=dict)
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    agents: dict[str, AgentEntry] = Field(default_factory=dict)
     default_agent: str | None = None
     default_permissions: PermissionMode | None = None
     agent_models: dict[str, list[dict[str, str]]] = Field(default_factory=dict)
@@ -40,7 +126,10 @@ class Config(BaseModel):
                 or if the configured command resolves to no arguments.
         """
         if agent_name in self.agents:
-            command_str = self.agents[agent_name]
+            entry = self.agents[agent_name]
+            if isinstance(entry, AgentDefinition):
+                return list(entry.argv)
+            command_str = entry
         else:
             if not shutil.which(agent_name):
                 configured = ", ".join(f"'{a}'" for a in self.agents.keys()) or "none"
@@ -61,6 +150,38 @@ class Config(BaseModel):
             )
             raise ValueError(msg)
         return command_parts
+
+    def get_agent_env(
+        self,
+        agent_name: str,
+        base_env: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Resolve the child process environment for an agent.
+
+        Legacy or unconfigured agents inherit ``base_env`` unchanged.
+        Structured definitions apply ``env_allow``, then ``env_block``, then
+        explicit ``env`` overrides in that order.
+        """
+        env_source: Mapping[str, str] = os.environ if base_env is None else base_env
+        if agent_name not in self.agents:
+            return dict(env_source)
+        entry = self.agents[agent_name]
+        if isinstance(entry, str):
+            return dict(env_source)
+
+        if entry.env_allow is None:
+            result = dict(env_source)
+        else:
+            allow_set = set(entry.env_allow)
+            result = {
+                key: value
+                for key, value in env_source.items()
+                if key in ESSENTIAL_ENV_VARS or key in allow_set
+            }
+        for name in entry.env_block:
+            result.pop(name, None)
+        result.update(entry.env)
+        return result
 
     def get_default_model(self, agent_name: str) -> str | None:
         """Get the configured default model for the agent."""
@@ -145,3 +266,27 @@ class Config(BaseModel):
 def resolve_agent_command(agent_name: str) -> list[str]:
     """Resolve the full spawn command for an agent using the loaded Config model."""
     return Config.load().get_agent_command(agent_name)
+
+
+def resolve_agent_spawn(
+    agent_name: str,
+    base_env: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Resolve command and environment for an agent with a single config load.
+
+    Raises:
+        RuntimeError: If the configuration file failed to parse. Spawning must
+            fail closed instead of falling back to PATH resolution with the full
+            host environment.
+    """
+    config = Config.load()
+    if config._load_failed:
+        msg = (
+            f"Refusing to resolve agent '{agent_name}' because {CONFIG_FILE} "
+            "could not be parsed. Fix the configuration file first."
+        )
+        raise RuntimeError(msg)
+    return (
+        config.get_agent_command(agent_name),
+        config.get_agent_env(agent_name, base_env=base_env),
+    )

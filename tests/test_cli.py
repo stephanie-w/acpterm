@@ -773,7 +773,8 @@ async def test_fetch_and_cache_forwards_cwd_to_transport_and_session(
     )
     monkeypatch.setattr("acp.transports.spawn_stdio_transport", spawn)
     monkeypatch.setattr(
-        "acpterm.config.resolve_agent_command", lambda _name: ["fake-agent"]
+        "acpterm.config.resolve_agent_spawn",
+        lambda _name: (["fake-agent"], {"FAKE": "1"}),
     )
     monkeypatch.setattr("acpterm.cli.agent_cache.store", lambda *_a, **_k: None)
     monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())
@@ -783,6 +784,35 @@ async def test_fetch_and_cache_forwards_cwd_to_transport_and_session(
     assert spawn.call_args.kwargs["cwd"] == str(target.resolve())
     assert conn.new_session.await_args is not None
     assert conn.new_session.await_args.kwargs["cwd"] == str(target.resolve())
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_cache_structured_agent_passes_argv_and_env_to_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeCachingConnection()
+    spawn = MagicMock(return_value=_FakeTransport())
+    monkeypatch.setattr(
+        "acp.client.connection.ClientSideConnection", lambda *_a, **_k: conn
+    )
+    monkeypatch.setattr("acp.transports.spawn_stdio_transport", spawn)
+    monkeypatch.setattr(
+        "acpterm.config.resolve_agent_spawn",
+        lambda _name: (
+            ["opencode", "acp", "arg with space"],
+            {"OPENAI_API_KEY": "ok", "PATH": "/bin"},
+        ),
+    )
+    monkeypatch.setattr("acpterm.cli.agent_cache.store", lambda *_a, **_k: None)
+    monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())
+
+    await _fetch_and_cache_agent_info("fake-agent", cwd=tmp_path)
+
+    assert spawn.call_args.args == ("opencode", "acp", "arg with space")
+    assert spawn.call_args.kwargs["env"] == {
+        "OPENAI_API_KEY": "ok",
+        "PATH": "/bin",
+    }
 
 
 @pytest.mark.asyncio
@@ -816,7 +846,8 @@ async def test_fetch_and_cache_gates_close_on_session_capability(
         "acp.transports.spawn_stdio_transport", lambda *_a, **_k: _FakeTransport()
     )
     monkeypatch.setattr(
-        "acpterm.config.resolve_agent_command", lambda _name: ["fake-agent"]
+        "acpterm.config.resolve_agent_spawn",
+        lambda _name: (["fake-agent"], {"FAKE": "1"}),
     )
     monkeypatch.setattr("acpterm.cli.agent_cache.store", lambda *_a, **_k: None)
     monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())
@@ -1479,7 +1510,8 @@ async def test_fetch_and_cache_preserves_commands_without_update(
         "acp.transports.spawn_stdio_transport", MagicMock(return_value=_FakeTransport())
     )
     monkeypatch.setattr(
-        "acpterm.config.resolve_agent_command", lambda _name: ["fake-agent"]
+        "acpterm.config.resolve_agent_spawn",
+        lambda _name: (["fake-agent"], {"FAKE": "1"}),
     )
     monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())
 

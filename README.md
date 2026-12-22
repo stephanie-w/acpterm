@@ -123,6 +123,47 @@ acpterm -a agy prompt "review this PR"
 `-a/--agent` always overrides `default_agent`. If neither is set, `acpterm`
 exits with an error asking you to pass `-a/--agent` or set `default_agent`.
 
+## Structured Agent Definitions & Environment Filtering
+
+Entries under `agents` in `~/.acpterm/config.json` can be either a legacy
+command string (split with `shlex.split`) or a structured object with an
+explicit `argv` array and per-agent environment filtering:
+
+```json
+{
+  "agents": {
+    "safe-opencode": {
+      "argv": ["opencode", "acp"],
+      "env_allow": ["OPENAI_API_KEY"],
+      "env_block": ["AWS_SECRET_ACCESS_KEY"],
+      "env": {
+        "ACPTERM_PROFILE": "restricted"
+      }
+    }
+  }
+}
+```
+
+`argv` is required, non-empty, and passed directly to the child process
+without shell splitting. Environment filtering applies in this order:
+
+1. **`env_allow`**: when omitted or `null`, the child inherits the full host
+   environment. When set, only minimal process essentials present in the
+   host environment (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`,
+   `TMPDIR`, `TEMP`, `TMP`, `LANG`, `LC_ALL`, `LC_CTYPE`,
+   `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`,
+   `XDG_RUNTIME_DIR`, `SYSTEMROOT`, `COMSPEC`, `USERPROFILE`, `PATHEXT`)
+   plus the listed variable names are inherited. An empty list (`[]`) keeps
+   only those essentials; missing variables are not invented.
+2. **`env_block`**: removes the listed variable names after `env_allow`,
+   including essentials or allowed names.
+3. **`env`**: explicit key/value pairs applied last, overriding earlier
+   layers (and `env_block`).
+
+Invalid definitions (empty `argv`, NUL bytes, malformed environment variable
+names, or unknown keys) fail validation at config load time; validation
+errors do not echo secret values.
+
 ## Example Output
 
 ```
