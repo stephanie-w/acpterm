@@ -7,7 +7,7 @@ import pytest
 from typer.testing import CliRunner
 
 from acpterm.cli import _pick_agent, _resolve_agent, app
-from acpterm.config import Config
+from acpterm.config import AgentDefinition, Config, resolve_agent_spawn
 
 
 def test_default_agent_field_defaults_to_none() -> None:
@@ -293,3 +293,209 @@ def test_empty_command_raises_value_error(
     message = str(exc_info.value)
     assert "empty-agent" in message
     assert "config.json" in message
+
+
+def test_legacy_string_agent_splits_with_shlex_and_inherits_env() -> None:
+    config = Config(agents={"legacy": 'legacy-bin --flag "two words"'})
+    base = {"PATH": "/bin", "SECRET_TOKEN": "keep", "CUSTOM": "yes"}
+
+    assert config.get_agent_command("legacy") == [
+        "legacy-bin",
+        "--flag",
+        "two words",
+    ]
+    assert config.get_agent_env("legacy", base_env=base) == base
+
+
+def test_structured_argv_preserves_exact_argument_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file = tmp_path / "config.json"
+    config_file.write_text(
+        '{"agents": {"safe": {"argv": ["opencode", "acp", "a b", "\\"q\\"", ""]}}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("acpterm.config.CONFIG_FILE", config_file)
+
+    expected = ["opencode", "acp", "a b", '"q"', ""]
+    config = Config.load()
+    assert isinstance(config.agents["safe"], AgentDefinition)
+    assert config.get_agent_command("safe") == expected
+
+    cmd, env = resolve_agent_spawn("safe", base_env={"PATH": "/bin", "EXTRA": "1"})
+    assert cmd == expected
+    assert env == {"PATH": "/bin", "EXTRA": "1"}
+
+
+def test_unconfigured_agent_inherits_full_base_env() -> None:
+    config = Config(agents={})
+    base = {"PATH": "/bin", "SECRET": "x"}
+
+    assert config.get_agent_env("unknown", base_env=base) == base
+
+
+def test_env_allow_none_inherits_full_base_env() -> None:
+    config = Config(
+        agents={"a": {"argv": ["a"], "env_block": [], "env": {}}},
+    )
+    base = {"PATH": "/bin", "SECRET": "x", "OTHER": "y"}
+
+    assert config.get_agent_env("a", base_env=base) == base
+
+
+def test_env_allow_empty_keeps_only_present_essentials() -> None:
+    config = Config(agents={"a": {"argv": ["a"], "env_allow": []}})
+    base = {
+        "PATH": "/bin",
+        "HOME": "/fake-home/user",
+        "LANG": "en_US.UTF-8",
+        "SECRET": "x",
+    }
+
+    env = config.get_agent_env("a", base_env=base)
+
+    assert env == {
+        "PATH": "/bin",
+        "HOME": "/fake-home/user",
+        "LANG": "en_US.UTF-8",
+    }
+    assert "SECRET" not in env
+
+
+def test_env_allow_lists_names_and_does_not_fabricate_missing() -> None:
+    config = Config(
+        agents={
+            "a": {
+                "argv": ["a"],
+                "env_allow": ["OPENAI_API_KEY", "MISSING"],
+            }
+        }
+    )
+    base = {
+        "PATH": "/bin",
+        "OPENAI_API_KEY": "ok",
+        "AWS_SECRET_ACCESS_KEY": "no",
+    }
+
+    env = config.get_agent_env("a", base_env=base)
+
+    assert env == {"PATH": "/bin", "OPENAI_API_KEY": "ok"}
+    assert "MISSING" not in env
+    assert "AWS_SECRET_ACCESS_KEY" not in env
+
+
+def test_env_block_removes_essentials_and_allowed_names() -> None:
+    config = Config(
+        agents={
+            "a": {
+                "argv": ["a"],
+                "env_allow": ["OPENAI_API_KEY"],
+                "env_block": ["PATH", "OPENAI_API_KEY", "ABSENT"],
+            }
+        }
+    )
+    base = {
+        "PATH": "/bin",
+        "HOME": "/fake-home/user",
+        "OPENAI_API_KEY": "ok",
+    }
+
+    env = config.get_agent_env("a", base_env=base)
+
+    assert env == {"HOME": "/fake-home/user"}
+
+
+def test_env_precedence_explicit_env_overrides_all_layers() -> None:
+    config = Config(
+        agents={
+            "a": {
+                "argv": ["a"],
+                "env_allow": ["ALLOWED"],
+                "env_block": ["BLOCKED", "ALLOWED", "PATH"],
+                "env": {
+                    "PATH": "/override",
+                    "BLOCKED": "from-env",
+                    "ALLOWED": "from-env",
+                    "NEW": "value",
+                },
+            }
+        }
+    )
+    base = {"PATH": "/bin", "ALLOWED": "old", "BLOCKED": "old", "SECRET": "no"}
+
+    env = config.get_agent_env("a", base_env=base)
+
+    assert env == {
+        "PATH": "/override",
+        "BLOCKED": "from-env",
+        "ALLOWED": "from-env",
+        "NEW": "value",
+    }
+
+
+@pytest.mark.parametrize(
+    "agent",
+    [
+        {"argv": []},
+        {"argv": ["   "]},
+        {"argv": ["ok", "bad\x00arg"]},
+        {"argv": ["a"], "env_allow": [""]},
+        {"argv": ["a"], "env_block": ["A=B"]},
+        {"argv": ["a"], "env": {"": "v"}},
+        {"argv": ["a"], "env": {"A=B": "v"}},
+        {"argv": ["a"], "env": {"A\x00B": "v"}},
+        {"argv": ["a"], "env": {"NAME": "bad\x00value"}},
+        {"argv": ["a"], "env_alow": ["TYPO"]},
+    ],
+    ids=[
+        "empty_argv",
+        "whitespace_argv0",
+        "nul_argv",
+        "empty_allow_name",
+        "equals_block_name",
+        "empty_env_name",
+        "equals_env_name",
+        "nul_env_name",
+        "nul_env_value",
+        "unknown_field",
+    ],
+)
+def test_agent_definition_rejects_invalid_config(agent: dict[str, object]) -> None:
+    import json
+
+    with pytest.raises(ValidationError):
+        Config.model_validate_json(json.dumps({"agents": {"a": agent}}))
+
+
+@pytest.mark.parametrize(
+    "agent",
+    [
+        {"argv": ["a"], "env": {"SECRET_NAME": "super-secret-value\x00"}},
+        {"argv": ["a"], "env": {"SECRET_NAME": {"nested": "super-secret-value"}}},
+        {"argv": ["a"], "env": {"SECRET_NAME": ["super-secret-value"]}},
+    ],
+    ids=["nul_value", "dict_value", "list_value"],
+)
+def test_validation_errors_and_load_warning_do_not_leak_secret(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    agent: dict[str, object],
+) -> None:
+    import json
+
+    payload = json.dumps({"agents": {"a": agent}})
+    with pytest.raises(ValidationError) as exc_info:
+        Config.model_validate_json(payload)
+    assert "super-secret-value" not in str(exc_info.value)
+
+    config_file = tmp_path / "config.json"
+    config_file.write_text(payload, encoding="utf-8")
+    monkeypatch.setattr("acpterm.config.CONFIG_FILE", config_file)
+
+    config = Config.load()
+
+    assert config._load_failed is True
+    captured = capsys.readouterr()
+    assert "super-secret-value" not in captured.err
+    assert "super-secret-value" not in captured.out

@@ -498,7 +498,7 @@ async def _fetch_and_cache_agent_info(
     from acp.client.connection import ClientSideConnection
     from acp.transports import spawn_stdio_transport
 
-    from .config import resolve_agent_command
+    from .config import resolve_agent_spawn
 
     commands_received = []
 
@@ -532,13 +532,9 @@ async def _fetch_and_cache_agent_info(
         field_meta={},
     )
 
-    import os
-
-    cmd = resolve_agent_command(agent_binary)
+    cmd, env = resolve_agent_spawn(agent_binary)
     cwd_str = str((cwd or Path.cwd()).absolute())
-    transport_ctx = spawn_stdio_transport(
-        cmd[0], *cmd[1:], env=dict(os.environ), cwd=cwd_str
-    )
+    transport_ctx = spawn_stdio_transport(cmd[0], *cmd[1:], env=env, cwd=cwd_str)
     reader, writer, _process = await transport_ctx.__aenter__()  # type: ignore[func-returns-value]
     conn = ClientSideConnection(CachingClient(silent=True), writer, reader)
     try:

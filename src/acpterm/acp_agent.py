@@ -21,7 +21,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.prompt import Confirm
 
-from .config import PermissionMode, resolve_agent_command
+from .config import PermissionMode, resolve_agent_spawn
 from .hooks import HookDefinition
 from .output import (
     _tag,
@@ -1271,13 +1271,12 @@ class ACPAgent:
             enable_elicitation=self._enable_elicitation,
         )
         self._client = client
-        import os
 
-        cmd = resolve_agent_command(self.agent_binary)
+        cmd, env = resolve_agent_spawn(self.agent_binary)
         self._transport_ctx = spawn_stdio_transport(
             cmd[0],
             *cmd[1:],
-            env=dict(os.environ),
+            env=env,
             cwd=str(self.project_root_path.absolute()),
             stderr=asyncio.subprocess.DEVNULL,
         )

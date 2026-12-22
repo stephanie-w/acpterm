@@ -501,7 +501,8 @@ async def test_caching_client_capabilities(monkeypatch: pytest.MonkeyPatch) -> N
         "acp.transports.spawn_stdio_transport", lambda *_a, **_k: _FakeInfoTransport()
     )
     monkeypatch.setattr(
-        "acpterm.config.resolve_agent_command", lambda _name: ["fake-agent"]
+        "acpterm.config.resolve_agent_spawn",
+        lambda _name: (["fake-agent"], {"FAKE": "1"}),
     )
     monkeypatch.setattr("acpterm.cli.agent_cache.store", lambda *_a, **_k: None)
     monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())
@@ -2089,7 +2090,8 @@ async def test_start_passes_project_root_as_cwd(
 
     monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
     monkeypatch.setattr(
-        "acpterm.acp_agent.resolve_agent_command", lambda _name: ["fake-agent"]
+        "acpterm.acp_agent.resolve_agent_spawn",
+        lambda _name: (["fake-agent"], {"FAKE": "1"}),
     )
 
     agent = ACPAgent(project_root=tmp_path)
@@ -2112,7 +2114,8 @@ async def test_start_spawns_with_devnull_stderr(
 
     monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
     monkeypatch.setattr(
-        "acpterm.acp_agent.resolve_agent_command", lambda _name: ["fake-agent"]
+        "acpterm.acp_agent.resolve_agent_spawn",
+        lambda _name: (["fake-agent"], {"FAKE": "1"}),
     )
 
     agent = ACPAgent(project_root=tmp_path, silent=True)
@@ -2121,6 +2124,35 @@ async def test_start_spawns_with_devnull_stderr(
         await agent.start()
 
     assert captured["stderr"] is asyncio.subprocess.DEVNULL
+
+
+@pytest.mark.asyncio
+async def test_start_structured_agent_passes_argv_and_env_to_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_spawn(*args: object, **kwargs: object) -> None:
+        captured["args"] = args
+        captured["env"] = kwargs["env"]
+        raise _SpawnShortCircuit
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
+    monkeypatch.setattr(
+        "acpterm.acp_agent.resolve_agent_spawn",
+        lambda _name: (
+            ["opencode", "acp", "arg with space"],
+            {"OPENAI_API_KEY": "ok", "PATH": "/bin"},
+        ),
+    )
+
+    agent = ACPAgent(project_root=tmp_path)
+
+    with pytest.raises(_SpawnShortCircuit):
+        await agent.start()
+
+    assert captured["args"] == ("opencode", "acp", "arg with space")
+    assert captured["env"] == {"OPENAI_API_KEY": "ok", "PATH": "/bin"}
 
 
 class _FakeTransport:
@@ -2185,7 +2217,8 @@ def _install_start_harness(
         "acpterm.acp_agent.ClientSideConnection", lambda *_a, **_k: conn
     )
     monkeypatch.setattr(
-        "acpterm.acp_agent.resolve_agent_command", lambda _name: ["fake-agent"]
+        "acpterm.acp_agent.resolve_agent_spawn",
+        lambda _name: (["fake-agent"], {"FAKE": "1"}),
     )
     monkeypatch.setattr("acpterm.agent_cache.store", lambda *_a, **_k: None)
     monkeypatch.setattr("acpterm.config.Config.load", lambda: _NoConfig())
@@ -5300,7 +5333,8 @@ def _install_capturing_start_harness(
     )
     monkeypatch.setattr("acpterm.acp_agent.ClientSideConnection", capture_client)
     monkeypatch.setattr(
-        "acpterm.acp_agent.resolve_agent_command", lambda _name: ["fake-agent"]
+        "acpterm.acp_agent.resolve_agent_spawn",
+        lambda _name: (["fake-agent"], {"FAKE": "1"}),
     )
     monkeypatch.setattr("acpterm.agent_cache.store", lambda *_a, **_k: None)
     monkeypatch.setattr("acpterm.config.Config.load", lambda: _NoConfig())
