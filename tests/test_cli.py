@@ -74,7 +74,9 @@ def test_sessions_list_scopes_to_absolute_cwd(cli_env: Path, tmp_path: Path) -> 
     _save_session("fake-agent", target, "target-session", "sid-target")
     _save_session("fake-agent", tmp_path / "other-repo", "other-session", "sid-other")
 
-    result = _invoke(["-a", "fake-agent", "-C", str(target), "sessions", "list"])
+    result = _invoke(
+        ["-a", "fake-agent", "-C", str(target), "sessions", "list", "--local"]
+    )
 
     assert result.exit_code == 0
     assert "target-session" in result.output
@@ -91,7 +93,9 @@ def test_sessions_list_accepts_relative_cwd(
     _save_session("fake-agent", target, "target-session", "sid-target")
     monkeypatch.chdir(tmp_path)
 
-    result = _invoke(["-a", "fake-agent", "-C", "target-repo", "sessions", "list"])
+    result = _invoke(
+        ["-a", "fake-agent", "-C", "target-repo", "sessions", "list", "--local"]
+    )
 
     assert result.exit_code == 0
     assert "target-session" in result.output
@@ -105,10 +109,289 @@ def test_sessions_list_defaults_to_shell_cwd(
     _save_session("fake-agent", tmp_path, "shell-session", "sid-shell")
     monkeypatch.chdir(tmp_path)
 
-    result = _invoke(["-a", "fake-agent", "sessions", "list"])
+    result = _invoke(["-a", "fake-agent", "sessions", "list", "--local"])
 
     assert result.exit_code == 0
     assert "shell-session" in result.output
+
+
+class _FakeListAgent:
+    def __init__(self, **kwargs: Any) -> None:
+        self.init_kwargs = kwargs
+        self.supports_list_sessions = True
+        self.response: acp_schema.ListSessionsResponse | None = None
+        self.start_error: BaseException | None = None
+        self.list_error: BaseException | None = None
+        self.start_kwargs: dict[str, Any] = {}
+        self.list_kwargs: dict[str, Any] | None = None
+        self.stopped = False
+
+    async def start(self, **kwargs: Any) -> None:
+        self.start_kwargs = kwargs
+        if self.start_error is not None:
+            raise self.start_error
+
+    async def list_sessions(
+        self, *, cwd: str | None = None, cursor: str | None = None
+    ) -> acp_schema.ListSessionsResponse | None:
+        self.list_kwargs = {"cwd": cwd, "cursor": cursor}
+        if self.list_error is not None:
+            raise self.list_error
+        return self.response
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+
+def _install_list_agent(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    supports: bool = True,
+    response: acp_schema.ListSessionsResponse | None = None,
+    start_error: BaseException | None = None,
+    list_error: BaseException | None = None,
+) -> list[_FakeListAgent]:
+    created: list[_FakeListAgent] = []
+
+    def factory(**kwargs: Any) -> _FakeListAgent:
+        agent = _FakeListAgent(**kwargs)
+        agent.supports_list_sessions = supports
+        agent.response = response
+        agent.start_error = start_error
+        agent.list_error = list_error
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+    return created
+
+
+def _agent_sessions_response(
+    sessions: list[acp_schema.SessionInfo] | None = None,
+    *,
+    next_cursor: str | None = "cursor-token-2",
+) -> acp_schema.ListSessionsResponse:
+    return acp_schema.ListSessionsResponse(
+        sessions=(
+            sessions
+            if sessions is not None
+            else [
+                acp_schema.SessionInfo(
+                    session_id="sess-agent-1",
+                    cwd="/repo/app",
+                    title="Fix bug",
+                    updated_at="2026-01-02T03:04:05Z",
+                ),
+                acp_schema.SessionInfo(session_id="sess-agent-2", cwd="/repo/other"),
+            ]
+        ),
+        next_cursor=next_cursor,
+    )
+
+
+def test_sessions_list_local_skips_agent_spawn(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _save_session("fake-agent", tmp_path, "local-only", "sid-local")
+
+    def fail_factory(**_kwargs: Any) -> Any:
+        raise AssertionError("ACPAgent must not be instantiated for --local")
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", fail_factory)
+
+    result = _invoke(
+        ["-a", "fake-agent", "-C", str(tmp_path), "sessions", "list", "--local"]
+    )
+
+    assert result.exit_code == 0
+    assert "local-only" in result.output
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--local", "--filter-cwd", "."],
+        ["--local", "--cursor", "cursor-1"],
+        ["--cursor", ""],
+        ["--cursor", "   "],
+    ],
+    ids=["local-filter-cwd", "local-cursor", "empty-cursor", "blank-cursor"],
+)
+def test_sessions_list_rejects_invalid_flags_before_spawn(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_args: list[str],
+) -> None:
+    def fail_factory(**_kwargs: Any) -> Any:
+        raise AssertionError("ACPAgent must not be instantiated for invalid flags")
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", fail_factory)
+
+    result = _invoke(["-a", "fake-agent", "sessions", "list", *extra_args])
+
+    assert result.exit_code == 2
+
+
+def test_sessions_list_queries_agent_and_renders(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = _install_list_agent(monkeypatch, response=_agent_sessions_response())
+
+    result = _invoke(["-a", "fake-agent", "-C", str(tmp_path), "sessions", "list"])
+
+    assert result.exit_code == 0
+    assert "sess-agent-1" in result.output
+    assert "Fix bug" in result.output
+    assert "/repo/app" in result.output
+    assert "2026-01-02T03:04:05" in result.output
+    assert "Next cursor:" in result.output
+    assert "cursor-token-2" in result.output
+    assert created[0].init_kwargs["silent"] is True
+    assert created[0].start_kwargs["load_existing"] is False
+    assert created[0].start_kwargs["create_if_missing"] is False
+    assert created[0].list_kwargs == {"cwd": None, "cursor": None}
+    assert created[0].stopped is True
+
+
+def test_sessions_list_renders_empty_agent_response(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = _install_list_agent(
+        monkeypatch, response=_agent_sessions_response([], next_cursor=None)
+    )
+
+    result = _invoke(["-a", "fake-agent", "-C", str(tmp_path), "sessions", "list"])
+
+    assert result.exit_code == 0
+    assert "No sessions found" in result.output
+    assert "Next cursor:" not in result.output
+    assert created[0].stopped is True
+
+
+def test_sessions_list_filter_cwd_relative_to_effective_cwd(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "workspace"
+    caller = tmp_path / "caller"
+    target.mkdir()
+    caller.mkdir()
+    monkeypatch.chdir(caller)
+    created = _install_list_agent(monkeypatch, response=_agent_sessions_response())
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "sessions",
+            "list",
+            "--filter-cwd",
+            "subproject",
+            "--cursor",
+            "cursor-1",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert created[0].list_kwargs == {
+        "cwd": str((target / "subproject").resolve(strict=False)),
+        "cursor": "cursor-1",
+    }
+
+
+def test_sessions_list_filter_cwd_absolute_path(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "workspace"
+    other = tmp_path / "other-repo"
+    target.mkdir()
+    other.mkdir()
+    created = _install_list_agent(monkeypatch, response=_agent_sessions_response())
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "sessions",
+            "list",
+            "--filter-cwd",
+            str(other),
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert created[0].list_kwargs == {
+        "cwd": str(other.resolve(strict=False)),
+        "cursor": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "supports,response",
+    [(False, None), (True, None)],
+    ids=["unsupported-capability", "list-returns-none"],
+)
+def test_sessions_list_falls_back_to_local_sessions(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    supports: bool,
+    response: acp_schema.ListSessionsResponse | None,
+) -> None:
+    _save_session("fake-agent", tmp_path, "local-fallback", "sid-local")
+    created = _install_list_agent(monkeypatch, supports=supports, response=response)
+
+    result = _invoke(["-a", "fake-agent", "-C", str(tmp_path), "sessions", "list"])
+
+    assert result.exit_code == 0
+    assert "does not support session/list; showing local sessions." in result.output
+    assert "local-fallback" in result.output
+    assert created[0].stopped is True
+    if not supports:
+        assert created[0].list_kwargs is None
+
+
+@pytest.mark.parametrize(
+    "phase,error",
+    [
+        ("start", RuntimeError("spawn boom")),
+        ("start", OSError("exec failed")),
+        ("list", RequestError(-32602, "invalid cursor")),
+    ],
+    ids=["start-runtime", "start-oserror", "list-request-error"],
+)
+def test_sessions_list_agent_errors_exit_1(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    error: BaseException,
+) -> None:
+    created = _install_list_agent(
+        monkeypatch,
+        response=_agent_sessions_response(),
+        start_error=error if phase == "start" else None,
+        list_error=error if phase == "list" else None,
+    )
+
+    result = _invoke(["-a", "fake-agent", "-C", str(tmp_path), "sessions", "list"])
+
+    assert result.exit_code == 1
+    assert str(error) in result.output
+    assert created[0].stopped is True
+
+
+def test_sessions_list_help_lists_new_flags(cli_env: Path) -> None:
+    result = _invoke(["sessions", "list", "--help"])
+
+    assert result.exit_code == 0
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--local" in plain_output
+    assert "--filter-cwd" in plain_output
+    assert "--cursor" in plain_output
 
 
 def test_sessions_show_scopes_to_cwd(cli_env: Path, tmp_path: Path) -> None:
