@@ -4,7 +4,9 @@ import asyncio
 from io import StringIO
 import json
 import logging
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -30,6 +32,7 @@ from acpterm.acp_agent import (
     _permission_path,
     _READ_ONLY_SAFE_KINDS,
     _resolve_mode_id,
+    _sanitize_terminal_text,
     _supports_additional_directories,
     _supports_close_session,
     _supports_delete_session,
@@ -6147,3 +6150,263 @@ async def test_read_only_leading_word_classification_in_request_permission(
     )
 
     assert resp.outcome.outcome == expected_outcome
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("\x00\x1f", r"\x00\x1f"),
+        ("\x7f", r"\x7f"),
+        ("\x80\x9b\x9f", r"\x80\x9b\x9f"),
+        ("plain [bold] café", "plain [bold] café"),
+    ],
+    ids=["c0", "del", "c1", "printable"],
+)
+def test_sanitize_terminal_text_escapes_control_chars(raw: str, expected: str) -> None:
+    assert _sanitize_terminal_text(raw) == expected
+
+
+@pytest.mark.asyncio
+async def test_request_permission_sanitizes_control_chars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+
+    async def capture_hook(event: Any, _hooks: Any, *, verbose: bool = False) -> int:
+        captured["event"] = event
+        return 2
+
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", capture_hook)
+    stream = StringIO()
+    console = Console(
+        file=stream,
+        width=200,
+        force_terminal=False,
+        color_system=None,
+        highlight=False,
+    )
+    monkeypatch.setattr("acpterm.acp_agent._console", console)
+
+    raw_title = "Read \x1b[31m[red]secret[/red]\x9b\x07"
+    raw_name = "ba\x1bsh\x9b"
+    raw_kind = "read\x07\x1b"
+    client = AgentClient(
+        silent=False,
+        auto_approve=True,
+        permission_hooks=[HookDefinition(name="capture", on="permission")],
+        project_root=tmp_path,
+    )
+    tool_call = _make_tool_call(raw_kind, title=raw_title, name=raw_name)
+
+    resp = await client.request_permission(
+        session_id="s1", tool_call=tool_call, options=[_make_option("allow")]
+    )
+
+    text = stream.getvalue()
+    assert r"\x1b[31m" in text
+    assert r"\x9b" in text
+    assert r"\x07" in text
+    assert "[red]secret[/red]" in text
+    assert "\x1b" not in text
+    assert "\x9b" not in text
+    assert "\x07" not in text
+    extra = captured["event"].extra
+    assert extra["title"] == raw_title
+    assert extra["name"] == raw_name
+    assert extra["kind"] == raw_kind
+    assert resp.outcome.outcome == "selected"
+
+
+@pytest.mark.asyncio
+async def test_request_permission_lock_serializes_concurrent_prompts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+
+    class _RecordingConsole:
+        def print(self, message: str, **_kwargs: object) -> None:
+            label = "first" if "first" in message else "second"
+            events.append(f"print:{label}")
+
+    async def yielding_hook(event: Any, _hooks: Any, *, verbose: bool = False) -> int:
+        title = event.extra["title"]
+        events.append(f"hook-start:{title}")
+        if title == "first":
+            await asyncio.sleep(0.02)
+        events.append(f"hook-end:{title}")
+        return 2
+
+    def fake_confirm(*_args: object, **_kwargs: object) -> bool:
+        events.append("ask")
+        return False
+
+    monkeypatch.setattr("acpterm.acp_agent._console", _RecordingConsole())
+    monkeypatch.setattr("acpterm.hooks.run_permission_hook", yielding_hook)
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fake_confirm)
+    client = AgentClient(
+        silent=False,
+        permission_hooks=[HookDefinition(name="capture", on="permission")],
+        project_root=tmp_path,
+    )
+
+    first = client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="first"),
+        options=[_make_option("allow")],
+    )
+    second = client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="second"),
+        options=[_make_option("allow")],
+    )
+
+    results = await asyncio.gather(first, second)
+
+    assert [result.outcome.outcome for result in results] == [
+        "cancelled",
+        "cancelled",
+    ]
+    assert events == [
+        "print:first",
+        "hook-start:first",
+        "hook-end:first",
+        "ask",
+        "print:second",
+        "hook-start:second",
+        "hook-end:second",
+        "ask",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "write"])
+async def test_fs_rejects_fifo_without_blocking(tmp_path: Path, operation: str) -> None:
+    os.mkfifo(tmp_path / "pipe")
+    client = AgentClient(project_root=tmp_path, silent=True)
+
+    with pytest.raises(RequestError) as info:
+        if operation == "read":
+            await client.read_text_file(session_id="s", path="pipe")
+        else:
+            await client.write_text_file(session_id="s", path="pipe", content="data")
+
+    assert info.value.code == -32602
+    assert _error_data(info.value) == {
+        "path": "pipe",
+        "reason": "Special files are not supported",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "file_type",
+    [stat.S_IFSOCK, stat.S_IFBLK, stat.S_IFCHR],
+    ids=["socket", "block-device", "char-device"],
+)
+@pytest.mark.parametrize("operation", ["read", "write"])
+async def test_fs_rejects_mocked_special_file_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    file_type: int,
+    operation: str,
+) -> None:
+    target = tmp_path / "special"
+    target.write_text("data", encoding="utf-8")
+    resolved_target = target.resolve()
+    real_stat = Path.stat
+
+    def fake_stat(self: Path, *, follow_symlinks: bool = True) -> Any:
+        if self in (target, resolved_target):
+            return SimpleNamespace(st_mode=file_type, st_nlink=1)
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    client = AgentClient(project_root=tmp_path, silent=True)
+
+    with pytest.raises(RequestError) as info:
+        if operation == "read":
+            await client.read_text_file(session_id="s", path="special")
+        else:
+            await client.write_text_file(session_id="s", path="special", content="new")
+
+    assert info.value.code == -32602
+    assert _error_data(info.value) == {
+        "path": "special",
+        "reason": "Special files are not supported",
+    }
+    assert target.read_text(encoding="utf-8") == "data"
+
+
+@pytest.mark.asyncio
+async def test_fs_rejects_hardlinked_write_and_allows_read(
+    tmp_path: Path,
+) -> None:
+    original = tmp_path / "original.txt"
+    original.write_text("original", encoding="utf-8")
+    os.link(original, tmp_path / "link.txt")
+    client = AgentClient(project_root=tmp_path, silent=True)
+
+    with pytest.raises(RequestError) as info:
+        await client.write_text_file(session_id="s", path="link.txt", content="pwned")
+
+    assert info.value.code == -32602
+    assert _error_data(info.value) == {
+        "path": "link.txt",
+        "reason": "Refusing to write to hardlinked file",
+    }
+    assert original.read_text(encoding="utf-8") == "original"
+    assert (tmp_path / "link.txt").read_text(encoding="utf-8") == "original"
+
+    response = await client.read_text_file(session_id="s", path="link.txt")
+
+    assert response.content == "original"
+
+
+@pytest.mark.asyncio
+async def test_agent_start_enable_fs_false_advertises_no_fs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    conn._conn = SimpleNamespace(send_request=AsyncMock(), add_observer=MagicMock())
+    _install_start_harness(monkeypatch, conn)
+    captured: dict[str, Any] = {}
+
+    class _RecordingClient:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr("acpterm.acp_agent.AgentClient", _RecordingClient)
+    agent = ACPAgent(project_root=tmp_path, silent=True, enable_fs=False)
+
+    await agent.start(load_existing=False)
+
+    initialize_call = conn.initialize.await_args
+    assert initialize_call is not None
+    capabilities = initialize_call.kwargs["client_capabilities"]
+    assert capabilities.fs.read_text_file is False
+    assert capabilities.fs.write_text_file is False
+    assert captured["enable_fs"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "write"])
+@pytest.mark.parametrize("read_only", [False, True], ids=["writable", "read-only"])
+async def test_client_enable_fs_false_raises_method_not_found(
+    tmp_path: Path, operation: str, read_only: bool
+) -> None:
+    client = AgentClient(
+        project_root=tmp_path,
+        silent=True,
+        enable_fs=False,
+        read_only=read_only,
+    )
+
+    with pytest.raises(RequestError) as info:
+        if operation == "read":
+            await client.read_text_file(session_id="s", path="missing.txt", limit=-1)
+        else:
+            await client.write_text_file(session_id="s", path="file.txt", content="x")
+
+    assert info.value.code == -32601

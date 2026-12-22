@@ -65,6 +65,7 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 | `--approve-reads` | Auto-approve read/search permission requests without prompting |
 | `--deny-all` | Deny all permission requests without prompting |
 | `--read-only` | Run the agent in read-only mode (disables file modifications); cannot be combined with permission mode flags |
+| `--no-fs` | Disable client filesystem capabilities (`fs/read_text_file` and `fs/write_text_file`) |
 
 Pass `--add-dir` repeatedly to expose directories outside `--cwd` without changing
 the session working directory. Reads are allowed from every added root, while
@@ -222,6 +223,16 @@ agent = ACPAgent(
     agent_binary="copilot",
     auto_approve=True,
     enable_elicitation=False,
+)
+```
+
+Client filesystem capabilities are enabled by default. Pass `--no-fs` on the CLI or `enable_fs=False` to `ACPAgent` to advertise `read_text_file=False` and `write_text_file=False` during `initialize` and reject any `fs/*` request with `method_not_found` (`-32601`):
+
+```python
+agent = ACPAgent(
+    project_root=Path("."),
+    agent_binary="copilot",
+    enable_fs=False,
 )
 ```
 

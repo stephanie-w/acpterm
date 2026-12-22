@@ -244,6 +244,13 @@ def callback(
             help="Run agent in read-only mode (disables file modifications)",
         ),
     ] = False,
+    no_fs: Annotated[
+        bool,
+        typer.Option(
+            "--no-fs",
+            help="Disable client filesystem capabilities (fs/read_text_file and fs/write_text_file)",
+        ),
+    ] = False,
     model: Annotated[
         str | None,
         typer.Option(
@@ -315,6 +322,7 @@ def callback(
     ctx.obj["permission_mode"] = cli_permission_mode
     ctx.obj["verbose"] = verbose
     ctx.obj["read_only"] = read_only
+    ctx.obj["no_fs"] = no_fs
     ctx.obj["model"] = model
     ctx.obj["mode"] = mode
 
@@ -360,6 +368,7 @@ async def _run_prompt(
     project_root: Path | None = None,
     additional_directories: list[Path] | None = None,
     config_overrides: dict[str, str] | None = None,
+    enable_fs: bool = True,
 ) -> None:
     from .config import Config
     from .hooks import HookDefinition, HookEvent, run_hooks
@@ -404,6 +413,7 @@ async def _run_prompt(
         permission_hooks=permission_hooks,
         additional_directories=additional_directories,
         tool_call_hooks=tool_call_hooks,
+        enable_fs=enable_fs,
     )
     try:
         try:
@@ -490,7 +500,10 @@ async def _run_prompt(
 
 
 async def _fetch_and_cache_agent_info(
-    agent_binary: str, verbose: bool = False, cwd: Path | None = None
+    agent_binary: str,
+    verbose: bool = False,
+    cwd: Path | None = None,
+    enable_fs: bool = True,
 ) -> None:
     import json
 
@@ -516,8 +529,8 @@ async def _fetch_and_cache_agent_info(
 
     capabilities = acp_schema.ClientCapabilities(
         fs=acp_schema.FileSystemCapabilities(
-            read_text_file=True,
-            write_text_file=True,
+            read_text_file=enable_fs,
+            write_text_file=enable_fs,
         ),
         elicitation=acp_schema.ElicitationCapabilities(
             form=acp_schema.ElicitationFormCapabilities(),
@@ -540,7 +553,9 @@ async def _fetch_and_cache_agent_info(
         cmd[0], *cmd[1:], env=dict(os.environ), cwd=cwd_str
     )
     reader, writer, _process = await transport_ctx.__aenter__()  # type: ignore[func-returns-value]
-    conn = ClientSideConnection(CachingClient(silent=True), writer, reader)
+    conn = ClientSideConnection(
+        CachingClient(silent=True, enable_fs=enable_fs), writer, reader
+    )
     try:
         init_resp = await conn.initialize(
             protocol_version=1, client_capabilities=capabilities
@@ -574,6 +589,7 @@ def _refresh_cache_if_stale(ctx: typer.Context, agent_binary: str) -> None:
                 agent_binary,
                 verbose=ctx.obj.get("verbose", False),
                 cwd=ctx.obj["cwd"],
+                enable_fs=not ctx.obj.get("no_fs", False),
             )
         )
     except (ValueError, FileNotFoundError) as e:
@@ -1404,6 +1420,7 @@ def prompt(
             project_root=ctx.obj["cwd"],
             additional_directories=ctx.obj.get("additional_directories"),
             config_overrides=config_overrides,
+            enable_fs=not ctx.obj.get("no_fs", False),
         )
     )
 
