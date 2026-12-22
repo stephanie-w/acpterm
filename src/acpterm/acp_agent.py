@@ -31,6 +31,7 @@ from .output import (
     emit_json_message,
     flush_output,
     format_stop_reason,
+    format_suppressed_read,
     render_session_event,
     reset_state,
     SessionResponse,
@@ -42,6 +43,7 @@ from .session_events import (
     CompactionUpdateEvent,
     ConfigOptionsEvent,
     CurrentModeEvent,
+    is_read_like_tool,
     ModelConfigEvent,
     normalize_session_update,
     SessionEvent,
@@ -405,6 +407,161 @@ def _extract_usage_tokens(
 def _json_stream_observer(event: StreamEvent) -> None:
     """Emit each raw wire-level JSON-RPC message as a compact NDJSON line."""
     emit_json_message(event.message)
+
+
+def _redact_tool_content_item(item: object) -> object:
+    """Return a copied tool content item with read payloads masked."""
+    if not isinstance(item, Mapping):
+        return item
+    item_type = item.get("type")
+    if item_type == "text":
+        text = item.get("text")
+        if isinstance(text, str) and text:
+            copied = dict(item)
+            copied["text"] = format_suppressed_read(text)
+            return copied
+        return item
+    if item_type != "content":
+        return item
+    block = item.get("content")
+    if not isinstance(block, Mapping):
+        return item
+    block_type = block.get("type")
+    if block_type == "text":
+        text = block.get("text")
+        if isinstance(text, str) and text:
+            copied_block = dict(block)
+            copied_block["text"] = format_suppressed_read(text)
+            copied_item = dict(item)
+            copied_item["content"] = copied_block
+            return copied_item
+        return item
+    if block_type != "resource":
+        return item
+    resource = block.get("resource")
+    if not isinstance(resource, Mapping):
+        return item
+    text = resource.get("text")
+    if not isinstance(text, str) or not text:
+        return item
+    copied_resource = dict(resource)
+    copied_resource["text"] = format_suppressed_read(text)
+    copied_block = dict(block)
+    copied_block["resource"] = copied_resource
+    copied_item = dict(item)
+    copied_item["content"] = copied_block
+    return copied_item
+
+
+def _redact_tool_raw_output(raw_output: object) -> object:
+    """Mask non-empty string or structured read output with a compact summary."""
+    if isinstance(raw_output, str):
+        return format_suppressed_read(raw_output) if raw_output else raw_output
+    if isinstance(raw_output, dict | list):
+        if not raw_output:
+            return raw_output
+        try:
+            serialized = json.dumps(
+                raw_output, separators=(",", ":"), ensure_ascii=False
+            )
+        except (TypeError, ValueError):
+            return raw_output
+        return format_suppressed_read(serialized)
+    return raw_output
+
+
+class _SuppressingJsonStreamObserver:
+    """Emit NDJSON with read-like payloads redacted without mutating live traffic."""
+
+    def __init__(self) -> None:
+        self._pending_read_request_ids: set[int | str] = set()
+        self._tool_calls: dict[str, tuple[str | None, str | None]] = {}
+
+    def __call__(self, event: StreamEvent) -> None:
+        if event.direction == StreamDirection.INCOMING:
+            emit_json_message(self._handle_incoming(event.message))
+            return
+        if event.direction == StreamDirection.OUTGOING:
+            emit_json_message(self._handle_outgoing(event.message))
+            return
+        emit_json_message(event.message)
+
+    def _handle_incoming(self, message: dict[str, Any]) -> dict[str, Any]:
+        method = message.get("method")
+        if method == "fs/read_text_file":
+            request_id = message.get("id")
+            if isinstance(request_id, int | str) and not isinstance(request_id, bool):
+                self._pending_read_request_ids.add(request_id)
+            return message
+        if method == "session/update":
+            redacted = self._redact_session_update(message)
+            if redacted is not None:
+                return redacted
+        return message
+
+    def _redact_session_update(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        params = message.get("params")
+        if not isinstance(params, Mapping):
+            return None
+        update = params.get("update")
+        if not isinstance(update, Mapping):
+            return None
+        session_update = update.get("sessionUpdate")
+        if session_update not in ("tool_call", "tool_call_update"):
+            return None
+        raw_kind = update.get("kind")
+        kind = raw_kind if isinstance(raw_kind, str) else None
+        raw_title = update.get("title")
+        title = raw_title if isinstance(raw_title, str) else None
+        tool_call_id = update.get("toolCallId")
+        stored_kind: str | None = None
+        stored_title: str | None = None
+        if isinstance(tool_call_id, str):
+            stored_kind, stored_title = self._tool_calls.get(tool_call_id, (None, None))
+        if session_update == "tool_call_update":
+            effective_kind = kind if kind is not None else stored_kind
+            effective_title = title if title is not None else stored_title
+        else:
+            effective_kind = kind
+            effective_title = title
+        if isinstance(tool_call_id, str):
+            self._tool_calls[tool_call_id] = (effective_kind, effective_title)
+        if not is_read_like_tool(effective_kind, effective_title):
+            return None
+        copied_update = dict(update)
+        content = update.get("content")
+        if isinstance(content, list):
+            copied_update["content"] = [
+                _redact_tool_content_item(item) for item in content
+            ]
+        if "rawOutput" in update:
+            copied_update["rawOutput"] = _redact_tool_raw_output(update["rawOutput"])
+        copied_params = dict(params)
+        copied_params["update"] = copied_update
+        copied_message = dict(message)
+        copied_message["params"] = copied_params
+        return copied_message
+
+    def _handle_outgoing(self, message: dict[str, Any]) -> dict[str, Any]:
+        if "method" in message:
+            return message
+        response_id = message.get("id")
+        if not isinstance(response_id, int | str) or isinstance(response_id, bool):
+            return message
+        if response_id not in self._pending_read_request_ids:
+            return message
+        self._pending_read_request_ids.discard(response_id)
+        result = message.get("result")
+        if not isinstance(result, dict):
+            return message
+        content = result.get("content")
+        if not isinstance(content, str) or not content:
+            return message
+        copied_result = dict(result)
+        copied_result["content"] = format_suppressed_read(content)
+        copied_message = dict(message)
+        copied_message["result"] = copied_result
+        return copied_message
 
 
 def _verbose_stream_observer(
@@ -1458,7 +1615,12 @@ class ACPAgent:
         self._conn = ClientSideConnection(client, writer, reader)
 
         if self._output_format == "json" and not self._silent:
-            self._conn._conn.add_observer(_json_stream_observer)
+            observer = (
+                _SuppressingJsonStreamObserver()
+                if self._suppress_reads
+                else _json_stream_observer
+            )
+            self._conn._conn.add_observer(observer)
 
         if self._verbose and not (self._output_format == "json" and self._json_strict):
             verbose_console = (

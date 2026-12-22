@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from io import StringIO
 import json
 import logging
@@ -15,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 import warnings
 
 from acp import schema as acp_schema
+from acp.client.connection import ClientSideConnection as _RealClientSideConnection
 from acp.connection import StreamDirection, StreamEvent
 from acp.exceptions import RequestError
 import pytest
@@ -42,6 +44,7 @@ from acpterm.acp_agent import (
     _supports_load_session,
     _supports_resume,
     _supports_session_title,
+    _SuppressingJsonStreamObserver,
     _verbose_stream_observer,
     ACPAgent,
     AgentClient,
@@ -2387,6 +2390,833 @@ async def test_json_mode_registers_wire_stream_observer_and_emits_ndjson(
         '{"jsonrpc":"2.0","id":0,"result":{}}\n'
     )
     assert err.getvalue() == ""
+
+
+def _parse_ndjson(stream: StringIO) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in stream.getvalue().splitlines()]
+
+
+def _session_update_message(update: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-1",
+            "update": update,
+            "_meta": {"params": "meta"},
+        },
+    }
+
+
+class _QueueTransport:
+    def __init__(self) -> None:
+        self.incoming: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self.sent: list[dict[str, Any]] = []
+
+    async def send(self, message: dict[str, Any]) -> None:
+        self.sent.append(copy.deepcopy(message))
+
+    async def receive(self) -> dict[str, Any] | None:
+        return await self.incoming.get()
+
+    async def close(self) -> None:
+        await self.incoming.put(None)
+
+
+def test_suppress_reads_json_read_text_file_response_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    request = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "fs/read_text_file",
+        "params": {"sessionId": "sess-1", "path": "notes.txt"},
+    }
+    response = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {"content": "alpha\nbeta", "_meta": {"source": "fs"}},
+    }
+    original_request = copy.deepcopy(request)
+    original_response = copy.deepcopy(response)
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=request))
+    observer(StreamEvent(direction=StreamDirection.OUTGOING, message=response))
+
+    messages = _parse_ndjson(out)
+    assert messages == [
+        original_request,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {
+                "content": "[read output suppressed: 2 lines, 10 B]",
+                "_meta": {"source": "fs"},
+            },
+        },
+    ]
+    assert "alpha" not in out.getvalue()
+    assert response == original_response
+
+
+@pytest.mark.parametrize(
+    ("request_id", "redacted"),
+    [
+        pytest.param(7, True, id="int"),
+        pytest.param("req-7", True, id="str"),
+        pytest.param(True, False, id="bool"),
+        pytest.param(1.5, False, id="float"),
+        pytest.param(None, False, id="null"),
+    ],
+)
+def test_suppress_reads_json_read_text_file_validates_ids(
+    monkeypatch: pytest.MonkeyPatch, request_id: object, redacted: bool
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    request = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "method": "fs/read_text_file",
+        "params": {"sessionId": "sess-1", "path": "notes.txt"},
+    }
+    response = {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": {"content": "body"},
+    }
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=request))
+    observer(StreamEvent(direction=StreamDirection.OUTGOING, message=response))
+
+    messages = _parse_ndjson(out)
+    assert messages[0] == request
+    expected_content = "[read output suppressed: 1 line, 4 B]" if redacted else "body"
+    assert messages[1]["result"]["content"] == expected_content
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        pytest.param({"content": ""}, id="empty-content"),
+        pytest.param({"content": None}, id="null-content"),
+        pytest.param({"content": 42}, id="non-string-content"),
+        pytest.param({}, id="missing-content"),
+        pytest.param("not-a-dict", id="non-dict-result"),
+    ],
+)
+def test_suppress_reads_json_read_text_file_edge_results_unchanged(
+    monkeypatch: pytest.MonkeyPatch, result: object
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "fs/read_text_file",
+        "params": {"sessionId": "sess-1", "path": "notes.txt"},
+    }
+    response = {"jsonrpc": "2.0", "id": 1, "result": result}
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=request))
+    observer(StreamEvent(direction=StreamDirection.OUTGOING, message=response))
+
+    assert _parse_ndjson(out)[1] == response
+
+
+def test_suppress_reads_json_read_text_file_error_clears_pending_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    request = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "fs/read_text_file",
+        "params": {"sessionId": "sess-1", "path": "missing.txt"},
+    }
+    error_response = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "error": {"code": -32002, "message": "not found"},
+    }
+    later_response = {
+        "jsonrpc": "2.0",
+        "id": 9,
+        "result": {"content": "later body"},
+    }
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=request))
+    observer(StreamEvent(direction=StreamDirection.OUTGOING, message=error_response))
+    observer(StreamEvent(direction=StreamDirection.OUTGOING, message=later_response))
+
+    assert _parse_ndjson(out) == [request, error_response, later_response]
+
+
+def test_suppress_reads_json_tool_call_redacts_start_payloads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    message = _session_update_message(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-1",
+            "title": "Read notes.txt",
+            "kind": "read",
+            "status": "in_progress",
+            "content": [
+                {
+                    "type": "content",
+                    "content": {
+                        "type": "text",
+                        "text": "line1\nline2",
+                        "_meta": {"block": "text"},
+                    },
+                    "_meta": {"item": "text"},
+                },
+                {
+                    "type": "content",
+                    "content": {
+                        "type": "resource",
+                        "resource": {
+                            "uri": "file:///notes.txt",
+                            "text": "resource body",
+                            "mimeType": "text/plain",
+                        },
+                        "annotations": {"audience": ["assistant"]},
+                    },
+                    "_meta": {"item": "resource"},
+                },
+                {"type": "diff", "path": "notes.txt", "newText": "updated body"},
+            ],
+            "rawOutput": "raw output",
+            "locations": [{"path": "notes.txt"}],
+            "_meta": {"update": "meta"},
+        }
+    )
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=message))
+
+    emitted = _parse_ndjson(out)[0]
+    update = emitted["params"]["update"]
+    assert emitted["jsonrpc"] == "2.0"
+    assert emitted["method"] == "session/update"
+    assert emitted["params"]["sessionId"] == "sess-1"
+    assert emitted["params"]["_meta"] == {"params": "meta"}
+    assert update["sessionUpdate"] == "tool_call"
+    assert update["toolCallId"] == "tc-1"
+    assert update["title"] == "Read notes.txt"
+    assert update["kind"] == "read"
+    assert update["status"] == "in_progress"
+    assert update["locations"] == [{"path": "notes.txt"}]
+    assert update["_meta"] == {"update": "meta"}
+    assert update["rawOutput"] == "[read output suppressed: 1 line, 10 B]"
+    assert update["content"][0] == {
+        "type": "content",
+        "content": {
+            "type": "text",
+            "text": "[read output suppressed: 2 lines, 11 B]",
+            "_meta": {"block": "text"},
+        },
+        "_meta": {"item": "text"},
+    }
+    assert update["content"][1] == {
+        "type": "content",
+        "content": {
+            "type": "resource",
+            "resource": {
+                "uri": "file:///notes.txt",
+                "text": "[read output suppressed: 1 line, 13 B]",
+                "mimeType": "text/plain",
+            },
+            "annotations": {"audience": ["assistant"]},
+        },
+        "_meta": {"item": "resource"},
+    }
+    assert update["content"][2] == {
+        "type": "diff",
+        "path": "notes.txt",
+        "newText": "updated body",
+    }
+    assert "line1" not in out.getvalue()
+    assert "resource body" not in out.getvalue()
+    assert "raw output" not in out.getvalue()
+
+
+def test_suppress_reads_json_tool_call_update_inherits_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    start = _session_update_message(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-2",
+            "title": "Read big.py",
+            "kind": "read",
+            "status": "in_progress",
+        }
+    )
+    update_message = _session_update_message(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-2",
+            "status": "completed",
+            "content": [
+                {
+                    "type": "content",
+                    "content": {"type": "text", "text": "secret file contents"},
+                }
+            ],
+            "rawOutput": {"text": "raw"},
+        }
+    )
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=start))
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=update_message))
+
+    emitted = _parse_ndjson(out)
+    assert emitted[0] == start
+    update = emitted[1]["params"]["update"]
+    assert update["toolCallId"] == "tc-2"
+    assert update["status"] == "completed"
+    assert update["content"][0]["content"]["text"] == (
+        "[read output suppressed: 1 line, 20 B]"
+    )
+    assert update["rawOutput"] == "[read output suppressed: 1 line, 14 B]"
+
+
+def test_suppress_reads_json_tool_call_update_explicit_non_read_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    start = _session_update_message(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-3",
+            "title": "Read big.py",
+            "kind": "read",
+        }
+    )
+    update_message = _session_update_message(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-3",
+            "title": "Run shell",
+            "kind": "execute",
+            "status": "completed",
+            "content": [
+                {
+                    "type": "content",
+                    "content": {"type": "text", "text": "command out"},
+                }
+            ],
+            "rawOutput": "raw command output",
+        }
+    )
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=start))
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=update_message))
+
+    assert _parse_ndjson(out) == [start, update_message]
+
+
+def test_suppress_reads_json_tool_call_title_heuristic_for_other_kind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    message = _session_update_message(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-4",
+            "title": "Read src/app.py",
+            "kind": "other",
+            "content": [
+                {
+                    "type": "content",
+                    "content": {"type": "text", "text": "secret"},
+                }
+            ],
+        }
+    )
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=message))
+
+    update = _parse_ndjson(out)[0]["params"]["update"]
+    assert update["content"][0]["content"]["text"] == (
+        "[read output suppressed: 1 line, 6 B]"
+    )
+
+
+def test_suppress_reads_json_tool_call_direct_text_content_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    message = _session_update_message(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-5",
+            "kind": "read",
+            "title": "Read",
+            "content": [
+                {"type": "text", "text": "direct body"},
+                {"type": "text", "text": ""},
+                {"type": "text", "text": 42},
+            ],
+        }
+    )
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=message))
+
+    content = _parse_ndjson(out)[0]["params"]["update"]["content"]
+    assert content[0]["text"] == "[read output suppressed: 1 line, 11 B]"
+    assert content[1]["text"] == ""
+    assert content[2]["text"] == 42
+
+
+@pytest.mark.parametrize(
+    ("raw_output", "expected"),
+    [
+        pytest.param("raw output", "[read output suppressed: 1 line, 10 B]", id="str"),
+        pytest.param("héllo", "[read output suppressed: 1 line, 6 B]", id="unicode"),
+        pytest.param(
+            {"text": "raw"},
+            "[read output suppressed: 1 line, 14 B]",
+            id="dict",
+        ),
+        pytest.param(["a", "b"], "[read output suppressed: 1 line, 9 B]", id="list"),
+    ],
+)
+def test_suppress_reads_json_tool_call_redacts_raw_output_variants(
+    monkeypatch: pytest.MonkeyPatch, raw_output: object, expected: str
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    message = _session_update_message(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-6",
+            "kind": "read",
+            "title": "Read",
+            "rawOutput": raw_output,
+        }
+    )
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=message))
+
+    assert _parse_ndjson(out)[0]["params"]["update"]["rawOutput"] == expected
+
+
+@pytest.mark.parametrize(
+    "raw_output",
+    [None, "", {}, [], 0, 1.5, True, False],
+    ids=[
+        "none",
+        "empty-str",
+        "empty-dict",
+        "empty-list",
+        "int",
+        "float",
+        "true",
+        "false",
+    ],
+)
+def test_suppress_reads_json_tool_call_leaves_empty_and_scalar_raw_output(
+    monkeypatch: pytest.MonkeyPatch, raw_output: object
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    message = _session_update_message(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-7",
+            "kind": "read",
+            "title": "Read",
+            "rawOutput": raw_output,
+        }
+    )
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=message))
+
+    assert _parse_ndjson(out) == [message]
+
+
+@pytest.mark.parametrize(
+    ("kind", "title"),
+    [
+        ("execute", "Run shell"),
+        ("execute", "Read notes.txt"),
+        ("edit", "Edit notes.txt"),
+        ("search", "Search files"),
+        (None, "Run tests"),
+        ("other", "List directory"),
+    ],
+)
+def test_suppress_reads_json_tool_call_non_read_unchanged(
+    monkeypatch: pytest.MonkeyPatch, kind: str | None, title: str
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    message = _session_update_message(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-8",
+            "title": title,
+            "kind": kind,
+            "status": "in_progress",
+            "content": [
+                {
+                    "type": "content",
+                    "content": {"type": "text", "text": "secret output"},
+                }
+            ],
+            "rawOutput": {"text": "secret"},
+        }
+    )
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=message))
+
+    assert _parse_ndjson(out) == [message]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        pytest.param(
+            {"jsonrpc": "2.0", "method": "session/update", "params": None},
+            id="non-dict-params",
+        ),
+        pytest.param(
+            {"jsonrpc": "2.0", "method": "session/update", "params": {"update": []}},
+            id="non-dict-update",
+        ),
+        pytest.param(
+            _session_update_message(
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-9",
+                    "title": "Read",
+                    "kind": "read",
+                    "content": "not-a-list",
+                }
+            ),
+            id="non-list-content",
+        ),
+        pytest.param(
+            _session_update_message(
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-9",
+                    "title": "Read",
+                    "kind": "read",
+                    "content": [
+                        None,
+                        "raw",
+                        {"type": "content", "content": "bad"},
+                        {
+                            "type": "content",
+                            "content": {"type": "resource", "resource": "bad"},
+                        },
+                    ],
+                }
+            ),
+            id="malformed-content-items",
+        ),
+    ],
+)
+def test_suppress_reads_json_tool_call_malformed_messages_unchanged(
+    monkeypatch: pytest.MonkeyPatch, message: dict[str, Any]
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=message))
+
+    assert _parse_ndjson(out) == [message]
+
+
+def test_suppress_reads_json_redacted_messages_match_acp_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "fs/read_text_file",
+        "params": {"sessionId": "sess-1", "path": "notes.txt"},
+    }
+    response = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {"content": "alpha\nbeta", "_meta": {"source": "fs"}},
+    }
+    start = _session_update_message(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-schema",
+            "title": "Read notes.txt",
+            "kind": "read",
+            "status": "in_progress",
+            "content": [
+                {
+                    "type": "content",
+                    "content": {"type": "text", "text": "line1\nline2"},
+                    "_meta": {"item": "text"},
+                },
+                {
+                    "type": "content",
+                    "content": {
+                        "type": "resource",
+                        "resource": {
+                            "uri": "file:///notes.txt",
+                            "text": "resource body",
+                            "mimeType": "text/plain",
+                        },
+                    },
+                    "_meta": {"item": "resource"},
+                },
+            ],
+            "rawOutput": "raw output",
+            "locations": [{"path": "notes.txt"}],
+            "_meta": {"update": "meta"},
+        }
+    )
+    update_message = _session_update_message(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-schema",
+            "status": "completed",
+            "rawOutput": {"text": "raw"},
+        }
+    )
+
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=request))
+    observer(StreamEvent(direction=StreamDirection.OUTGOING, message=response))
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=start))
+    observer(StreamEvent(direction=StreamDirection.INCOMING, message=update_message))
+
+    lines = out.getvalue().splitlines()
+    assert len(lines) == 4
+    parsed = [json.loads(line) for line in lines]
+    validated_response = acp_schema.ReadTextFileResponse.model_validate(
+        parsed[1]["result"]
+    )
+    assert validated_response.content == "[read output suppressed: 2 lines, 10 B]"
+    for message in parsed[2:]:
+        notification = acp_schema.SessionNotification.model_validate(message["params"])
+        assert notification.session_id == "sess-1"
+
+
+def test_suppress_reads_json_observer_never_mutates_event_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    observer = _SuppressingJsonStreamObserver()
+    sibling_seen: list[dict[str, Any]] = []
+    checked: list[tuple[StreamEvent, dict[str, Any]]] = []
+
+    def dispatch(direction: StreamDirection, message: dict[str, Any]) -> None:
+        event = StreamEvent(direction=direction, message=message)
+        snapshot = copy.deepcopy(message)
+        observer(event)
+        sibling_seen.append(event.message)
+        checked.append((event, snapshot))
+
+    dispatch(
+        StreamDirection.INCOMING,
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "fs/read_text_file",
+            "params": {"sessionId": "sess-1", "path": "notes.txt"},
+        },
+    )
+    dispatch(
+        StreamDirection.OUTGOING,
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "result": {"content": "secret\nbody"},
+        },
+    )
+    dispatch(
+        StreamDirection.INCOMING,
+        _session_update_message(
+            {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-10",
+                "kind": "read",
+                "title": "Read notes.txt",
+                "content": [
+                    {
+                        "type": "content",
+                        "content": {"type": "text", "text": "secret tool body"},
+                    }
+                ],
+                "rawOutput": {"text": "secret raw"},
+            }
+        ),
+    )
+
+    for event, snapshot in checked:
+        assert event.message == snapshot
+    assert "secret" in json.dumps(sibling_seen[1])
+    assert "secret" in json.dumps(sibling_seen[2])
+    assert out.getvalue().count("[read output suppressed:") == 3
+    assert "secret" not in out.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_suppress_reads_json_unmasked_live_read_text_file_rpc_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = "alpha\nbeta"
+    (tmp_path / "notes.txt").write_text(content)
+    transport = _QueueTransport()
+    live_connections: list[_RealClientSideConnection] = []
+    response_seen = asyncio.Event()
+
+    def sibling_observer(event: StreamEvent) -> None:
+        if event.direction == StreamDirection.OUTGOING and "result" in event.message:
+            response_seen.set()
+
+    def fake_connection(client: Any, *_args: Any, **_kwargs: Any) -> Any:
+        real = _RealClientSideConnection(client, transport)
+        live_connections.append(real)
+        return SimpleNamespace(
+            initialize=AsyncMock(return_value=_init_response()),
+            new_session=AsyncMock(return_value=_session_response("fresh")),
+            close=AsyncMock(),
+            _conn=real._conn,
+        )
+
+    monkeypatch.setattr(
+        "acpterm.acp_agent.spawn_stdio_transport",
+        lambda *_a, **_k: _FakeTransport(),
+    )
+    monkeypatch.setattr("acpterm.acp_agent.ClientSideConnection", fake_connection)
+    monkeypatch.setattr(
+        "acpterm.acp_agent.resolve_agent_spawn",
+        lambda _name: (["fake-agent"], {"FAKE": "1"}),
+    )
+    monkeypatch.setattr("acpterm.agent_cache.store", lambda *_a, **_k: None)
+    monkeypatch.setattr("acpterm.config.Config.load", lambda: _NoConfig())
+    out, _err = _capture_agent_consoles(monkeypatch)
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=False,
+        output_format="json",
+        suppress_reads=True,
+        stream_observer=sibling_observer,
+    )
+    try:
+        await agent.start(load_existing=False)
+        transport.incoming.put_nowait(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "fs/read_text_file",
+                "params": {"sessionId": "sess-1", "path": "notes.txt"},
+            }
+        )
+        await asyncio.wait_for(response_seen.wait(), timeout=2.0)
+    finally:
+        await agent.stop()
+        for real in live_connections:
+            await real.close()
+
+    assert transport.sent == [
+        {"jsonrpc": "2.0", "id": 3, "result": {"content": content}}
+    ]
+    messages = _parse_ndjson(out)
+    assert messages[1] == {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {"content": "[read output suppressed: 2 lines, 10 B]"},
+    }
+    assert "alpha" not in out.getvalue()
+
+
+def test_json_stream_observer_default_emits_read_messages_verbatim(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    request = {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "fs/read_text_file",
+        "params": {"sessionId": "sess-1", "path": "notes.txt"},
+    }
+    response = {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "result": {"content": "secret\nbody"},
+    }
+    tool_update = _session_update_message(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-11",
+            "kind": "read",
+            "title": "Read notes.txt",
+            "content": [
+                {
+                    "type": "content",
+                    "content": {"type": "text", "text": "secret body"},
+                }
+            ],
+            "rawOutput": "secret raw",
+        }
+    )
+
+    _json_stream_observer(
+        StreamEvent(direction=StreamDirection.INCOMING, message=request)
+    )
+    _json_stream_observer(
+        StreamEvent(direction=StreamDirection.OUTGOING, message=response)
+    )
+    _json_stream_observer(
+        StreamEvent(direction=StreamDirection.INCOMING, message=tool_update)
+    )
+
+    assert _parse_ndjson(out) == [request, response, tool_update]
+    assert "secret" in out.getvalue()
+    assert "[read output suppressed:" not in out.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suppress_reads", [False, True], ids=["default", "enabled"])
+async def test_json_mode_selects_observer_by_suppress_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suppress_reads: bool
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    _capture_agent_consoles(monkeypatch)
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=False,
+        output_format="json",
+        suppress_reads=suppress_reads,
+    )
+    try:
+        await agent.start(load_existing=False)
+        assert conn._conn.add_observer.call_count == 1
+        observer = conn._conn.add_observer.call_args.args[0]
+    finally:
+        await agent.stop()
+
+    if suppress_reads:
+        assert isinstance(observer, _SuppressingJsonStreamObserver)
+    else:
+        assert observer is _json_stream_observer
 
 
 @pytest.mark.asyncio
