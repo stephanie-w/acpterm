@@ -51,6 +51,7 @@ __all__ = [
     "flush_output",
     "format_session_update",
     "format_stop_reason",
+    "format_suppressed_read",
     "render_session_event",
     "reset_state",
     "set_output_format",
@@ -226,6 +227,18 @@ def _format_content_stats(stats: ContentStats) -> str:
     )
 
 
+def format_suppressed_read(value: str | ContentStats) -> str:
+    """Format the compact placeholder used for suppressed read-like output."""
+    if isinstance(value, ContentStats):
+        stats = value
+    else:
+        stats = ContentStats(
+            line_count=len(value.splitlines()),
+            byte_size=len(value.encode("utf-8", errors="surrogatepass")),
+        )
+    return f"[read output suppressed: {_format_content_stats(stats)}]"
+
+
 def render_session_event(event: SessionEvent) -> None:
     """Render a normalized session event to the terminal."""
     if _state.output_format == "quiet":
@@ -340,16 +353,12 @@ def render_session_event(event: SessionEvent) -> None:
                 if _state.suppress_reads and is_read_like_tool(
                     effective_kind, effective_title
                 ):
-                    stats = event.content_stats or ContentStats(
-                        line_count=len(event.content_text.splitlines()),
-                        byte_size=len(
-                            event.content_text.encode("utf-8", errors="surrogatepass")
-                        ),
+                    summary = (
+                        format_suppressed_read(event.content_stats)
+                        if event.content_stats is not None
+                        else format_suppressed_read(event.content_text)
                     )
-                    _console.print(
-                        f"  [read output suppressed: {_format_content_stats(stats)}]",
-                        markup=False,
-                    )
+                    _console.print(f"  {summary}", markup=False)
                 else:
                     indented = "\n".join(
                         f"  {line}" for line in event.content_text.splitlines()

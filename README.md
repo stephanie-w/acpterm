@@ -68,7 +68,7 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 | `--no-fs` | Disable client filesystem capabilities (`fs/read_text_file` and `fs/write_text_file`) |
 | `--format <text\|quiet\|json>` | Output format for `prompt` and management list/show commands (`sessions list`, `sessions show`, `models list`, `modes list`, `options list`, `commands list`) (default: `text`; falls back to `format` in config) |
 | `--json-strict` | Suppress non-error informational stderr output in `json` mode (requires effective format `json`; exits with code `2` otherwise) |
-| `--suppress-reads / --no-suppress-reads` | Suppress file contents from read-like tool output in `text` mode, rendering a compact line-count and size summary instead (overrides `suppress_reads` in config) |
+| `--suppress-reads / --no-suppress-reads` | Suppress file contents from read-like tool output in `text` mode and read-like tool-call/`fs/read_text_file` payloads in `json` NDJSON logs, rendering a compact line-count and size summary instead (overrides `suppress_reads` in config) |
 
 Pass `--add-dir` repeatedly to expose directories outside `--cwd` without changing
 the session working directory. Reads are allowed from every added root, while
@@ -149,6 +149,12 @@ title/path visible. `--suppress-reads` enables suppression for a single run,
 and `--no-suppress-reads` overrides a configured `true`. The flag is accepted
 with any `--format`; `quiet` mode already omits tool output.
 
+In `json` mode, `--suppress-reads` is an opt-in redaction exception to the raw
+wire-level NDJSON stream. It keeps valid JSON-RPC message shapes while replacing
+raw file contents in `fs/read_text_file` responses and read-like
+`session/update` tool-call payloads with the same compact summary placeholder.
+Live ACP traffic returned to the agent remains unmasked.
+
 In `quiet` mode, `acpterm prompt` writes only the assistant's raw final text to
 stdout, without Rich Markdown rendering, thinking/tool/mode/model chrome, or
 `[done]` status lines. Token, context, and cost usage summaries and single-line
@@ -162,7 +168,10 @@ acpterm --format quiet -y prompt -E "Reply with only the word ok" 1>out.txt 2>er
 In `json` mode, `acpterm prompt` writes every raw wire-level ACP JSON-RPC
 message exchanged during the run as NDJSON (one compact JSON object per line)
 to stdout, with no wrapper envelope, Rich rendering, or ANSI escape sequences.
-Set it as the default with `"format": "json"` in `~/.acpterm/config.json`:
+The opt-in `--suppress-reads` flag is the only exception: it redacts read-like
+payloads in the emitted NDJSON while preserving valid ACP JSON-RPC message
+shapes and leaving live RPC traffic unmasked. Set `json` as the default with
+`"format": "json"` in `~/.acpterm/config.json`:
 
 ```json
 {
@@ -368,12 +377,13 @@ agent = ACPAgent(
 )
 ```
 
-Pass `suppress_reads=True` to `ACPAgent` to mask read-like tool output in `text` mode for library callers without changing user config:
+Pass `suppress_reads=True` to `ACPAgent` to mask read-like tool output in `text` mode or redact read payloads in `json` NDJSON logs for library callers without changing user config. In `json` mode, redaction applies only to the emitted NDJSON; live RPC responses returned to the agent stay unmasked:
 
 ```python
 agent = ACPAgent(
     project_root=Path("."),
     agent_binary="copilot",
+    output_format="json",
     suppress_reads=True,
 )
 ```

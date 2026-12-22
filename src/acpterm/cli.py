@@ -349,7 +349,7 @@ def callback(
         bool | None,
         typer.Option(
             "--suppress-reads/--no-suppress-reads",
-            help="Suppress read-like tool output contents in text mode",
+            help="Suppress read-like tool output and fs/read_text_file payloads in text and json modes",
         ),
     ] = None,
 ) -> None:
