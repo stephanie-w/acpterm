@@ -28,6 +28,7 @@ from acpterm.acp_agent import (
     _has_model_config_option,
     _is_method_not_found,
     _is_read_only_safe_request,
+    _json_stream_observer,
     _MAX_CACHED_TOOL_CALLS,
     _permission_path,
     _READ_ONLY_SAFE_KINDS,
@@ -2188,7 +2189,7 @@ class _FakeConnection:
         self.list_sessions = AsyncMock()
         self.set_session_title = AsyncMock()
         self.close = AsyncMock()
-        self._conn = SimpleNamespace(send_request=AsyncMock())
+        self._conn = SimpleNamespace(send_request=AsyncMock(), add_observer=MagicMock())
 
 
 class _NoConfig:
@@ -2298,6 +2299,162 @@ def _capture_agent_console(monkeypatch: pytest.MonkeyPatch) -> StringIO:
         ),
     )
     return stream
+
+
+def _capture_agent_consoles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[StringIO, StringIO]:
+    out = StringIO()
+    err = StringIO()
+    for module in ("acpterm.acp_agent", "acpterm.output"):
+        monkeypatch.setattr(
+            f"{module}._console",
+            Console(
+                file=out,
+                width=200,
+                force_terminal=False,
+                color_system=None,
+                highlight=False,
+            ),
+        )
+        monkeypatch.setattr(
+            f"{module}._err_console",
+            Console(
+                file=err,
+                width=200,
+                force_terminal=False,
+                color_system=None,
+                highlight=False,
+            ),
+        )
+    return out, err
+
+
+@pytest.mark.parametrize(
+    "direction", [StreamDirection.OUTGOING, StreamDirection.INCOMING]
+)
+def test_json_stream_observer_emits_raw_wire_message_as_ndjson(
+    monkeypatch: pytest.MonkeyPatch, direction: StreamDirection
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    message = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"update": {"text": "héllo"}},
+    }
+
+    _json_stream_observer(StreamEvent(direction=direction, message=message))
+
+    assert out.getvalue() == (
+        '{"jsonrpc":"2.0","method":"session/update",'
+        '"params":{"update":{"text":"héllo"}}}\n'
+    )
+
+
+@pytest.mark.asyncio
+async def test_json_mode_registers_wire_stream_observer_and_emits_ndjson(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    out, err = _capture_agent_consoles(monkeypatch)
+    agent = ACPAgent(project_root=tmp_path, silent=False, output_format="json")
+    try:
+        await agent.start(load_existing=False)
+
+        add_observer = conn._conn.add_observer
+        assert add_observer.call_count == 1
+        observer = add_observer.call_args.args[0]
+        observer(
+            StreamEvent(
+                direction=StreamDirection.OUTGOING,
+                message={"jsonrpc": "2.0", "method": "initialize", "id": 0},
+            )
+        )
+        observer(
+            StreamEvent(
+                direction=StreamDirection.INCOMING,
+                message={"jsonrpc": "2.0", "id": 0, "result": {}},
+            )
+        )
+    finally:
+        await agent.stop()
+
+    assert out.getvalue() == (
+        '{"jsonrpc":"2.0","method":"initialize","id":0}\n'
+        '{"jsonrpc":"2.0","id":0,"result":{}}\n'
+    )
+    assert err.getvalue() == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output_format", "silent"),
+    [("text", False), ("quiet", False), ("json", True)],
+    ids=["text", "quiet", "silent-json"],
+)
+async def test_json_stream_observer_only_registered_for_non_silent_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    output_format: Any,
+    silent: bool,
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=silent,
+        output_format=output_format,
+    )
+    try:
+        await agent.start(load_existing=False)
+    finally:
+        await agent.stop()
+
+    conn._conn.add_observer.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("json_strict", [False, True], ids=["json", "json-strict"])
+async def test_json_verbose_stream_logs_go_to_stderr_or_are_suppressed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    json_strict: bool,
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    out, err = _capture_agent_consoles(monkeypatch)
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=False,
+        verbose=True,
+        output_format="json",
+        json_strict=json_strict,
+    )
+    try:
+        await agent.start(load_existing=False)
+        callbacks = [call.args[0] for call in conn._conn.add_observer.call_args_list]
+        assert len(callbacks) == (1 if json_strict else 2)
+        event = StreamEvent(
+            direction=StreamDirection.OUTGOING,
+            message={"jsonrpc": "2.0", "method": "initialize", "id": 0},
+        )
+        for callback in callbacks:
+            callback(event)
+    finally:
+        await agent.stop()
+
+    assert out.getvalue() == '{"jsonrpc":"2.0","method":"initialize","id":0}\n'
+    if json_strict:
+        assert err.getvalue() == ""
+    else:
+        assert "initialize" in err.getvalue()
 
 
 @pytest.mark.parametrize(
@@ -3581,6 +3738,123 @@ async def test_tool_call_hook_ignores_chain_prompt_with_warning(
         assert output == ""
     else:
         assert "Ignoring chain_prompt on tool_call hook" in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("json_strict", "expect_warning"),
+    [(False, True), (True, False)],
+    ids=["json", "json-strict"],
+)
+async def test_tool_call_hook_warning_routes_to_stderr_or_is_suppressed_in_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    json_strict: bool,
+    expect_warning: bool,
+) -> None:
+    out, err = _capture_agent_consoles(monkeypatch)
+    client = AgentClient(
+        project_root=tmp_path,
+        silent=False,
+        observers=[],
+        output_format="json",
+        json_strict=json_strict,
+        tool_call_hooks=[
+            HookDefinition(name="chain", on="tool_call", chain_prompt="follow up")
+        ],
+    )
+
+    await client.session_update("sess-1", _tool_call_start())
+
+    assert out.getvalue() == ""
+    if expect_warning:
+        assert "Ignoring chain_prompt on tool_call hook" in err.getvalue()
+    else:
+        assert err.getvalue() == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_format", ["quiet", "json"], ids=["quiet", "json"])
+async def test_json_and_quiet_modes_suppress_agent_client_permission_chrome(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    output_format: Any,
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    client = AgentClient(
+        auto_approve=True,
+        silent=False,
+        output_format=output_format,
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="Edit file"),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.option_id == "allow"
+    assert out.getvalue() == ""
+
+
+@pytest.mark.asyncio
+async def test_agent_json_mode_suppresses_set_model_fallback_chrome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, err = _capture_agent_consoles(monkeypatch)
+    agent = ACPAgent(project_root=Path("."), silent=False, output_format="json")
+    conn = _FakeConnection()
+    agent._conn = cast(Any, conn)
+    agent._session_id = "session-1"
+    agent._model_uses_config_option = True
+    conn.set_config_option.side_effect = RequestError.method_not_found(
+        "session/set_config_option"
+    )
+
+    await agent.set_model("gpt-5")
+
+    assert out.getvalue() == ""
+    assert err.getvalue() == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("json_strict", [False, True], ids=["json", "json-strict"])
+async def test_json_mode_warning_routes_to_stderr_or_is_suppressed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    json_strict: bool,
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    monkeypatch.setattr(
+        "acpterm.agent_cache.get_config_options",
+        lambda *_args, **_kwargs: _model_config_options(
+            ["gpt-5-mini", "claude-sonnet"]
+        ),
+    )
+    monkeypatch.setattr(
+        "acpterm.config.Config.load", lambda: _DefaultsConfig(model="gpt-5-min")
+    )
+    out, err = _capture_agent_consoles(monkeypatch)
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=False,
+        output_format="json",
+        json_strict=json_strict,
+    )
+    try:
+        await agent.start(load_existing=False)
+    finally:
+        await agent.stop()
+
+    assert out.getvalue() == ""
+    if json_strict:
+        assert err.getvalue() == ""
+    else:
+        assert "Warning: Model 'gpt-5-min' is not recognized" in err.getvalue()
 
 
 @pytest.mark.asyncio

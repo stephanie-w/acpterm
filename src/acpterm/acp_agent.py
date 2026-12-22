@@ -28,6 +28,7 @@ from .hooks import HookDefinition
 from .output import (
     _tag,
     display_initial_session_info,
+    emit_json_message,
     flush_output,
     format_stop_reason,
     render_session_event,
@@ -401,6 +402,11 @@ def _extract_usage_tokens(
     return result
 
 
+def _json_stream_observer(event: StreamEvent) -> None:
+    """Emit each raw wire-level JSON-RPC message as a compact NDJSON line."""
+    emit_json_message(event.message)
+
+
 def _verbose_stream_observer(
     event: StreamEvent, console: Console | None = None
 ) -> None:
@@ -593,10 +599,12 @@ class AgentClient:
         permission_mode: PermissionMode | None = None,
         enable_fs: bool = True,
         output_format: OutputFormat = "text",
+        json_strict: bool = False,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._permission_mode = permission_mode
         self._output_format = output_format
+        self._json_strict = json_strict
         if permission_mode is None and auto_approve and not read_only:
             self._permission_mode = "approve-all"
         self._auto_approve = auto_approve or self._permission_mode == "approve-all"
@@ -629,12 +637,17 @@ class AgentClient:
 
     @property
     def _show_chrome(self) -> bool:
-        return not self._silent and self._output_format != "quiet"
+        return not self._silent and self._output_format == "text"
 
     def _print_warning(self, message: str) -> None:
         if self._silent:
             return
-        console = _err_console if self._output_format == "quiet" else _console
+        if self._output_format == "json":
+            if self._json_strict:
+                return
+            console = _err_console
+        else:
+            console = _err_console if self._output_format == "quiet" else _console
         console.print(f"[yellow]Warning: {message}[/yellow]")
 
     def on_connect(self, conn: acp.Agent) -> None:
@@ -785,7 +798,9 @@ class AgentClient:
             return
 
         if chained and not self._silent:
-            console = _err_console if self._output_format == "quiet" else _console
+            if self._output_format == "json" and self._json_strict:
+                return
+            console = _err_console if self._output_format != "text" else _console
             console.print(
                 "[yellow][hook:warning][/yellow] Ignoring chain_prompt on "
                 "tool_call hook (only supported for turn_end)"
@@ -1244,9 +1259,11 @@ class ACPAgent:
         permission_mode: PermissionMode | None = None,
         enable_fs: bool = True,
         output_format: OutputFormat = "text",
+        json_strict: bool = False,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._output_format = output_format
+        self._json_strict = json_strict
         self.project_root_path = project_root
         self.agent_binary = agent_binary
         self.session_name = session_name
@@ -1284,12 +1301,17 @@ class ACPAgent:
 
     @property
     def _show_chrome(self) -> bool:
-        return not self._silent and self._output_format != "quiet"
+        return not self._silent and self._output_format == "text"
 
     def _print_warning(self, message: str) -> None:
         if self._silent:
             return
-        console = _err_console if self._output_format == "quiet" else _console
+        if self._output_format == "json":
+            if self._json_strict:
+                return
+            console = _err_console
+        else:
+            console = _err_console if self._output_format == "quiet" else _console
         console.print(f"[yellow]Warning: {message}[/yellow]")
 
     @property
@@ -1322,7 +1344,9 @@ class ACPAgent:
             if not fork_from.strip():
                 raise ValueError("fork_from must be a non-empty session ID.")
         if not self._silent:
-            reset_state(output_format=self._output_format)
+            reset_state(
+                output_format=self._output_format, json_strict=self._json_strict
+            )
         self._compaction_events = []
         capabilities = acp_schema.ClientCapabilities(
             fs=acp_schema.FileSystemCapabilities(
@@ -1369,6 +1393,7 @@ class ACPAgent:
             enable_elicitation=self._enable_elicitation,
             enable_fs=self._enable_fs,
             output_format=self._output_format,
+            json_strict=self._json_strict,
         )
         self._client = client
 
@@ -1426,9 +1451,12 @@ class ACPAgent:
         """
         self._conn = ClientSideConnection(client, writer, reader)
 
-        if self._verbose:
+        if self._output_format == "json" and not self._silent:
+            self._conn._conn.add_observer(_json_stream_observer)
+
+        if self._verbose and not (self._output_format == "json" and self._json_strict):
             verbose_console = (
-                _err_console if self._output_format == "quiet" else _console
+                _err_console if self._output_format != "text" else _console
             )
             self._conn._conn.add_observer(
                 partial(_verbose_stream_observer, console=verbose_console)

@@ -67,7 +67,7 @@ def test_format_defaults_to_text() -> None:
     assert Config.model_validate_json("{}").format == "text"
 
 
-@pytest.mark.parametrize("fmt", ["text", "quiet"])
+@pytest.mark.parametrize("fmt", ["text", "quiet", "json"])
 def test_format_accepts_valid_values(fmt: str) -> None:
     config = Config.model_validate_json(f'{{"format": "{fmt}"}}')
     assert config.format == fmt
@@ -75,7 +75,7 @@ def test_format_accepts_valid_values(fmt: str) -> None:
 
 @pytest.mark.parametrize(
     "invalid",
-    ["", "json", "QUIET", 1, True, None],
+    ["", "yaml", "QUIET", 1, True, None],
     ids=["empty", "unknown", "uppercase", "int", "bool", "null"],
 )
 def test_format_rejects_invalid_values(invalid: object) -> None:
@@ -92,7 +92,7 @@ def test_format_load_falls_back_on_invalid(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     config_file = tmp_path / "config.json"
-    config_file.write_text('{"format": "json"}', encoding="utf-8")
+    config_file.write_text('{"format": "yaml"}', encoding="utf-8")
     monkeypatch.setattr("acpterm.config.CONFIG_FILE", config_file)
 
     config = Config.load()

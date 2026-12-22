@@ -2627,7 +2627,7 @@ async def test_run_prompt_no_fs_forwards_enable_fs_to_agent(
     assert captured[0]["enable_fs"] is False
 
 
-@pytest.mark.parametrize("bad_format", ["xml", "json", "", "QUIET"])
+@pytest.mark.parametrize("bad_format", ["xml", "yaml", "", "QUIET"])
 def test_prompt_rejects_invalid_format_before_spawning_agent(
     cli_env: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2649,8 +2649,10 @@ def test_top_level_help_documents_format_option(cli_env: Path) -> None:
     assert result.exit_code == 0
     plain_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
     assert "--format" in plain_output
+    assert "--json-strict" in plain_output
     flattened = re.sub(r"\s+", " ", re.sub(r"[│╭╮╰╯─]", " ", plain_output))
     assert "Output format for prompt" in flattened
+    assert "text, quiet, or json" in flattened
 
 
 @pytest.mark.parametrize(
@@ -2658,10 +2660,23 @@ def test_top_level_help_documents_format_option(cli_env: Path) -> None:
     [
         (None, "text", "text"),
         (None, "quiet", "quiet"),
+        (None, "json", "json"),
         ("quiet", "text", "quiet"),
         ("text", "quiet", "text"),
+        ("json", "text", "json"),
+        ("text", "json", "text"),
+        ("quiet", "json", "quiet"),
     ],
-    ids=["default-text", "config-quiet", "cli-quiet", "cli-text-overrides-quiet"],
+    ids=[
+        "default-text",
+        "config-quiet",
+        "config-json",
+        "cli-quiet",
+        "cli-text-overrides-quiet",
+        "cli-json",
+        "cli-text-overrides-json",
+        "cli-quiet-overrides-json",
+    ],
 )
 def test_resolve_output_format_precedence(
     cli_format: Any,
@@ -2677,8 +2692,9 @@ def test_resolve_output_format_precedence(
         ([], None),
         (["--format", "quiet"], "quiet"),
         (["--format", "text"], "text"),
+        (["--format", "json"], "json"),
     ],
-    ids=["omitted", "quiet", "text"],
+    ids=["omitted", "quiet", "text", "json"],
 )
 def test_prompt_forwards_format_to_run_prompt(
     cli_env: Path,
@@ -2694,6 +2710,77 @@ def test_prompt_forwards_format_to_run_prompt(
     assert result.exit_code == 0
     assert run_prompt.await_args is not None
     assert run_prompt.await_args.kwargs["output_format"] == expected
+    assert run_prompt.await_args.kwargs["json_strict"] is False
+
+
+@pytest.mark.parametrize(
+    ("config_format", "flags", "expected_format"),
+    [
+        (None, ["--format", "json", "--json-strict"], "json"),
+        ("json", ["--json-strict"], None),
+        ("json", ["--format", "json", "--json-strict"], "json"),
+    ],
+    ids=["cli-json", "config-json", "cli-json-over-config-json"],
+)
+def test_prompt_accepts_json_strict_with_json_effective_format(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config_format: str | None,
+    flags: list[str],
+    expected_format: str | None,
+) -> None:
+    if config_format is not None:
+        (cli_env / "config.json").write_text(
+            json.dumps({"format": config_format}), encoding="utf-8"
+        )
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(["-a", "fake-agent", *flags, "prompt", "hello"])
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["output_format"] == expected_format
+    assert run_prompt.await_args.kwargs["json_strict"] is True
+
+
+@pytest.mark.parametrize(
+    ("config_format", "flags"),
+    [
+        (None, ["--json-strict"]),
+        (None, ["--format", "text", "--json-strict"]),
+        (None, ["--format", "quiet", "--json-strict"]),
+        ("quiet", ["--json-strict"]),
+        ("json", ["--format", "text", "--json-strict"]),
+        ("json", ["--format", "quiet", "--json-strict"]),
+    ],
+    ids=[
+        "default-text",
+        "cli-text",
+        "cli-quiet",
+        "config-quiet",
+        "cli-text-overrides-config-json",
+        "cli-quiet-overrides-config-json",
+    ],
+)
+def test_json_strict_rejects_non_json_effective_format_before_spawning_agent(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config_format: str | None,
+    flags: list[str],
+) -> None:
+    if config_format is not None:
+        (cli_env / "config.json").write_text(
+            json.dumps({"format": config_format}), encoding="utf-8"
+        )
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(["-a", "fake-agent", *flags, "prompt", "hello"])
+
+    assert result.exit_code == 2
+    assert "--json-strict" in result.output
+    run_prompt.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2705,6 +2792,10 @@ def test_prompt_forwards_format_to_run_prompt(
         (None, "quiet", "quiet"),
         ("quiet", "text", "text"),
         ("text", "quiet", "quiet"),
+        ("json", None, "json"),
+        (None, "json", "json"),
+        ("json", "text", "text"),
+        ("text", "json", "json"),
     ],
     ids=[
         "default-text",
@@ -2712,6 +2803,10 @@ def test_prompt_forwards_format_to_run_prompt(
         "cli-quiet",
         "cli-text-overrides-config-quiet",
         "cli-quiet-overrides-config-text",
+        "config-json",
+        "cli-json",
+        "cli-text-overrides-config-json",
+        "cli-json-overrides-config-text",
     ],
 )
 async def test_run_prompt_format_precedence_passes_effective_format_to_agent(
@@ -2756,6 +2851,191 @@ async def test_run_prompt_format_precedence_passes_effective_format_to_agent(
     )
 
     assert captured[0]["output_format"] == expected
+    assert captured[0]["json_strict"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("json_strict", [False, True], ids=["json", "json-strict"])
+async def test_run_prompt_forwards_json_strict_to_agent(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    json_strict: bool,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    captured: list[dict[str, Any]] = []
+
+    class _CapturingAgent:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.append(kwargs)
+            self.session_id = "sid-json-strict"
+
+        async def start(self, **_kwargs: Any) -> None:
+            pass
+
+        async def send_prompt(self, *_args: Any, **_kwargs: Any) -> str:
+            return "end_turn"
+
+        async def delete_session(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _CapturingAgent)
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        persist=False,
+        project_root=target,
+        output_format="json",
+        json_strict=json_strict,
+    )
+
+    assert captured[0]["output_format"] == "json"
+    assert captured[0]["json_strict"] is json_strict
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_json_suppresses_stdout_and_reports_usage_on_stderr(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from acpterm.session_events import MessageChunkEvent, ThoughtChunkEvent
+
+    target = tmp_path / "target-repo"
+    target.mkdir()
+
+    class _JsonOutputAgent:
+        def __init__(self, **kwargs: Any) -> None:
+            self.output_format = kwargs["output_format"]
+            self.session_id = "sid-json"
+
+        async def start(self, **_kwargs: Any) -> None:
+            output.reset_state(output_format=self.output_format)
+            output.render_session_event(
+                ThoughtChunkEvent(message_id="t", text="thinking")
+            )
+            output.display_initial_session_info(
+                acp_schema.NewSessionResponse(
+                    session_id="s",
+                    modes=acp_schema.SessionModeState(
+                        current_mode_id="build", available_modes=[]
+                    ),
+                )
+            )
+
+        async def send_prompt(self, *_args: Any, **_kwargs: Any) -> str:
+            output.render_session_event(
+                MessageChunkEvent(message_id="m", text="final answer")
+            )
+            output.format_stop_reason("end_turn", usage={"total_tokens": 7})
+            return "end_turn"
+
+        async def delete_session(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _JsonOutputAgent)
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        persist=False,
+        project_root=target,
+        output_format="json",
+    )
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[tokens] 7 tokens" in captured.err
+    assert "[done]" not in captured.err
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_json_suppresses_chain_and_export_notices(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from acpterm.hooks import HookDefinition, HookEvent
+
+    export_path = tmp_path / "transcript.md"
+
+    class _FakeAgent:
+        def __init__(self, **kwargs: Any) -> None:
+            self.session_id = "sid-json-notices"
+
+        async def start(self, **_kwargs: Any) -> None:
+            pass
+
+        async def send_prompt(self, _prompt: str, **_kwargs: Any) -> str:
+            return "end_turn"
+
+        async def delete_session(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+        async def stop(self) -> None:
+            pass
+
+    async def _fake_run_hooks(
+        event: HookEvent, _hooks: list[HookDefinition], verbose: bool = False
+    ) -> list[str]:
+        return ["follow up"]
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _FakeAgent)
+    monkeypatch.setattr("acpterm.hooks.run_hooks", _fake_run_hooks)
+
+    await _run_prompt(
+        agent_binary="fake-agent",
+        prompt_text="first prompt",
+        session_name="default",
+        persist=False,
+        project_root=tmp_path,
+        export=export_path,
+        chain_prompt="follow up",
+        output_format="json",
+    )
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+
+
+def test_resume_verbose_notice_is_suppressed_in_json_mode(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "target-session", "sid-target")
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "-r",
+            "-v",
+            "--format",
+            "json",
+            "prompt",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert "Resuming last session" not in result.output
 
 
 @pytest.mark.asyncio
@@ -2821,12 +3101,19 @@ async def test_run_prompt_quiet_emits_raw_text_on_stdout_and_usage_on_stderr(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["start", "prompt"])
-async def test_run_prompt_quiet_error_is_single_line_on_stderr(
+@pytest.mark.parametrize(
+    ("output_format", "json_strict"),
+    [("quiet", False), ("json", False), ("json", True)],
+    ids=["quiet", "json", "json-strict"],
+)
+async def test_run_prompt_non_text_error_is_single_line_on_stderr(
     cli_env: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     phase: str,
+    output_format: Any,
+    json_strict: bool,
 ) -> None:
     target = tmp_path / "target-repo"
     target.mkdir()
@@ -2857,7 +3144,8 @@ async def test_run_prompt_quiet_error_is_single_line_on_stderr(
             "hello",
             persist=False,
             project_root=target,
-            output_format="quiet",
+            output_format=output_format,
+            json_strict=json_strict,
         )
 
     assert exit_info.value.exit_code == 1
@@ -2866,9 +3154,19 @@ async def test_run_prompt_quiet_error_is_single_line_on_stderr(
     assert captured.err == "error: boom second line\n"
 
 
-def test_prompt_quiet_validation_error_is_single_line_on_stderr(
+@pytest.mark.parametrize(
+    "format_flags",
+    [
+        ["--format", "quiet"],
+        ["--format", "json"],
+        ["--format", "json", "--json-strict"],
+    ],
+    ids=["quiet", "json", "json-strict"],
+)
+def test_prompt_non_text_validation_error_is_single_line_on_stderr(
     cli_env: Path,
     monkeypatch: pytest.MonkeyPatch,
+    format_flags: list[str],
 ) -> None:
     run_prompt = AsyncMock()
     monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
@@ -2877,8 +3175,7 @@ def test_prompt_quiet_validation_error_is_single_line_on_stderr(
         [
             "-a",
             "fake-agent",
-            "--format",
-            "quiet",
+            *format_flags,
             "prompt",
             "--config",
             "bad",
@@ -2897,7 +3194,10 @@ def test_readme_documents_output_format(cli_env: Path) -> None:
 
     assert "--format" in readme
     assert '"format"' in readme
+    assert '"format": "json"' in readme
     assert "quiet" in readme
+    assert "--json-strict" in readme
+    assert "jq" in readme
 
 
 @pytest.mark.asyncio

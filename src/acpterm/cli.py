@@ -299,9 +299,18 @@ def callback(
         ),
     ] = None,
     output_format: Annotated[
-        Literal["text", "quiet"] | None,
-        typer.Option("--format", help="Output format for prompt (text or quiet)"),
+        Literal["text", "quiet", "json"] | None,
+        typer.Option(
+            "--format", help="Output format for prompt (text, quiet, or json)"
+        ),
     ] = None,
+    json_strict: Annotated[
+        bool,
+        typer.Option(
+            "--json-strict",
+            help="Suppress non-error informational stderr output (requires json format)",
+        ),
+    ] = False,
 ) -> None:
     selected_permission_flags = [
         label
@@ -327,6 +336,17 @@ def callback(
     elif deny_all:
         cli_permission_mode = "deny-all"
 
+    if json_strict:
+        from .config import Config
+
+        effective_format = _resolve_output_format(
+            output_format, config_default=Config.load().format
+        )
+        if effective_format != "json":
+            raise typer.BadParameter(
+                '--json-strict requires --format json or config format "json".'
+            )
+
     project_root = cwd.resolve() if cwd is not None else Path.cwd()
     additional_directories = (
         list(dict.fromkeys(add_dir)) if add_dir is not None else None
@@ -345,7 +365,7 @@ def callback(
                     effective_format = _resolve_output_format(
                         output_format, config_default=Config.load().format
                     )
-                    show_resume_notice = effective_format != "quiet"
+                    show_resume_notice = effective_format == "text"
                 if show_resume_notice:
                     _console.print(
                         f"[dim]Resuming last session: '{resolved_session}'[/dim]"
@@ -369,6 +389,7 @@ def callback(
     ctx.obj["model"] = model
     ctx.obj["mode"] = mode
     ctx.obj["format"] = output_format
+    ctx.obj["json_strict"] = json_strict
 
 
 def _export_transcript(
@@ -415,6 +436,7 @@ async def _run_prompt(
     config_overrides: dict[str, str] | None = None,
     enable_fs: bool = True,
     output_format: OutputFormat | None = None,
+    json_strict: bool = False,
 ) -> None:
     from .config import Config
     from .hooks import HookDefinition, HookEvent, run_hooks
@@ -427,7 +449,7 @@ async def _run_prompt(
     effective_format = _resolve_output_format(
         output_format, config_default=config.format
     )
-    quiet = effective_format == "quiet"
+    quiet = effective_format != "text"
     hooks = list(config.hooks)
 
     if on_turn_end:
@@ -465,6 +487,7 @@ async def _run_prompt(
         tool_call_hooks=tool_call_hooks,
         enable_fs=enable_fs,
         output_format=effective_format,
+        json_strict=json_strict,
     )
     try:
         try:
@@ -1559,10 +1582,10 @@ def prompt(
     from .config import Config
 
     cli_format: OutputFormat | None = ctx.obj.get("format")
-    quiet = (
-        _resolve_output_format(cli_format, config_default=Config.load().format)
-        == "quiet"
+    effective_format = _resolve_output_format(
+        cli_format, config_default=Config.load().format
     )
+    quiet = effective_format != "text"
     config_overrides = _parse_config_overrides(config, quiet=quiet)
     session_name = session or ctx.obj["session_name"]
     fork_from = fork
@@ -1610,6 +1633,7 @@ def prompt(
             config_overrides=config_overrides,
             enable_fs=not ctx.obj.get("no_fs", False),
             output_format=cli_format,
+            json_strict=ctx.obj.get("json_strict", False),
         )
     )
 
