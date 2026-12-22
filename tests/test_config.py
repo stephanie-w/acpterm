@@ -62,6 +62,46 @@ def test_default_agent_parsed_from_json() -> None:
     assert config.default_agent == "kiro"
 
 
+def test_format_defaults_to_text() -> None:
+    assert Config().format == "text"
+    assert Config.model_validate_json("{}").format == "text"
+
+
+@pytest.mark.parametrize("fmt", ["text", "quiet"])
+def test_format_accepts_valid_values(fmt: str) -> None:
+    config = Config.model_validate_json(f'{{"format": "{fmt}"}}')
+    assert config.format == fmt
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["", "json", "QUIET", 1, True, None],
+    ids=["empty", "unknown", "uppercase", "int", "bool", "null"],
+)
+def test_format_rejects_invalid_values(invalid: object) -> None:
+    import json
+
+    payload = json.dumps({"format": invalid})
+    with pytest.raises(ValidationError):
+        Config.model_validate_json(payload)
+
+
+def test_format_load_falls_back_on_invalid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_file = tmp_path / "config.json"
+    config_file.write_text('{"format": "json"}', encoding="utf-8")
+    monkeypatch.setattr("acpterm.config.CONFIG_FILE", config_file)
+
+    config = Config.load()
+
+    assert config.format == "text"
+    assert config._load_failed is True
+    assert "Warning" in capsys.readouterr().err
+
+
 def test_pick_agent_prefers_flag() -> None:
     assert _pick_agent("opencode", "kiro") == "opencode"
 

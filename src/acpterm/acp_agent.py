@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from functools import partial
 import json
 import logging
 from pathlib import Path
@@ -22,7 +23,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.prompt import Confirm
 
-from .config import PermissionMode, resolve_agent_spawn
+from .config import OutputFormat, PermissionMode, resolve_agent_spawn
 from .hooks import HookDefinition
 from .output import (
     _tag,
@@ -53,6 +54,7 @@ from .transcript import TranscriptRecorder
 
 PROTOCOL_VERSION = 1
 _console = Console(highlight=False)
+_err_console = Console(stderr=True, highlight=False)
 logger = logging.getLogger(__name__)
 
 # Permission kinds that are safe to auto-approve in read-only mode.
@@ -399,10 +401,13 @@ def _extract_usage_tokens(
     return result
 
 
-def _verbose_stream_observer(event: StreamEvent) -> None:
+def _verbose_stream_observer(
+    event: StreamEvent, console: Console | None = None
+) -> None:
     """Log every JSON-RPC message sent or received when --verbose is active."""
     import json
 
+    target = _console if console is None else console
     msg = event.message
     direction = "\u2192" if event.direction == StreamDirection.OUTGOING else "\u2190"
     method = msg.get("method", "")
@@ -426,10 +431,10 @@ def _verbose_stream_observer(event: StreamEvent) -> None:
         )
         # Only collapse streaming text chunks -- tool calls, usage, etc. still dump full body
         if update_type in ("agent_message_chunk", "agent_thought_chunk"):
-            _console.print(f"[dim]  {direction} {update_type}[/dim]")
+            target.print(f"[dim]  {direction} {update_type}[/dim]")
             return
 
-    _console.print(f"\n[dim]--- {label} ---[/dim]")
+    target.print(f"\n[dim]--- {label} ---[/dim]")
     if "result" in msg:
         body = msg["result"]
     elif "error" in msg:
@@ -439,8 +444,8 @@ def _verbose_stream_observer(event: StreamEvent) -> None:
     rendered = (
         json.dumps(body, indent=2) if isinstance(body, (dict, list)) else repr(body)
     )
-    _console.print(rendered)
-    _console.print("[dim]---[/dim]")
+    target.print(rendered)
+    target.print("[dim]---[/dim]")
 
 
 def _validate_max_read_lines(max_read_lines: int | None) -> None:
@@ -587,9 +592,11 @@ class AgentClient:
         enable_elicitation: bool = True,
         permission_mode: PermissionMode | None = None,
         enable_fs: bool = True,
+        output_format: OutputFormat = "text",
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._permission_mode = permission_mode
+        self._output_format = output_format
         if permission_mode is None and auto_approve and not read_only:
             self._permission_mode = "approve-all"
         self._auto_approve = auto_approve or self._permission_mode == "approve-all"
@@ -619,6 +626,16 @@ class AgentClient:
             observers = default_observers
         self._observers: list[SessionEventObserver] = list(observers)
         self._observers.extend(extra_observers or ())
+
+    @property
+    def _show_chrome(self) -> bool:
+        return not self._silent and self._output_format != "quiet"
+
+    def _print_warning(self, message: str) -> None:
+        if self._silent:
+            return
+        console = _err_console if self._output_format == "quiet" else _console
+        console.print(f"[yellow]Warning: {message}[/yellow]")
 
     def on_connect(self, conn: acp.Agent) -> None:
         pass
@@ -768,7 +785,8 @@ class AgentClient:
             return
 
         if chained and not self._silent:
-            _console.print(
+            console = _err_console if self._output_format == "quiet" else _console
+            console.print(
                 "[yellow][hook:warning][/yellow] Ignoring chain_prompt on "
                 "tool_call hook (only supported for turn_end)"
             )
@@ -888,7 +906,7 @@ class AgentClient:
         target_path = _permission_path(tool_call, raw_input, locations=locations)
 
         async with self._permission_prompt_lock:
-            if not self._silent:
+            if self._show_chrome:
                 safe_title = escape(_sanitize_terminal_text(title))
                 name_suffix = f" {_tag(_sanitize_terminal_text(name))}" if name else ""
                 safe_kind = escape(_sanitize_terminal_text(kind_str))
@@ -915,7 +933,7 @@ class AgentClient:
                         return self._permission_response(title, kind_str, options)
                     if hook_code not in (None, 2):
                         return self._deny_response(title, kind_str, options)
-                if not self._silent:
+                if self._show_chrome:
                     _console.print("[dim]  Auto-approved (read-only safe)[/dim]")
                 return self._permission_response(title, kind_str, options)
 
@@ -942,7 +960,7 @@ class AgentClient:
                     )
                     if hook_code == 0:
                         return self._permission_response(title, kind_str, options)
-                if not self._silent:
+                if self._show_chrome:
                     _console.print("[dim]  Denied (read-only)[/dim]")
                 return self._deny_response(title, kind_str, options)
 
@@ -965,13 +983,13 @@ class AgentClient:
                     return self._deny_response(title, kind_str, options)
 
             if self._permission_mode == "deny-all":
-                if not self._silent:
+                if self._show_chrome:
                     _console.print("[dim]  Denied (--deny-all)[/dim]")
                 return self._deny_response(title, kind_str, options)
 
             if self._permission_mode == "approve-reads":
                 if is_read_safe:
-                    if not self._silent:
+                    if self._show_chrome:
                         _console.print("[dim]  Auto-approved (--approve-reads)[/dim]")
                     return self._permission_response(title, kind_str, options)
                 if self._silent:
@@ -981,7 +999,7 @@ class AgentClient:
                 or self._auto_approve
                 or self._silent
             ):
-                if not self._silent:
+                if self._show_chrome:
                     _console.print("[dim]  Auto-approved (--yes)[/dim]")
                 return self._permission_response(title, kind_str, options)
 
@@ -1225,8 +1243,10 @@ class ACPAgent:
         enable_elicitation: bool = True,
         permission_mode: PermissionMode | None = None,
         enable_fs: bool = True,
+        output_format: OutputFormat = "text",
     ) -> None:
         _validate_max_read_lines(max_read_lines)
+        self._output_format = output_format
         self.project_root_path = project_root
         self.agent_binary = agent_binary
         self.session_name = session_name
@@ -1263,6 +1283,16 @@ class ACPAgent:
         self._supports_session_title: bool = False
 
     @property
+    def _show_chrome(self) -> bool:
+        return not self._silent and self._output_format != "quiet"
+
+    def _print_warning(self, message: str) -> None:
+        if self._silent:
+            return
+        console = _err_console if self._output_format == "quiet" else _console
+        console.print(f"[yellow]Warning: {message}[/yellow]")
+
+    @property
     def compaction_events(self) -> tuple[CompactionEvent, ...]:
         """Return the compaction events observed during the current session."""
         return tuple(self._compaction_events)
@@ -1292,7 +1322,7 @@ class ACPAgent:
             if not fork_from.strip():
                 raise ValueError("fork_from must be a non-empty session ID.")
         if not self._silent:
-            reset_state()
+            reset_state(output_format=self._output_format)
         self._compaction_events = []
         capabilities = acp_schema.ClientCapabilities(
             fs=acp_schema.FileSystemCapabilities(
@@ -1338,6 +1368,7 @@ class ACPAgent:
             read_only_delegate_execute=self._read_only_delegate_execute,
             enable_elicitation=self._enable_elicitation,
             enable_fs=self._enable_fs,
+            output_format=self._output_format,
         )
         self._client = client
 
@@ -1396,7 +1427,12 @@ class ACPAgent:
         self._conn = ClientSideConnection(client, writer, reader)
 
         if self._verbose:
-            self._conn._conn.add_observer(_verbose_stream_observer)
+            verbose_console = (
+                _err_console if self._output_format == "quiet" else _console
+            )
+            self._conn._conn.add_observer(
+                partial(_verbose_stream_observer, console=verbose_console)
+            )
 
         cwd = str(self.project_root_path.absolute())
         self._supports_delete = False
@@ -1429,8 +1465,7 @@ class ACPAgent:
                     "additionalDirectories; ignoring --add-dir paths."
                 )
                 logger.warning(message)
-                if not self._silent:
-                    _console.print(f"[yellow]Warning: {message}[/yellow]")
+                self._print_warning(message)
 
         session_resp = None
         if fork_from is not None:
@@ -1508,10 +1543,9 @@ class ACPAgent:
                             target,
                             e,
                         )
-                        if not self._silent:
-                            _console.print(
-                                f"[yellow]Warning: Could not resume session '{target}' ({e}). Starting a new session...[/yellow]"
-                            )
+                        self._print_warning(
+                            f"Could not resume session '{target}' ({e}). Starting a new session..."
+                        )
                         target = None
                         session_resp = None
                         stale_session = True
@@ -1586,8 +1620,7 @@ class ACPAgent:
                     )
                 if is_explicit_model:
                     raise ValueError(message)
-                if not self._silent:
-                    _console.print(f"[yellow]Warning: {message}[/yellow]")
+                self._print_warning(message)
             else:
                 try:
                     await self.set_model(model_to_set)
@@ -1599,11 +1632,9 @@ class ACPAgent:
                             f"Failed to set model '{model_to_set}': {e}"
                         ) from e
                     # Do not fail start if setting a config default fails
-                    if not self._silent:
-                        _console.print(
-                            f"[yellow]Warning: Failed to auto-set model"
-                            f" '{model_to_set}': {e}[/yellow]"
-                        )
+                    self._print_warning(
+                        f"Failed to auto-set model '{model_to_set}': {e}"
+                    )
 
         # Apply mode override or config-defined default mode if set
         is_explicit_mode = bool(mode_override)
@@ -1649,8 +1680,7 @@ class ACPAgent:
                     )
                 if is_explicit_mode:
                     raise ValueError(message)
-                if not self._silent:
-                    _console.print(f"[yellow]Warning: {message}[/yellow]")
+                self._print_warning(message)
             else:
                 target_mode = (
                     resolved_mode if resolved_mode is not None else mode_to_set
@@ -1667,11 +1697,7 @@ class ACPAgent:
                             f"Failed to set mode '{target_mode}': {e}"
                         ) from e
                     # Do not fail start if setting a config default fails
-                    if not self._silent:
-                        _console.print(
-                            f"[yellow]Warning: Failed to auto-set mode"
-                            f" '{target_mode}': {e}[/yellow]"
-                        )
+                    self._print_warning(f"Failed to auto-set mode '{target_mode}': {e}")
 
         # Apply arbitrary config overrides last so they can target any advertised
         # option, including ones that were not explicitly modelled above.
@@ -1881,7 +1907,7 @@ class ACPAgent:
             logger.warning(
                 "%s is unavailable; falling back to %s", primary_name, alternate_name
             )
-            if not self._silent:
+            if self._show_chrome:
                 _console.print(
                     f"[dim]\\[model][/dim] {primary_name} unavailable; "
                     f"using {alternate_name}"

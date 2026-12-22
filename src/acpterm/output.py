@@ -7,6 +7,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape
 
+from .config import OutputFormat
 from .session_events import (
     CompactionSummaryChunkEvent,
     CompactionUpdateEvent,
@@ -31,6 +32,7 @@ from .usage import format_context_usage, format_cost, format_token_breakdown
 
 
 _console = Console(highlight=False)
+_err_console = Console(stderr=True, highlight=False)
 
 # Public surface retained for compatibility with existing importers.
 __all__ = [
@@ -46,6 +48,7 @@ __all__ = [
     "format_stop_reason",
     "render_session_event",
     "reset_state",
+    "set_output_format",
 ]
 
 SessionResponse = (
@@ -86,7 +89,8 @@ class _State:
     def __init__(self) -> None:
         self.reset()
 
-    def reset(self) -> None:
+    def reset(self, output_format: OutputFormat = "text") -> None:
+        self.output_format: OutputFormat = output_format
         self.msg_id: str | None = None
         self.update_type: str | None = None
         self.in_stream: bool = False
@@ -118,6 +122,16 @@ class _State:
     def flush_md(self) -> None:
         if not self._md_buffer:
             return
+        if self.output_format == "quiet":
+            text = "".join("".join(parts) for parts in self._md_buffer.values())
+            self._md_buffer.clear()
+            self._last_md_msg_id = None
+            if text:
+                if not text.endswith("\n"):
+                    text += "\n"
+                _console.file.write(text)
+                _console.file.flush()
+            return
         for parts in self._md_buffer.values():
             text = "".join(parts)
             if text:
@@ -136,9 +150,17 @@ class _State:
 _state = _State()
 
 
-def reset_state() -> None:
+def reset_state(output_format: OutputFormat = "text") -> None:
     """Reset all streaming display state for a new agent run."""
-    _state.reset()
+    _state.reset(output_format=output_format)
+
+
+def set_output_format(output_format: OutputFormat) -> None:
+    """Select the rendering mode used for subsequent session events."""
+    if output_format not in ("text", "quiet"):
+        msg = f"Unsupported output format: {output_format!r}"
+        raise ValueError(msg)
+    _state.output_format = output_format
 
 
 def flush_output() -> None:
@@ -158,6 +180,19 @@ def _format_content_blocks(content_blocks: list[ToolContentBlock]) -> str:
 
 def render_session_event(event: SessionEvent) -> None:
     """Render a normalized session event to the terminal."""
+    if _state.output_format == "quiet":
+        match event:
+            case MessageChunkEvent():
+                if event.text:
+                    _state.buffer_md(event.message_id, event.text)
+            case UsageEvent():
+                _state._usage = {
+                    "used": event.used,
+                    "size": event.size,
+                    "cost": event.cost,
+                }
+        return
+
     match event:
         case ThoughtChunkEvent():
             if not event.text:
@@ -322,6 +357,8 @@ def format_session_update(
 
 def display_initial_session_info(session_response: SessionResponse) -> None:
     """Print initial model and mode information from the session load/new response."""
+    if _state.output_format == "quiet":
+        return
     # Print mode if present
     current_mode_id = (
         session_response.modes.current_mode_id if session_response.modes else None
@@ -355,11 +392,20 @@ def display_initial_session_info(session_response: SessionResponse) -> None:
 
 def format_stop_reason(stop_reason: str, usage: dict[str, Any] | None = None) -> None:
     flush_output()
+    if _state.output_format == "quiet":
+        _print_usage(usage=usage, console=_err_console, leading_newline=False)
+        return
     _print_usage(usage=usage)
     _console.print(f"{_tag('done', 'dim')} {stop_reason}")
 
 
-def _print_usage(usage: dict[str, Any] | None = None) -> None:
+def _print_usage(
+    usage: dict[str, Any] | None = None,
+    *,
+    console: Console | None = None,
+    leading_newline: bool = True,
+) -> None:
+    target = _console if console is None else console
     session_usage = _state._usage
     _state._usage = None
 
@@ -382,6 +428,7 @@ def _print_usage(usage: dict[str, Any] | None = None) -> None:
         lines.append(f"{_tag('cost', 'dim')} {cost}")
 
     if lines:
-        _console.print()
+        if leading_newline:
+            target.print()
         for line in lines:
-            _console.print(line)
+            target.print(line)

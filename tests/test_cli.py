@@ -13,9 +13,10 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-from acpterm import agent_cache, session_store
+from acpterm import agent_cache, output, session_store
 from acpterm.cli import (
     _fetch_and_cache_agent_info,
+    _resolve_output_format,
     _resolve_permission_mode,
     _resolve_prompt_text,
     _run_prompt,
@@ -1349,7 +1350,7 @@ async def test_run_prompt_ephemeral_deletes_session_on_interrupt(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("exc_type", "expected_exit"),
-    [(KeyboardInterrupt, 130), (RuntimeError, None)],
+    [(KeyboardInterrupt, 130), (RuntimeError, 1)],
     ids=["interrupted", "failed_prompt"],
 )
 async def test_prompt_failure_still_persists_session(
@@ -1357,7 +1358,7 @@ async def test_prompt_failure_still_persists_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     exc_type: type[BaseException],
-    expected_exit: int | None,
+    expected_exit: int,
 ) -> None:
     target = tmp_path / "target-repo"
     target.mkdir()
@@ -1365,21 +1366,15 @@ async def test_prompt_failure_still_persists_session(
     monkeypatch.setattr(_FakePromptAgent, "prompt_exception", exc_type("boom"))
     monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())
 
-    call = _run_prompt(
-        "fake-agent",
-        "hello",
-        persist=True,
-        project_root=target,
-    )
+    with pytest.raises(typer.Exit) as exit_info:
+        await _run_prompt(
+            "fake-agent",
+            "hello",
+            persist=True,
+            project_root=target,
+        )
 
-    if expected_exit is None:
-        with pytest.raises(RuntimeError):
-            await call
-    else:
-        with pytest.raises(typer.Exit) as exit_info:
-            await call
-        assert exit_info.value.exit_code == expected_exit
-
+    assert exit_info.value.exit_code == expected_exit
     assert (
         session_store.get("fake-agent", str(target.absolute()), "default") == "sid-new"
     )
@@ -2630,6 +2625,279 @@ async def test_run_prompt_no_fs_forwards_enable_fs_to_agent(
     )
 
     assert captured[0]["enable_fs"] is False
+
+
+@pytest.mark.parametrize("bad_format", ["xml", "json", "", "QUIET"])
+def test_prompt_rejects_invalid_format_before_spawning_agent(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_format: str,
+) -> None:
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(["-a", "fake-agent", "--format", bad_format, "prompt", "hello"])
+
+    assert result.exit_code == 2
+    assert "Invalid value" in result.output
+    run_prompt.assert_not_awaited()
+
+
+def test_top_level_help_documents_format_option(cli_env: Path) -> None:
+    result = _invoke(["--help"])
+
+    assert result.exit_code == 0
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--format" in plain_output
+    flattened = re.sub(r"\s+", " ", re.sub(r"[│╭╮╰╯─]", " ", plain_output))
+    assert "Output format for prompt" in flattened
+
+
+@pytest.mark.parametrize(
+    ("cli_format", "config_default", "expected"),
+    [
+        (None, "text", "text"),
+        (None, "quiet", "quiet"),
+        ("quiet", "text", "quiet"),
+        ("text", "quiet", "text"),
+    ],
+    ids=["default-text", "config-quiet", "cli-quiet", "cli-text-overrides-quiet"],
+)
+def test_resolve_output_format_precedence(
+    cli_format: Any,
+    config_default: Any,
+    expected: str,
+) -> None:
+    assert _resolve_output_format(cli_format, config_default=config_default) == expected
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], None),
+        (["--format", "quiet"], "quiet"),
+        (["--format", "text"], "text"),
+    ],
+    ids=["omitted", "quiet", "text"],
+)
+def test_prompt_forwards_format_to_run_prompt(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    expected: str | None,
+) -> None:
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(["-a", "fake-agent", *flags, "prompt", "hello"])
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["output_format"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config_format", "cli_format", "expected"),
+    [
+        (None, None, "text"),
+        ("quiet", None, "quiet"),
+        (None, "quiet", "quiet"),
+        ("quiet", "text", "text"),
+        ("text", "quiet", "quiet"),
+    ],
+    ids=[
+        "default-text",
+        "config-quiet",
+        "cli-quiet",
+        "cli-text-overrides-config-quiet",
+        "cli-quiet-overrides-config-text",
+    ],
+)
+async def test_run_prompt_format_precedence_passes_effective_format_to_agent(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config_format: str | None,
+    cli_format: Any,
+    expected: str,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    payload = {} if config_format is None else {"format": config_format}
+    (cli_env / "config.json").write_text(json.dumps(payload), encoding="utf-8")
+    captured: list[dict[str, Any]] = []
+
+    class _CapturingAgent:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.append(kwargs)
+            self.session_id = "sid-format"
+
+        async def start(self, **_kwargs: Any) -> None:
+            pass
+
+        async def send_prompt(self, *_args: Any, **_kwargs: Any) -> str:
+            return "end_turn"
+
+        async def delete_session(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _CapturingAgent)
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        persist=False,
+        project_root=target,
+        output_format=cli_format,
+    )
+
+    assert captured[0]["output_format"] == expected
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_quiet_emits_raw_text_on_stdout_and_usage_on_stderr(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from acpterm.session_events import MessageChunkEvent, ThoughtChunkEvent
+
+    target = tmp_path / "target-repo"
+    target.mkdir()
+
+    class _QuietOutputAgent:
+        def __init__(self, **kwargs: Any) -> None:
+            self.output_format = kwargs["output_format"]
+            self.session_id = "sid-quiet"
+
+        async def start(self, **_kwargs: Any) -> None:
+            output.reset_state(output_format=self.output_format)
+            output.render_session_event(
+                ThoughtChunkEvent(message_id="t", text="thinking")
+            )
+            output.display_initial_session_info(
+                acp_schema.NewSessionResponse(
+                    session_id="s",
+                    modes=acp_schema.SessionModeState(
+                        current_mode_id="build", available_modes=[]
+                    ),
+                )
+            )
+
+        async def send_prompt(self, *_args: Any, **_kwargs: Any) -> str:
+            output.render_session_event(
+                MessageChunkEvent(message_id="m", text="final answer")
+            )
+            output.format_stop_reason("end_turn", usage={"total_tokens": 7})
+            return "end_turn"
+
+        async def delete_session(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _QuietOutputAgent)
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        persist=False,
+        project_root=target,
+        output_format="quiet",
+    )
+
+    captured = capsys.readouterr()
+    assert captured.out == "final answer\n"
+    assert "[tokens] 7 tokens" in captured.err
+    assert "[done]" not in captured.out
+    assert "[done]" not in captured.err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["start", "prompt"])
+async def test_run_prompt_quiet_error_is_single_line_on_stderr(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    phase: str,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+
+    class _FailingAgent:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.session_id = None
+
+        async def start(self, **_kwargs: Any) -> None:
+            if phase == "start":
+                raise RuntimeError("boom\nsecond line")
+            self.session_id = "sid-fail"
+
+        async def send_prompt(self, *_args: Any, **_kwargs: Any) -> str:
+            raise RuntimeError("boom\nsecond line")
+
+        async def delete_session(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _FailingAgent)
+
+    with pytest.raises(typer.Exit) as exit_info:
+        await _run_prompt(
+            "fake-agent",
+            "hello",
+            persist=False,
+            project_root=target,
+            output_format="quiet",
+        )
+
+    assert exit_info.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "error: boom second line\n"
+
+
+def test_prompt_quiet_validation_error_is_single_line_on_stderr(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "--format",
+            "quiet",
+            "prompt",
+            "--config",
+            "bad",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == "error: Invalid --config value 'bad'. Expected key=value.\n"
+    run_prompt.assert_not_awaited()
+
+
+def test_readme_documents_output_format(cli_env: Path) -> None:
+    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+
+    assert "--format" in readme
+    assert '"format"' in readme
+    assert "quiet" in readme
 
 
 @pytest.mark.asyncio
