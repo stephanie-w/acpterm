@@ -66,7 +66,8 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 | `--deny-all` | Deny all permission requests without prompting |
 | `--read-only` | Run the agent in read-only mode (disables file modifications); cannot be combined with permission mode flags |
 | `--no-fs` | Disable client filesystem capabilities (`fs/read_text_file` and `fs/write_text_file`) |
-| `--format <text\|quiet>` | Output format for `prompt` (default: `text`; falls back to `format` in config) |
+| `--format <text\|quiet\|json>` | Output format for `prompt` (default: `text`; falls back to `format` in config) |
+| `--json-strict` | Suppress non-error informational stderr output in `json` mode (requires effective format `json`; exits with code `2` otherwise) |
 
 Pass `--add-dir` repeatedly to expose directories outside `--cwd` without changing
 the session working directory. Reads are allowed from every added root, while
@@ -136,9 +137,9 @@ Set the default output format with `format` in `~/.acpterm/config.json`:
 }
 ```
 
-Valid values are `"text"` (default) and `"quiet"`. The top-level `--format`
-option overrides `format` from config, including `--format text` overriding a
-configured `"format": "quiet"`.
+Valid values are `"text"` (default), `"quiet"`, and `"json"`. The top-level
+`--format` option overrides `format` from config, including `--format text`
+overriding a configured `"format": "quiet"` or `"format": "json"`.
 
 In `quiet` mode, `acpterm prompt` writes only the assistant's raw final text to
 stdout, without Rich Markdown rendering, thinking/tool/mode/model chrome, or
@@ -148,6 +149,29 @@ in shell scripts:
 
 ```bash
 acpterm --format quiet -y prompt -E "Reply with only the word ok" 1>out.txt 2>err.txt
+```
+
+In `json` mode, `acpterm prompt` writes every raw wire-level ACP JSON-RPC
+message exchanged during the run as NDJSON (one compact JSON object per line)
+to stdout, with no wrapper envelope, Rich rendering, or ANSI escape sequences.
+Set it as the default with `"format": "json"` in `~/.acpterm/config.json`:
+
+```json
+{
+  "default_agent": "opencode",
+  "format": "json"
+}
+```
+
+Informational diagnostics such as warnings, verbose wire logs, and usage
+summaries are written to stderr so stdout remains valid NDJSON. Pass
+`--json-strict` to suppress those non-error informational stderr messages;
+error diagnostics are still written to stderr with a non-zero exit code.
+`--json-strict` requires an effective format of `json` (via `--format json` or
+config `"format": "json"`), and exits with code `2` otherwise:
+
+```bash
+acpterm --format json --json-strict -y prompt -E "Reply with only the word ok" 2>err.txt | jq -c '{method: .method, id: .id}'
 ```
 
 ## Structured Agent Definitions & Environment Filtering

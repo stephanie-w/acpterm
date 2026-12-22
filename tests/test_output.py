@@ -43,8 +43,9 @@ def rendered(monkeypatch: pytest.MonkeyPatch) -> StringIO:
     return stream
 
 
-@pytest.fixture
-def quiet_rendered(monkeypatch: pytest.MonkeyPatch) -> tuple[StringIO, StringIO]:
+def _patched_consoles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[StringIO, StringIO]:
     out = StringIO()
     err = StringIO()
     monkeypatch.setattr(
@@ -69,7 +70,20 @@ def quiet_rendered(monkeypatch: pytest.MonkeyPatch) -> tuple[StringIO, StringIO]
             highlight=False,
         ),
     )
+    return out, err
+
+
+@pytest.fixture
+def quiet_rendered(monkeypatch: pytest.MonkeyPatch) -> tuple[StringIO, StringIO]:
+    out, err = _patched_consoles(monkeypatch)
     output.reset_state(output_format="quiet")
+    return out, err
+
+
+@pytest.fixture
+def json_rendered(monkeypatch: pytest.MonkeyPatch) -> tuple[StringIO, StringIO]:
+    out, err = _patched_consoles(monkeypatch)
+    output.reset_state(output_format="json")
     return out, err
 
 
@@ -214,10 +228,186 @@ def test_reset_state_restores_text_mode_after_quiet(
     assert "[mode] build" in rendered.getvalue()
 
 
-@pytest.mark.parametrize("invalid", ["json", "", "QUIET", None])
+@pytest.mark.parametrize("invalid", ["yaml", "", "QUIET", None])
 def test_set_output_format_rejects_invalid_values(invalid: Any) -> None:
     with pytest.raises(ValueError, match="Unsupported output format"):
         output.set_output_format(invalid)
+
+
+def test_set_output_format_accepts_json(rendered: StringIO) -> None:
+    output.set_output_format("json")
+    output.render_session_event(MessageChunkEvent(message_id="m1", text="raw"))
+    output.flush_output()
+
+    assert rendered.getvalue() == ""
+
+
+class _TrackingStream(StringIO):
+    def __init__(self) -> None:
+        super().__init__()
+        self.flush_count = 0
+
+    def flush(self) -> None:
+        self.flush_count += 1
+        super().flush()
+
+
+def test_emit_json_message_writes_compact_ndjson_line_and_flushes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream = _TrackingStream()
+    monkeypatch.setattr(
+        output,
+        "_console",
+        Console(
+            file=stream,
+            width=20,
+            force_terminal=True,
+            color_system="standard",
+            highlight=False,
+        ),
+    )
+    flushes_before = stream.flush_count
+
+    output.emit_json_message(
+        {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"text": "héllo ✓", "items": [1, 2]},
+        }
+    )
+
+    assert stream.getvalue() == (
+        '{"jsonrpc":"2.0","method":"session/update",'
+        '"params":{"text":"héllo ✓","items":[1,2]}}\n'
+    )
+    assert "\x1b" not in stream.getvalue()
+    assert stream.flush_count == flushes_before + 1
+
+
+def test_json_mode_suppresses_stdout_and_reports_usage_on_stderr(
+    json_rendered: tuple[StringIO, StringIO],
+) -> None:
+    out, err = json_rendered
+    output.render_session_event(ThoughtChunkEvent(message_id="t", text="thinking"))
+    output.render_session_event(CurrentModeEvent(current_mode_id="build"))
+    output.render_session_event(ModelConfigEvent(model="gpt-5"))
+    output.render_session_event(
+        ConfigOptionsEvent(options=(("thought_level", "high"),))
+    )
+    output.render_session_event(
+        CompactionUpdateEvent(compaction_id="c", status="in_progress")
+    )
+    output.render_session_event(
+        CompactionSummaryChunkEvent(compaction_id="c", text="summary")
+    )
+    output.render_session_event(
+        ToolCallStartEvent(
+            tool_call_id="tc",
+            title="Run shell",
+            kind="execute",
+            status="pending",
+            name="bash",
+            raw_input=None,
+        )
+    )
+    output.render_session_event(
+        PlanEvent(
+            entries=(
+                acp_schema.PlanEntry(content="step", priority="high", status="pending"),
+            )
+        )
+    )
+    output.display_initial_session_info(
+        acp_schema.NewSessionResponse(
+            session_id="s",
+            modes=acp_schema.SessionModeState(
+                current_mode_id="build",
+                available_modes=[acp_schema.SessionMode(id="build", name="Build")],
+            ),
+            config_options=[
+                acp_schema.SessionConfigOptionSelect(
+                    id="model",
+                    name="Model",
+                    current_value="gpt-5",
+                    options=[
+                        acp_schema.SessionConfigSelectOption(
+                            value="gpt-5", name="GPT-5"
+                        )
+                    ],
+                )
+            ],
+        )
+    )
+    output.render_session_event(
+        UsageEvent(
+            used=100,
+            size=1000,
+            cost=acp_schema.Cost(amount=0.42, currency="USD"),
+        )
+    )
+    output.render_session_event(
+        MessageChunkEvent(message_id="m1", text="**bold** [red]raw[/red] ")
+    )
+    output.flush_output()
+
+    assert out.getvalue() == ""
+
+    output.format_stop_reason("end_turn", usage={"total_tokens": 42})
+
+    assert out.getvalue() == ""
+    assert "[tokens] 42 tokens" in err.getvalue()
+    assert "[context] 100 / 1,000 tokens" in err.getvalue()
+    assert "[cost] $0.42 USD" in err.getvalue()
+    assert "[done]" not in err.getvalue()
+    for label in (
+        "[thinking]",
+        "[tool]",
+        "[mode]",
+        "[model]",
+        "[config]",
+        "[plan]",
+        "[compaction]",
+    ):
+        assert label not in out.getvalue()
+
+
+def test_json_strict_suppresses_usage_and_clears_state(
+    json_rendered: tuple[StringIO, StringIO],
+) -> None:
+    out, err = json_rendered
+    output.reset_state(output_format="json", json_strict=True)
+    output.render_session_event(
+        UsageEvent(
+            used=100,
+            size=1000,
+            cost=acp_schema.Cost(amount=0.42, currency="USD"),
+        )
+    )
+    output.render_session_event(MessageChunkEvent(message_id="m1", text="secret"))
+
+    output.format_stop_reason("end_turn", usage={"total_tokens": 42})
+
+    assert out.getvalue() == ""
+    assert err.getvalue() == ""
+
+    output.set_output_format("quiet")
+    output.format_stop_reason("end_turn")
+
+    assert err.getvalue() == ""
+
+
+def test_reset_state_resets_json_strict(
+    json_rendered: tuple[StringIO, StringIO],
+) -> None:
+    out, err = json_rendered
+    output.reset_state(output_format="json", json_strict=True)
+    output.reset_state(output_format="json")
+
+    output.format_stop_reason("end_turn", usage={"total_tokens": 7})
+
+    assert out.getvalue() == ""
+    assert "[tokens] 7 tokens" in err.getvalue()
 
 
 def test_format_stop_reason_renders_tokens(rendered: StringIO) -> None:

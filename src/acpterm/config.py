@@ -15,7 +15,7 @@ from .hooks import HookDefinition
 CONFIG_FILE = Path.home() / ".acpterm" / "config.json"
 
 type PermissionMode = Literal["approve-all", "approve-reads", "deny-all"]
-type OutputFormat = Literal["text", "quiet"]
+type OutputFormat = Literal["text", "quiet", "json"]
 
 ESSENTIAL_ENV_VARS: frozenset[str] = frozenset(
     {

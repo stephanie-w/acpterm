@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+import json
 from typing import Any
 
 from acp import schema as acp_schema
@@ -43,6 +45,7 @@ __all__ = [
     "_extract_text",
     "_format_content_blocks",
     "display_initial_session_info",
+    "emit_json_message",
     "flush_output",
     "format_session_update",
     "format_stop_reason",
@@ -89,8 +92,11 @@ class _State:
     def __init__(self) -> None:
         self.reset()
 
-    def reset(self, output_format: OutputFormat = "text") -> None:
+    def reset(
+        self, output_format: OutputFormat = "text", *, json_strict: bool = False
+    ) -> None:
         self.output_format: OutputFormat = output_format
+        self.json_strict: bool = json_strict
         self.msg_id: str | None = None
         self.update_type: str | None = None
         self.in_stream: bool = False
@@ -150,17 +156,26 @@ class _State:
 _state = _State()
 
 
-def reset_state(output_format: OutputFormat = "text") -> None:
+def reset_state(
+    output_format: OutputFormat = "text", *, json_strict: bool = False
+) -> None:
     """Reset all streaming display state for a new agent run."""
-    _state.reset(output_format=output_format)
+    _state.reset(output_format=output_format, json_strict=json_strict)
 
 
 def set_output_format(output_format: OutputFormat) -> None:
     """Select the rendering mode used for subsequent session events."""
-    if output_format not in ("text", "quiet"):
+    if output_format not in ("text", "quiet", "json"):
         msg = f"Unsupported output format: {output_format!r}"
         raise ValueError(msg)
     _state.output_format = output_format
+
+
+def emit_json_message(message: Mapping[str, Any]) -> None:
+    """Write one raw ACP JSON-RPC message as a compact NDJSON line to stdout."""
+    line = json.dumps(message, separators=(",", ":"), ensure_ascii=False)
+    _console.file.write(f"{line}\n")
+    _console.file.flush()
 
 
 def flush_output() -> None:
@@ -185,6 +200,16 @@ def render_session_event(event: SessionEvent) -> None:
             case MessageChunkEvent():
                 if event.text:
                     _state.buffer_md(event.message_id, event.text)
+            case UsageEvent():
+                _state._usage = {
+                    "used": event.used,
+                    "size": event.size,
+                    "cost": event.cost,
+                }
+        return
+
+    if _state.output_format == "json":
+        match event:
             case UsageEvent():
                 _state._usage = {
                     "used": event.used,
@@ -357,7 +382,7 @@ def format_session_update(
 
 def display_initial_session_info(session_response: SessionResponse) -> None:
     """Print initial model and mode information from the session load/new response."""
-    if _state.output_format == "quiet":
+    if _state.output_format in ("quiet", "json"):
         return
     # Print mode if present
     current_mode_id = (
@@ -394,6 +419,12 @@ def format_stop_reason(stop_reason: str, usage: dict[str, Any] | None = None) ->
     flush_output()
     if _state.output_format == "quiet":
         _print_usage(usage=usage, console=_err_console, leading_newline=False)
+        return
+    if _state.output_format == "json":
+        if _state.json_strict:
+            _state._usage = None
+        else:
+            _print_usage(usage=usage, console=_err_console, leading_newline=False)
         return
     _print_usage(usage=usage)
     _console.print(f"{_tag('done', 'dim')} {stop_reason}")
