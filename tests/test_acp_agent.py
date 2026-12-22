@@ -2160,6 +2160,18 @@ class _NoConfig:
         return None
 
 
+class _DefaultsConfig:
+    def __init__(self, model: str | None = None, mode: str | None = None) -> None:
+        self._model = model
+        self._mode = mode
+
+    def get_default_model(self, _binary: str | None = None) -> str | None:
+        return self._model
+
+    def get_default_mode(self, _binary: str | None = None) -> str | None:
+        return self._mode
+
+
 def _install_start_harness(
     monkeypatch: pytest.MonkeyPatch, conn: _FakeConnection
 ) -> None:
@@ -2369,22 +2381,66 @@ def _auto_apply_kwargs(kind: str) -> dict[str, Any]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("kind", "expected_warning"),
+    ("kind", "expected_error"),
     [
-        pytest.param("model", "Failed to auto-set model 'gpt-5'", id="auto_set_model"),
-        pytest.param("mode", "Failed to auto-set mode 'build'", id="auto_set_mode"),
+        pytest.param("model", "Failed to set model 'gpt-5'", id="auto_set_model"),
+        pytest.param("mode", "Failed to set mode 'build'", id="auto_set_mode"),
     ],
 )
-async def test_start_auto_apply_request_error_warns_and_keeps_session(
+async def test_start_auto_apply_request_error_explicit_override_fails_and_stops(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
-    expected_warning: str,
+    expected_error: str,
 ) -> None:
     agent, conn, transport, stream = _prepare_auto_apply_start(monkeypatch, tmp_path)
     _fail_auto_apply(conn, kind, RequestError(-32000, "auth required"))
 
-    await agent.start(load_existing=False, **_auto_apply_kwargs(kind))
+    with pytest.raises(RuntimeError) as info:
+        await agent.start(load_existing=False, **_auto_apply_kwargs(kind))
+
+    assert expected_error in str(info.value)
+    assert "auth required" in str(info.value)
+    assert "Failed to auto-set" not in stream.getvalue()
+    conn.close.assert_awaited_once_with()
+    assert transport.exit_count == 1
+    assert agent.session_id is None
+    assert agent._conn is None
+    assert agent._transport_ctx is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "defaults", "expected_warning"),
+    [
+        pytest.param(
+            "model",
+            {"model": "gpt-5"},
+            "Failed to auto-set model 'gpt-5'",
+            id="auto_set_model",
+        ),
+        pytest.param(
+            "mode",
+            {"mode": "build"},
+            "Failed to auto-set mode 'build'",
+            id="auto_set_mode",
+        ),
+    ],
+)
+async def test_start_auto_apply_request_error_config_default_warns_and_keeps_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    defaults: dict[str, str],
+    expected_warning: str,
+) -> None:
+    agent, conn, transport, stream = _prepare_auto_apply_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "acpterm.config.Config.load", lambda: _DefaultsConfig(**defaults)
+    )
+    _fail_auto_apply(conn, kind, RequestError(-32000, "auth required"))
+
+    await agent.start(load_existing=False)
 
     assert expected_warning in stream.getvalue()
     assert agent.session_id == "fresh"
@@ -2415,6 +2471,139 @@ async def test_start_auto_apply_unexpected_error_propagates_and_stops(
     assert agent.session_id is None
     assert agent._conn is None
     assert agent._transport_ctx is None
+
+
+def _model_config_options(models: list[str]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "model",
+            "name": "Model",
+            "type": "select",
+            "current_value": models[0],
+            "options": [{"id": model, "name": model} for model in models],
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "expected_fragment"),
+    [
+        pytest.param(
+            "gpt-5-min",
+            "Did you mean 'gpt-5-mini'?",
+            id="fuzzy_suggestion",
+        ),
+        pytest.param(
+            "totally-unknown",
+            "Available models: gpt-5-mini, claude-sonnet",
+            id="available_models",
+        ),
+    ],
+)
+async def test_start_model_override_invalid_fails_and_stops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requested: str,
+    expected_fragment: str,
+) -> None:
+    agent, conn, transport, stream = _prepare_auto_apply_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "acpterm.agent_cache.get_config_options",
+        lambda *_args, **_kwargs: _model_config_options(
+            ["gpt-5-mini", "claude-sonnet"]
+        ),
+    )
+
+    with pytest.raises(ValueError) as info:
+        await agent.start(load_existing=False, model_override=requested)
+
+    message = str(info.value)
+    assert (
+        f"Model '{requested}' is not recognized for agent '{agent.agent_binary}'"
+        in message
+    )
+    assert expected_fragment in message
+    assert "Warning" not in message
+    conn.set_config_option.assert_not_awaited()
+    conn._conn.send_request.assert_not_awaited()
+    assert "Warning" not in stream.getvalue()
+    conn.close.assert_awaited_once_with()
+    assert transport.exit_count == 1
+    assert agent.session_id is None
+
+
+@pytest.mark.asyncio
+async def test_start_model_override_invalid_fails_when_silent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    monkeypatch.setattr(
+        "acpterm.agent_cache.get_config_options",
+        lambda *_args, **_kwargs: _model_config_options(
+            ["gpt-5-mini", "claude-sonnet"]
+        ),
+    )
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    with pytest.raises(ValueError, match="Did you mean 'gpt-5-mini'\\?"):
+        await agent.start(load_existing=False, model_override="gpt-5-min")
+
+    conn.set_config_option.assert_not_awaited()
+    conn._conn.send_request.assert_not_awaited()
+    assert agent.session_id is None
+
+
+@pytest.mark.asyncio
+async def test_start_default_model_invalid_warns_and_keeps_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, conn, transport, stream = _prepare_auto_apply_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "acpterm.agent_cache.get_config_options",
+        lambda *_args, **_kwargs: _model_config_options(
+            ["gpt-5-mini", "claude-sonnet"]
+        ),
+    )
+    monkeypatch.setattr(
+        "acpterm.config.Config.load", lambda: _DefaultsConfig(model="gpt-5-min")
+    )
+
+    await agent.start(load_existing=False)
+
+    text = stream.getvalue()
+    assert "Warning: Model 'gpt-5-min' is not recognized" in text
+    assert "Did you mean 'gpt-5-mini'?" in text
+    conn.set_config_option.assert_not_awaited()
+    conn._conn.send_request.assert_not_awaited()
+    assert agent.session_id == "fresh"
+    conn.close.assert_not_awaited()
+    assert transport.exit_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_override", ["", None])
+async def test_start_empty_model_override_is_treated_as_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_override: str | None
+) -> None:
+    agent, conn, transport, _stream = _prepare_auto_apply_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "acpterm.agent_cache.get_config_options",
+        lambda *_args, **_kwargs: _model_config_options(
+            ["gpt-5-mini", "claude-sonnet"]
+        ),
+    )
+
+    await agent.start(load_existing=False, model_override=empty_override)
+
+    conn.set_config_option.assert_not_awaited()
+    conn._conn.send_request.assert_not_awaited()
+    assert agent.session_id == "fresh"
+    conn.close.assert_not_awaited()
+    assert transport.exit_count == 0
 
 
 def test_import_does_not_modify_warning_filters() -> None:
@@ -4914,48 +5103,78 @@ async def test_start_config_overrides_coerces_select_and_boolean(
 
 
 @pytest.mark.asyncio
-async def test_start_config_override_unknown_option_warns_and_skips(
+async def test_start_config_override_unknown_option_fails_and_stops(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agent, conn, stream = _config_start_agent(
         monkeypatch, tmp_path, known_options=_known_config_options()
     )
 
-    await agent.start(load_existing=False, config_overrides={"thought_levl": "medium"})
+    with pytest.raises(ValueError) as info:
+        await agent.start(
+            load_existing=False, config_overrides={"thought_levl": "medium"}
+        )
 
+    message = str(info.value)
     conn.set_config_option.assert_not_awaited()
-    assert "Config option 'thought_levl' is not recognized" in stream.getvalue()
-    assert "Did you mean 'thought_level'?" in stream.getvalue()
+    assert "Config option 'thought_levl' is not recognized" in message
+    assert "Did you mean 'thought_level'?" in message
+    assert "Warning" not in message
+    assert "Warning" not in stream.getvalue()
+    assert agent.session_id is None
+    conn.close.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
-async def test_start_config_override_invalid_select_value_warns_and_skips(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("raw_value", "expected_fragment"),
+    [
+        pytest.param("zzz", "Available values: low, medium, high", id="available"),
+        pytest.param("hgh", "Did you mean 'high'?", id="fuzzy"),
+    ],
+)
+async def test_start_config_override_invalid_select_value_fails_and_stops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_value: str,
+    expected_fragment: str,
 ) -> None:
     agent, conn, stream = _config_start_agent(
         monkeypatch, tmp_path, known_options=_known_config_options()
     )
 
-    await agent.start(load_existing=False, config_overrides={"thought_level": "zzz"})
+    with pytest.raises(ValueError) as info:
+        await agent.start(
+            load_existing=False, config_overrides={"thought_level": raw_value}
+        )
 
+    message = str(info.value)
     conn.set_config_option.assert_not_awaited()
-    assert "Available values: low, medium, high" in stream.getvalue()
+    assert expected_fragment in message
+    assert "Warning" not in message
+    assert "Warning" not in stream.getvalue()
+    assert agent.session_id is None
+    conn.close.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
-async def test_start_config_override_invalid_boolean_value_warns_and_skips(
+async def test_start_config_override_invalid_boolean_value_fails_and_stops(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agent, conn, stream = _config_start_agent(
         monkeypatch, tmp_path, known_options=_known_config_options()
     )
 
-    await agent.start(load_existing=False, config_overrides={"auto_approve": "yes"})
+    with pytest.raises(ValueError) as info:
+        await agent.start(load_existing=False, config_overrides={"auto_approve": "yes"})
 
     conn.set_config_option.assert_not_awaited()
-    assert (
-        "Boolean option 'auto_approve' expects 'true' or 'false'" in stream.getvalue()
+    assert "Boolean option 'auto_approve' expects 'true' or 'false', got 'yes'." in str(
+        info.value
     )
+    assert "Warning" not in stream.getvalue()
+    assert agent.session_id is None
+    conn.close.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
@@ -5009,19 +5228,23 @@ async def test_start_config_override_without_known_options_passes_through(
 
 
 @pytest.mark.asyncio
-async def test_start_config_override_request_error_warns_without_aborting(
+async def test_start_config_override_request_error_fails_and_stops(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agent, conn, stream = _config_start_agent(monkeypatch, tmp_path, known_options=[])
     conn.set_config_option.side_effect = RequestError(-32000, "unsupported")
 
-    await agent.start(load_existing=False, config_overrides={"thought_level": "high"})
+    with pytest.raises(RuntimeError) as info:
+        await agent.start(
+            load_existing=False, config_overrides={"thought_level": "high"}
+        )
 
-    assert agent.session_id == "fresh"
-    assert (
-        "Warning: Failed to set config option 'thought_level' to 'high'"
-        in stream.getvalue()
-    )
+    message = str(info.value)
+    assert "Failed to set config option 'thought_level' to 'high'" in message
+    assert "unsupported" in message
+    assert "Warning" not in stream.getvalue()
+    assert agent.session_id is None
+    conn.close.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
@@ -5406,7 +5629,7 @@ def test_resolve_mode_id_precedence(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("requested", "available_modes", "expected_warning"),
+    ("requested", "available_modes", "expected_fragment"),
     [
         pytest.param(
             "totally-unknown",
@@ -5422,23 +5645,52 @@ def test_resolve_mode_id_precedence(
         ),
     ],
 )
-async def test_start_mode_fallback_warns_without_setting(
+async def test_start_mode_override_invalid_fails_without_setting(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     requested: str,
     available_modes: list[dict[str, Any]],
-    expected_warning: str,
+    expected_fragment: str,
 ) -> None:
     agent, conn, stream, _events = _prepare_mode_start(
         monkeypatch, tmp_path, {"available_modes": available_modes}
     )
 
-    await agent.start(load_existing=False, mode_override=requested)
+    with pytest.raises(ValueError) as info:
+        await agent.start(load_existing=False, mode_override=requested)
 
+    message = str(info.value)
     conn.set_session_mode.assert_not_awaited()
+    assert "Mode '" + requested + "' is not recognized" in message
+    assert expected_fragment in message
+    assert "Warning" not in message
+    assert "Warning" not in stream.getvalue()
+    assert agent.session_id is None
+    conn.close.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_start_default_mode_invalid_warns_and_keeps_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, conn, transport, stream = _prepare_auto_apply_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "acpterm.agent_cache.get_modes",
+        lambda *_args, **_kwargs: {"available_modes": [{"id": "plan", "name": "Plan"}]},
+    )
+    monkeypatch.setattr(
+        "acpterm.config.Config.load", lambda: _DefaultsConfig(mode="plna")
+    )
+
+    await agent.start(load_existing=False)
+
     text = stream.getvalue()
-    assert "is not recognized" in text
-    assert expected_warning in text
+    assert "Warning: Mode 'plna' is not recognized" in text
+    assert "Did you mean 'plan'?" in text
+    conn.set_session_mode.assert_not_awaited()
+    assert agent.session_id == "fresh"
+    conn.close.assert_not_awaited()
+    assert transport.exit_count == 0
 
 
 @pytest.mark.asyncio

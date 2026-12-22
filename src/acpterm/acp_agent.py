@@ -1339,6 +1339,7 @@ class ACPAgent:
         from . import agent_cache
         from .config import Config
 
+        is_explicit_model = bool(model_override)
         model_to_set = model_override
         if not model_to_set:
             with contextlib.suppress(Exception):
@@ -1358,22 +1359,32 @@ class ACPAgent:
                 matches = difflib.get_close_matches(
                     model_to_set, valid_models, n=1, cutoff=0.5
                 )
+                if matches:
+                    message = (
+                        f"Model '{model_to_set}' is not recognized for agent"
+                        f" '{self.agent_binary}'. Did you mean '{matches[0]}'?"
+                    )
+                else:
+                    message = (
+                        f"Model '{model_to_set}' is not recognized for agent"
+                        f" '{self.agent_binary}'. Available models:"
+                        f" {', '.join(valid_models)}"
+                    )
+                if is_explicit_model:
+                    raise ValueError(message)
                 if not self._silent:
-                    if matches:
-                        _console.print(
-                            f"[yellow]Warning: Model '{model_to_set}' is not recognized for agent '{self.agent_binary}'. Did you mean '{matches[0]}'?[/yellow]"
-                        )
-                    else:
-                        _console.print(
-                            f"[yellow]Warning: Model '{model_to_set}' is not recognized for agent '{self.agent_binary}'. Available models: {', '.join(valid_models)}[/yellow]"
-                        )
+                    _console.print(f"[yellow]Warning: {message}[/yellow]")
             else:
                 try:
                     await self.set_model(model_to_set)
                     if not self._silent:
                         render_session_event(ModelConfigEvent(model=model_to_set))
                 except RequestError as e:
-                    # Do not fail start if setting the model fails (e.g. unsupported option/method)
+                    if is_explicit_model:
+                        raise RuntimeError(
+                            f"Failed to set model '{model_to_set}': {e}"
+                        ) from e
+                    # Do not fail start if setting a config default fails
                     if not self._silent:
                         _console.print(
                             f"[yellow]Warning: Failed to auto-set model"
@@ -1381,6 +1392,7 @@ class ACPAgent:
                         )
 
         # Apply mode override or config-defined default mode if set
+        is_explicit_mode = bool(mode_override)
         mode_to_set = mode_override
         if not mode_to_set:
             with contextlib.suppress(Exception):
@@ -1410,15 +1422,21 @@ class ACPAgent:
                 matches = difflib.get_close_matches(
                     mode_to_set, valid_modes, n=1, cutoff=0.5
                 )
+                if matches:
+                    message = (
+                        f"Mode '{mode_to_set}' is not recognized for agent"
+                        f" '{self.agent_binary}'. Did you mean '{matches[0]}'?"
+                    )
+                else:
+                    message = (
+                        f"Mode '{mode_to_set}' is not recognized for agent"
+                        f" '{self.agent_binary}'. Available modes:"
+                        f" {', '.join(valid_modes)}"
+                    )
+                if is_explicit_mode:
+                    raise ValueError(message)
                 if not self._silent:
-                    if matches:
-                        _console.print(
-                            f"[yellow]Warning: Mode '{mode_to_set}' is not recognized for agent '{self.agent_binary}'. Did you mean '{matches[0]}'?[/yellow]"
-                        )
-                    else:
-                        _console.print(
-                            f"[yellow]Warning: Mode '{mode_to_set}' is not recognized for agent '{self.agent_binary}'. Available modes: {', '.join(valid_modes)}[/yellow]"
-                        )
+                    _console.print(f"[yellow]Warning: {message}[/yellow]")
             else:
                 target_mode = (
                     resolved_mode if resolved_mode is not None else mode_to_set
@@ -1430,7 +1448,11 @@ class ACPAgent:
                             CurrentModeEvent(current_mode_id=target_mode)
                         )
                 except RequestError as e:
-                    # Do not fail start if setting the mode fails (e.g. unsupported option/method)
+                    if is_explicit_mode:
+                        raise RuntimeError(
+                            f"Failed to set mode '{target_mode}': {e}"
+                        ) from e
+                    # Do not fail start if setting a config default fails
                     if not self._silent:
                         _console.print(
                             f"[yellow]Warning: Failed to auto-set mode"
@@ -1447,19 +1469,22 @@ class ACPAgent:
                 if known_by_id:
                     option = known_by_id.get(config_id)
                     if option is None:
-                        if not self._silent:
-                            matches = difflib.get_close_matches(
-                                config_id, list(known_by_id), n=1, cutoff=0.5
+                        matches = difflib.get_close_matches(
+                            config_id, list(known_by_id), n=1, cutoff=0.5
+                        )
+                        if matches:
+                            message = (
+                                f"Config option '{config_id}' is not recognized for"
+                                f" agent '{self.agent_binary}'. Did you mean"
+                                f" '{matches[0]}'?"
                             )
-                            if matches:
-                                _console.print(
-                                    f"[yellow]Warning: Config option '{config_id}' is not recognized for agent '{self.agent_binary}'. Did you mean '{matches[0]}'?[/yellow]"
-                                )
-                            else:
-                                _console.print(
-                                    f"[yellow]Warning: Config option '{config_id}' is not recognized for agent '{self.agent_binary}'. Available options: {', '.join(known_by_id)}[/yellow]"
-                                )
-                        continue
+                        else:
+                            message = (
+                                f"Config option '{config_id}' is not recognized for"
+                                f" agent '{self.agent_binary}'. Available options:"
+                                f" {', '.join(known_by_id)}"
+                            )
+                        raise ValueError(message)
 
                     option_type = option.get("type")
                     if option_type == "boolean":
@@ -1471,11 +1496,10 @@ class ACPAgent:
                         ):
                             coerced = raw_value.lower() == "true"
                         else:
-                            if not self._silent:
-                                _console.print(
-                                    f"[yellow]Warning: Boolean option '{config_id}' expects 'true' or 'false', got '{raw_value}'.[/yellow]"
-                                )
-                            continue
+                            raise ValueError(
+                                f"Boolean option '{config_id}' expects 'true' or"
+                                f" 'false', got '{raw_value}'."
+                            )
                     elif option_type == "select":
                         coerced = (
                             "true"
@@ -1494,19 +1518,24 @@ class ACPAgent:
                             and isinstance(coerced, str)
                             and coerced not in allowed_values
                         ):
-                            if not self._silent:
-                                matches = difflib.get_close_matches(
-                                    coerced, allowed_values, n=1, cutoff=0.5
+                            matches = difflib.get_close_matches(
+                                coerced, allowed_values, n=1, cutoff=0.5
+                            )
+                            if matches:
+                                message = (
+                                    f"Config option '{config_id}' value '{coerced}'"
+                                    f" is not recognized for agent"
+                                    f" '{self.agent_binary}'. Did you mean"
+                                    f" '{matches[0]}'?"
                                 )
-                                if matches:
-                                    _console.print(
-                                        f"[yellow]Warning: Config option '{config_id}' value '{coerced}' is not recognized for agent '{self.agent_binary}'. Did you mean '{matches[0]}'?[/yellow]"
-                                    )
-                                else:
-                                    _console.print(
-                                        f"[yellow]Warning: Config option '{config_id}' value '{coerced}' is not recognized for agent '{self.agent_binary}'. Available values: {', '.join(allowed_values)}[/yellow]"
-                                    )
-                            continue
+                            else:
+                                message = (
+                                    f"Config option '{config_id}' value '{coerced}'"
+                                    f" is not recognized for agent"
+                                    f" '{self.agent_binary}'. Available values:"
+                                    f" {', '.join(allowed_values)}"
+                                )
+                            raise ValueError(message)
 
                 try:
                     await self.set_config_option(config_id, coerced)
@@ -1518,10 +1547,9 @@ class ACPAgent:
                                 ConfigOptionsEvent(options=((config_id, coerced),))
                             )
                 except RequestError as e:
-                    if not self._silent:
-                        _console.print(
-                            f"[yellow]Warning: Failed to set config option '{config_id}' to '{coerced}': {e}[/yellow]"
-                        )
+                    raise RuntimeError(
+                        f"Failed to set config option '{config_id}' to '{coerced}': {e}"
+                    ) from e
 
     async def send_prompt(
         self, prompt: str, resources: list[Path] | None = None

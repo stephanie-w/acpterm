@@ -1331,6 +1331,60 @@ async def test_run_prompt_fork_start_error_exits_1_and_stops(
     assert created[0].stopped is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start_error", "expected_fragment"),
+    [
+        (
+            ValueError(
+                "Model 'bad' is not recognized for agent 'fake-agent'. Available models: good"
+            ),
+            "Model 'bad' is not recognized for agent 'fake-agent'",
+        ),
+        (
+            RuntimeError("Failed to set model 'bad': rejected"),
+            "Failed to set model 'bad': rejected",
+        ),
+    ],
+    ids=["value-error", "runtime-error"],
+)
+async def test_run_prompt_override_start_error_exits_1_without_saving_or_sending(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    start_error: Exception,
+    expected_fragment: str,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    created = _install_fork_agent(monkeypatch)
+    monkeypatch.setattr(_FakeForkAgent, "start_error", start_error)
+    send_prompt = AsyncMock()
+    monkeypatch.setattr(_FakeForkAgent, "send_prompt", send_prompt)
+    save = MagicMock()
+    monkeypatch.setattr(session_store, "save", save)
+
+    with pytest.raises(typer.Exit) as exit_info:
+        await _run_prompt(
+            "fake-agent",
+            "hello",
+            persist=True,
+            model_override="bad",
+            project_root=target,
+        )
+
+    assert exit_info.value.exit_code == 1
+    captured = capsys.readouterr().out
+    assert "[error]" in captured
+    assert captured.count("[error]") == 1
+    assert expected_fragment in captured
+    assert "Traceback" not in captured
+    send_prompt.assert_not_awaited()
+    save.assert_not_called()
+    assert created[0].stopped is True
+
+
 class _FakeSetModelAgent:
     def __init__(self, **_kwargs: object) -> None:
         self.session_id: str | None = None

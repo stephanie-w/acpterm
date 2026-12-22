@@ -149,7 +149,7 @@ reading stale state from the previous run.
 
 ## Model & Mode Customization
 
-> **Note:** `-m`/`--model` works via either `session/set_config_option` (standard) or `session/set_model` (newer protocol). Support varies by agent — opencode v1.2.24 supports `session/set_model` but not the older method. If an agent supports neither, the flag is silently ignored.
+> **Note:** `-m`/`--model` works via either `session/set_config_option` (standard) or `session/set_model` (newer protocol). Support varies by agent — opencode v1.2.24 supports `session/set_model` but not the older method. If an explicit `-m`/`--model` or `--mode` override is unrecognized or rejected by the agent, `acpterm` fails fast with an error and a non-zero exit code. Stale `default_models`/`default_modes` defaults in `~/.acpterm/config.json` still log a warning and continue.
 
 You can customize the LLM model and agent operating mode in two ways:
 
@@ -205,7 +205,7 @@ acpterm -a agy prompt --config thought_level=medium "explain this repository"
 acpterm -a agy prompt --config thought_level=high --config auto_approve=true "plan the refactor"
 ```
 
-Unknown option IDs or invalid values produce a warning with close-match suggestions and are skipped, so the prompt still runs. Boolean options are rendered as `[config] auto_approve=true`, separate from `[model]` updates.
+Explicit `--config` overrides fail fast: unknown option IDs or invalid values produce an error with close-match suggestions and a non-zero exit code without sending the prompt. Stale `default_models` and `default_modes` defaults from `~/.acpterm/config.json` remain non-fatal warnings. Boolean options are rendered as `[config] auto_approve=true`, separate from `[model]` updates.
 
 ### Non-Interactive Python API
 
