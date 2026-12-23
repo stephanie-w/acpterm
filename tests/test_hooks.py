@@ -14,8 +14,11 @@ from rich.console import Console
 
 from acpterm.hooks import (
     _MAX_ENV_BYTES,
+    _sanitize_hook_reason,
+    evaluate_permission_hook,
     HookDefinition,
     HookEvent,
+    PermissionHookResult,
     run_hooks,
     run_permission_hook,
 )
@@ -190,6 +193,224 @@ async def test_denial_log_stays_visible_when_silent(
 
     assert result == 1
     assert "Denied by policy hook" in stream.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "expected_code", "expected_reason"),
+    [
+        ("exit 0", 0, None),
+        ("exit 1", 1, None),
+        ("printf 'blocked rm' >&2; exit 1", 1, "blocked rm"),
+        ("exit 2", 2, None),
+        ("printf 'ignored' >&2; exit 2", 2, None),
+        ("exit 42", 1, "exited with unexpected code 42"),
+        (
+            "printf 'bad policy' >&2; exit 42",
+            1,
+            "exited with unexpected code 42: bad policy",
+        ),
+        ("printf ' \\n\\t ' >&2; exit 1", 1, None),
+    ],
+    ids=[
+        "allow",
+        "deny-without-stderr",
+        "deny-with-stderr",
+        "fallback",
+        "fallback-ignores-stderr",
+        "unexpected-without-stderr",
+        "unexpected-with-stderr",
+        "blank-stderr",
+    ],
+)
+async def test_evaluate_permission_hook_returns_structured_result(
+    command: str,
+    expected_code: int,
+    expected_reason: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Structured evaluation captures the exit code, label, and sanitized reason."""
+    _capture_console(monkeypatch)
+
+    result = await evaluate_permission_hook(
+        _permission_event(tmp_path), _permission_hooks(command)
+    )
+
+    assert result == PermissionHookResult(
+        code=expected_code,
+        hook_label="hook-0",
+        reason=expected_reason,
+    )
+
+
+@pytest.mark.asyncio
+async def test_evaluate_permission_hook_launch_error_returns_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Launch failures fail closed with a sanitized error summary as the reason."""
+    real_create = asyncio.create_subprocess_shell
+
+    async def flaky_create(command: str, **kwargs: Any) -> Any:
+        if command == "cannot-launch":
+            raise OSError("boom")
+        return await real_create(command, **kwargs)
+
+    monkeypatch.setattr("acpterm.hooks.asyncio.create_subprocess_shell", flaky_create)
+    stream = _capture_console(monkeypatch)
+
+    result = await evaluate_permission_hook(
+        _permission_event(tmp_path),
+        [HookDefinition(name="launcher", on="permission", run="cannot-launch")],
+    )
+
+    assert result == PermissionHookResult(
+        code=1,
+        hook_label="launcher",
+        reason="OSError: boom",
+    )
+    assert "OSError: boom" in stream.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_run_permission_hook_returns_code_from_structured_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The legacy integer API delegates to structured evaluation."""
+    _capture_console(monkeypatch)
+    hooks = _permission_hooks("printf 'blocked rm' >&2; exit 1")
+
+    result = await evaluate_permission_hook(_permission_event(tmp_path), hooks)
+
+    assert result == PermissionHookResult(
+        code=1, hook_label="hook-0", reason="blocked rm"
+    )
+    assert await run_permission_hook(_permission_event(tmp_path), hooks) == 1
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (b"bad \xff byte", "bad \ufffd byte"),
+        (b"\x1b[31mblocked\x1b[0m", "blocked"),
+        (b"\x1b]0;window title\x07blocked", "blocked"),
+        (b"\x1b]0;window title\x1b\\blocked", "blocked"),
+        (b"\x1bMblocked", "blocked"),
+        ("line1\r\nline2\r\tline3", "line1 line2 line3"),
+        ("a\x00b\x07c\x7fd\x80e\x9ff", "abcdef"),
+        ("a   b\t\tc", "a b c"),
+        ("[red]markup[/red]", "[red]markup[/red]"),
+        ("", None),
+        (b"", None),
+        (" \n\t\r\x1b[31m  \x00", None),
+        (b"\x1b]0;title\x07 \x1b[0m", None),
+    ],
+    ids=[
+        "invalid-utf8",
+        "csi",
+        "osc-bel",
+        "osc-st",
+        "two-byte-esc",
+        "newlines-tabs",
+        "c0-del-c1",
+        "collapse-spaces",
+        "literal-markup",
+        "empty-str",
+        "empty-bytes",
+        "whitespace-controls-only",
+        "ansi-only",
+    ],
+)
+def test_sanitize_hook_reason(raw: bytes | str, expected: str | None) -> None:
+    assert _sanitize_hook_reason(raw) == expected
+
+
+def test_sanitize_hook_reason_bounds_length_without_touching_exact_limit() -> None:
+    exact = "x" * 500
+    assert _sanitize_hook_reason(exact) == exact
+
+    bounded = _sanitize_hook_reason("y" * 501)
+    assert bounded == ("y" * 497) + "..."
+    assert bounded is not None
+    assert len(bounded) == 500
+
+    assert _sanitize_hook_reason("abcdef", max_chars=5) == "ab..."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "label", "expected_fragment"),
+    [
+        (
+            "printf '[blue]blocked[/blue]' >&2; exit 1",
+            "[red]evil[/red]",
+            "Denied by policy hook '[red]evil[/red]': [blue]blocked[/blue]",
+        ),
+        (
+            "printf '[blue]broken[/blue]' >&2; exit 7",
+            "[red]warn[/red]",
+            "Permission hook '[red]warn[/red]'",
+        ),
+        (
+            "printf '[blue]broken[/blue]' >&2; exit 7",
+            "[red]warn[/red]",
+            "exited with unexpected code 7: [blue]broken[/blue]",
+        ),
+    ],
+    ids=["denial-label-and-reason", "warning-label", "warning-reason"],
+)
+async def test_permission_hook_logs_escape_rich_markup(
+    command: str,
+    label: str,
+    expected_fragment: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Untrusted hook names and stderr cannot inject Rich markup."""
+    stream = _capture_console(monkeypatch)
+    hooks = [HookDefinition(name=label, on="permission", run=command)]
+
+    await evaluate_permission_hook(_permission_event(tmp_path), hooks)
+
+    assert expected_fragment in stream.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verbose", [False, True], ids=["silent", "verbose"])
+@pytest.mark.parametrize(
+    ("command", "expected_line", "with_reason"),
+    [
+        (
+            "printf 'blocked destructive command: rm' >&2; exit 1",
+            "Denied by policy hook 'hook-0': blocked destructive command: rm",
+            True,
+        ),
+        ("exit 1", "Denied by policy hook 'hook-0'", False),
+    ],
+    ids=["with-reason", "without-reason"],
+)
+async def test_denial_console_output_includes_reason_only_when_present(
+    command: str,
+    expected_line: str,
+    with_reason: bool,
+    verbose: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Denial output stays visible and appends the reason only when non-empty."""
+    stream = _capture_console(monkeypatch)
+
+    result = await run_permission_hook(
+        _permission_event(tmp_path), _permission_hooks(command), verbose=verbose
+    )
+
+    output = stream.getvalue()
+    assert result == 1
+    assert expected_line in output
+    if with_reason:
+        assert "blocked destructive command: rm" in output
+    else:
+        assert "Denied by policy hook 'hook-0':" not in output
 
 
 @pytest.mark.asyncio

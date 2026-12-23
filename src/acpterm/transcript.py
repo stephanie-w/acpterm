@@ -206,9 +206,22 @@ class TranscriptRecorder:
             entry["range"] = range_str
         self.file_operations.append(entry)
 
-    def add_permission(self, title: str, kind: str, outcome: str) -> None:
-        """Record a permission request and its outcome."""
-        self.permissions.append({"title": title, "kind": kind, "outcome": outcome})
+    def add_permission(
+        self,
+        title: str,
+        kind: str,
+        outcome: str,
+        *,
+        source: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """Record a permission request and its outcome, with optional denial details."""
+        entry: dict[str, str] = {"title": title, "kind": kind, "outcome": outcome}
+        if source:
+            entry["source"] = source
+        if reason:
+            entry["reason"] = reason
+        self.permissions.append(entry)
 
     def record_event(self, event: SessionEvent) -> None:
         """Record a normalized session event."""
@@ -353,7 +366,12 @@ class TranscriptRecorder:
                 kind = perm["kind"]
                 outcome = perm["outcome"]
                 icon = "✅" if outcome == "approved" else "❌"
-                lines.append(f"- {icon} **{title}** ({kind}) — {outcome}")
+                line = f"- {icon} **{title}** ({kind}) — {outcome}"
+                if perm.get("source"):
+                    line += f" ({perm['source']})"
+                if perm.get("reason"):
+                    line += f": {perm['reason']}"
+                lines.append(line)
             lines.append("")
 
         if self.messages:

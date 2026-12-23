@@ -23,6 +23,32 @@ Your policy script communicates its decision to `acpterm` via exit codes:
 | **`2`** | **Fallback** | Prompts the user interactively in the terminal (`Allow? [y/N]`). |
 | **Any other code / error** | **Fail Closed** | Auto-denies the action; a hook that crashes, cannot be launched, or exits unexpectedly is never treated as approval or fallback. |
 
+### Denial Reasons
+
+When a policy script exits with code `1`, any message it writes to `stderr` is
+captured and sanitized (terminal escape sequences and control characters are
+stripped, whitespace is collapsed, and the text is bounded to 500 characters).
+The reason is appended to `[perm:denied]` console output and recorded in
+exported Markdown transcripts under `## Permissions`, along with the blocking
+hook name:
+
+```bash
+#!/usr/bin/env bash
+echo "blocked destructive command: rm" >&2
+exit 1
+```
+
+```text
+[perm:denied] Denied by policy hook './deny_rm.sh': blocked destructive command: rm
+```
+
+```markdown
+- ❌ **Run rm** (execute) — denied (./deny_rm.sh): blocked destructive command: rm
+```
+
+Unexpected exit codes and launch failures also surface a fail-closed denial
+reason in the same places.
+
 ---
 
 ## 🚀 Setting Up `scripts/command_whitelist.py`
