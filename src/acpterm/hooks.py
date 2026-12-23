@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -12,11 +13,17 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 from rich.console import Console
+from rich.markup import escape
 
 
 _console = Console(highlight=False)
 
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[^\x1b]"
+)
 
 # Linux execve() enforces MAX_ARG_STRLEN (128 KiB) per individual argv/envp entry.
 # Cap hook environment variable payloads well below that limit so large tool
@@ -55,6 +62,38 @@ class HookEvent(BaseModel):
     duration_seconds: float | None = None
     cwd: Path = Field(default_factory=Path.cwd)
     extra: dict[str, Any] = Field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PermissionHookResult:
+    """Structured result of evaluating permission hooks."""
+
+    code: int
+    hook_label: str
+    reason: str | None = None
+
+
+def _sanitize_hook_reason(raw: bytes | str, *, max_chars: int = 500) -> str | None:
+    """Turn hook stderr into a bounded single-line denial reason.
+
+    Removes terminal escape sequences and control characters so untrusted hook
+    output cannot manipulate logs or transcript rendering. Returns ``None`` when
+    no printable content remains.
+    """
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+    text = _ANSI_ESCAPE_RE.sub("", text)
+    text = re.sub(r"\r\n|\r|\n|\t", " ", text)
+    text = "".join(
+        char
+        for char in text
+        if not (ord(char) < 0x20 or ord(char) == 0x7F or 0x80 <= ord(char) <= 0x9F)
+    )
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return None
+    if len(text) > max_chars:
+        return text[: max(0, max_chars - 3)] + "..."
+    return text
 
 
 type JsonValue = (
@@ -294,13 +333,13 @@ async def run_hooks(
     return chained_prompts
 
 
-async def run_permission_hook(
+async def evaluate_permission_hook(
     event: HookEvent,
     hooks: list[HookDefinition],
     *,
     verbose: bool = False,
-) -> int | None:
-    """Evaluate permission hooks for a permission event.
+) -> PermissionHookResult | None:
+    """Evaluate permission hooks and preserve denial details.
 
     Args:
         event: The HookEvent containing permission details in `extra`.
@@ -308,10 +347,11 @@ async def run_permission_hook(
         verbose: Whether to print detailed execution logs.
 
     Returns:
-        int | None: Exit code of the first matching hook with a defined policy
-        (0 = allow, 1 = deny, 2 = fallback), or None if no matching hook produced
-        one. Any other exit code, or a failure to launch/communicate with the
-        hook, is treated as a deny (1) so a broken policy fails closed.
+        PermissionHookResult | None: The first matching hook's decision
+        (0 = allow, 1 = deny, 2 = fallback) with its label and sanitized denial
+        reason, or None if no matching hook produced one. Any other exit code,
+        or a failure to launch/communicate with the hook, is treated as a deny
+        (1) so a broken policy fails closed.
     """
     matching_hooks = [h for h in hooks if h.on == "permission"]
     if not matching_hooks:
@@ -356,18 +396,19 @@ async def run_permission_hook(
 
     for hook in matching_hooks:
         hook_label = hook.name or hook.run or "permission_hook"
+        safe_label = escape(hook_label)
 
         if hook.condition and not _eval_condition(hook.condition, context):
             if verbose:
                 _console.print(
-                    f"[dim][hook][/dim] Skipped '{hook_label}' (condition '{hook.condition}' not met)"
+                    f"[dim][hook][/dim] Skipped '{safe_label}' (condition '{hook.condition}' not met)"
                 )
             continue
 
         if hook.run:
             if verbose:
                 _console.print(
-                    f"[dim][hook][/dim] Evaluating permission hook '{hook_label}'..."
+                    f"[dim][hook][/dim] Evaluating permission hook '{safe_label}'..."
                 )
 
             try:
@@ -384,31 +425,76 @@ async def run_permission_hook(
                 if proc.returncode == 0:
                     if verbose:
                         _console.print(
-                            f"[green][perm:allowed][/green] Approved by policy hook '{hook_label}'"
+                            f"[green][perm:allowed][/green] Approved by policy hook '{safe_label}'"
                         )
-                    return 0
+                    return PermissionHookResult(code=0, hook_label=hook_label)
                 if proc.returncode == 1:
-                    _console.print(
-                        f"[red][perm:denied][/red] Denied by policy hook '{hook_label}'"
+                    reason = _sanitize_hook_reason(_stderr)
+                    if reason:
+                        _console.print(
+                            f"[red][perm:denied][/red] Denied by policy hook "
+                            f"'{safe_label}': {escape(reason)}"
+                        )
+                    else:
+                        _console.print(
+                            f"[red][perm:denied][/red] Denied by policy hook '{safe_label}'"
+                        )
+                    return PermissionHookResult(
+                        code=1, hook_label=hook_label, reason=reason
                     )
-                    return 1
                 if proc.returncode == 2:
                     if verbose:
                         _console.print(
-                            f"[dim][perm:fallback][/dim] Fallback requested by hook '{hook_label}'"
+                            f"[dim][perm:fallback][/dim] Fallback requested by hook '{safe_label}'"
                         )
-                    return 2
+                    return PermissionHookResult(code=2, hook_label=hook_label)
+
+                stderr_reason = _sanitize_hook_reason(_stderr)
+                reason_text = f"exited with unexpected code {proc.returncode}"
+                if stderr_reason:
+                    reason_text = f"{reason_text}: {stderr_reason}"
+                reason = _sanitize_hook_reason(reason_text)
+                stderr_suffix = f": {escape(stderr_reason)}" if stderr_reason else ""
                 _console.print(
                     f"[yellow][hook:warning][/yellow] Permission hook "
-                    f"'{hook_label}' exited with unexpected code "
-                    f"{proc.returncode}; denying (fail-closed)"
+                    f"'{safe_label}' exited with unexpected code "
+                    f"{proc.returncode}{stderr_suffix}; denying (fail-closed)"
                 )
-                return 1
+                return PermissionHookResult(
+                    code=1, hook_label=hook_label, reason=reason
+                )
             except Exception as e:
+                error_summary = f"{type(e).__name__}: {e}"
+                reason = _sanitize_hook_reason(error_summary)
                 _console.print(
-                    f"[red][hook:error][/red] Permission hook '{hook_label}' "
-                    f"failed: {type(e).__name__}: {e}; denying (fail-closed)"
+                    f"[red][hook:error][/red] Permission hook '{safe_label}' "
+                    f"failed: {escape(error_summary)}; denying (fail-closed)"
                 )
-                return 1
+                return PermissionHookResult(
+                    code=1, hook_label=hook_label, reason=reason
+                )
 
     return None
+
+
+async def run_permission_hook(
+    event: HookEvent,
+    hooks: list[HookDefinition],
+    *,
+    verbose: bool = False,
+) -> int | None:
+    """Evaluate permission hooks for a permission event.
+
+    Args:
+        event: The HookEvent containing permission details in `extra`.
+        hooks: List of HookDefinition candidates to evaluate.
+        verbose: Whether to print detailed execution logs.
+
+    Returns:
+        int | None: Exit code of the first matching hook with a defined policy
+        (0 = allow, 1 = deny, 2 = fallback), or None if no matching hook produced
+        one. Any other exit code, or a failure to launch/communicate with the
+        hook, is treated as a deny (1) so a broken policy fails closed.
+    """
+    result = await evaluate_permission_hook(event, hooks, verbose=verbose)
+    return None if result is None else result.code

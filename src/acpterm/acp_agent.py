@@ -24,7 +24,7 @@ from rich.markup import escape
 from rich.prompt import Confirm
 
 from .config import OutputFormat, PermissionMode, resolve_agent_spawn
-from .hooks import HookDefinition
+from .hooks import HookDefinition, PermissionHookResult
 from .output import (
     _tag,
     display_initial_session_info,
@@ -972,7 +972,9 @@ class AgentClient:
         """Record and build a response selecting an allow-kind option if any."""
         option_id = _select_allow_option_id(options)
         if option_id is None:
-            return self._deny_response(title, kind_str, options)
+            return self._deny_response(
+                title, kind_str, options, source="no allow option"
+            )
         if self._recorder:
             self._recorder.add_permission(title, kind_str, "approved")
         return acp_schema.RequestPermissionResponse(
@@ -987,6 +989,9 @@ class AgentClient:
         title: str,
         kind_str: str,
         options: Sequence[acp_schema.PermissionOption],
+        *,
+        source: str | None = None,
+        reason: str | None = None,
     ) -> acp_schema.RequestPermissionResponse:
         """Record a denial and decline via the agent's reject option if offered.
 
@@ -995,7 +1000,9 @@ class AgentClient:
         no reject option exists do we fall back to the schema-valid cancellation.
         """
         if self._recorder:
-            self._recorder.add_permission(title, kind_str, "denied")
+            self._recorder.add_permission(
+                title, kind_str, "denied", source=source, reason=reason
+            )
         reject_option_id = _select_reject_option_id(options)
         if reject_option_id is None:
             return acp_schema.RequestPermissionResponse(
@@ -1018,9 +1025,9 @@ class AgentClient:
         target_path: str | Path | None,
         raw_input: object = None,
         content: object = None,
-    ) -> int | None:
+    ) -> PermissionHookResult | None:
         """Evaluate the registered permission hooks for a request."""
-        from .hooks import HookEvent, run_permission_hook
+        from .hooks import evaluate_permission_hook, HookEvent
 
         event = HookEvent(
             event_type="permission",
@@ -1037,7 +1044,7 @@ class AgentClient:
                 "content": _permission_payload_text(content),
             },
         )
-        return await run_permission_hook(
+        return await evaluate_permission_hook(
             event, self._permission_hooks, verbose=not self._silent
         )
 
@@ -1092,7 +1099,7 @@ class AgentClient:
             # workspace-boundary checks apply to reads too.
             if self._read_only and is_read_safe:
                 if self._permission_hooks:
-                    hook_code = await self._run_permission_hooks(
+                    hook_result = await self._run_permission_hooks(
                         session_id,
                         title=title,
                         kind_str=kind_str,
@@ -1101,10 +1108,17 @@ class AgentClient:
                         raw_input=raw_input,
                         content=content,
                     )
-                    if hook_code == 0:
-                        return self._permission_response(title, kind_str, options)
-                    if hook_code not in (None, 2):
-                        return self._deny_response(title, kind_str, options)
+                    if hook_result is not None:
+                        if hook_result.code == 0:
+                            return self._permission_response(title, kind_str, options)
+                        if hook_result.code not in (0, 2):
+                            return self._deny_response(
+                                title,
+                                kind_str,
+                                options,
+                                source=hook_result.hook_label,
+                                reason=hook_result.reason,
+                            )
                 if self._show_chrome:
                     _console.print("[dim]  Auto-approved (read-only safe)[/dim]")
                 return self._permission_response(title, kind_str, options)
@@ -1116,12 +1130,13 @@ class AgentClient:
             # auto-approval, and the interactive prompt must never approve anything
             # else.
             if self._read_only:
+                hook_result = None
                 if (
                     self._read_only_delegate_execute
                     and kind_str == "execute"
                     and self._permission_hooks
                 ):
-                    hook_code = await self._run_permission_hooks(
+                    hook_result = await self._run_permission_hooks(
                         session_id,
                         title=title,
                         kind_str=kind_str,
@@ -1130,15 +1145,23 @@ class AgentClient:
                         raw_input=raw_input,
                         content=content,
                     )
-                    if hook_code == 0:
+                    if hook_result is not None and hook_result.code == 0:
                         return self._permission_response(title, kind_str, options)
                 if self._show_chrome:
                     _console.print("[dim]  Denied (read-only)[/dim]")
-                return self._deny_response(title, kind_str, options)
+                if hook_result is not None and hook_result.code not in (0, 2):
+                    return self._deny_response(
+                        title,
+                        kind_str,
+                        options,
+                        source=hook_result.hook_label,
+                        reason=hook_result.reason,
+                    )
+                return self._deny_response(title, kind_str, options, source="read_only")
 
             # Check for permission hooks if defined
             if self._permission_hooks:
-                hook_code = await self._run_permission_hooks(
+                hook_result = await self._run_permission_hooks(
                     session_id,
                     title=title,
                     kind_str=kind_str,
@@ -1147,17 +1170,26 @@ class AgentClient:
                     raw_input=raw_input,
                     content=content,
                 )
-                if hook_code == 0:
-                    return self._permission_response(title, kind_str, options)
-                # A broken hook now returns 1 too, so anything but an explicit
-                # fallback must deny rather than silently reach --yes or the prompt.
-                if hook_code not in (None, 2):
-                    return self._deny_response(title, kind_str, options)
+                if hook_result is not None:
+                    if hook_result.code == 0:
+                        return self._permission_response(title, kind_str, options)
+                    # A broken hook now returns 1 too, so anything but an explicit
+                    # fallback must deny rather than silently reach --yes or the prompt.
+                    if hook_result.code not in (0, 2):
+                        return self._deny_response(
+                            title,
+                            kind_str,
+                            options,
+                            source=hook_result.hook_label,
+                            reason=hook_result.reason,
+                        )
 
             if self._permission_mode == "deny-all":
                 if self._show_chrome:
                     _console.print("[dim]  Denied (--deny-all)[/dim]")
-                return self._deny_response(title, kind_str, options)
+                return self._deny_response(
+                    title, kind_str, options, source="--deny-all"
+                )
 
             if self._permission_mode == "approve-reads":
                 if is_read_safe:
@@ -1165,7 +1197,9 @@ class AgentClient:
                         _console.print("[dim]  Auto-approved (--approve-reads)[/dim]")
                     return self._permission_response(title, kind_str, options)
                 if self._silent:
-                    return self._deny_response(title, kind_str, options)
+                    return self._deny_response(
+                        title, kind_str, options, source="--approve-reads"
+                    )
             elif (
                 self._permission_mode == "approve-all"
                 or self._auto_approve
@@ -1183,7 +1217,7 @@ class AgentClient:
                 approved = False
             if approved:
                 return self._permission_response(title, kind_str, options)
-            return self._deny_response(title, kind_str, options)
+            return self._deny_response(title, kind_str, options, source="user")
 
     def _resolve_workspace_path(
         self, path: str, *, allow_additional: bool = False

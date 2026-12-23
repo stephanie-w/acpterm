@@ -50,7 +50,7 @@ from acpterm.acp_agent import (
     AgentClient,
 )
 from acpterm.cli import _fetch_and_cache_agent_info
-from acpterm.hooks import HookDefinition
+from acpterm.hooks import HookDefinition, PermissionHookResult
 from acpterm.session_events import (
     AvailableCommandsEvent,
     CompactionUpdateEvent,
@@ -121,10 +121,10 @@ def _approval_client(
         return client, _make_tool_call("read")
     if path == "hook":
 
-        async def approve(*_args: object, **_kwargs: object) -> int:
-            return 0
+        async def approve(*_args: object, **_kwargs: object) -> PermissionHookResult:
+            return PermissionHookResult(code=0, hook_label="approve")
 
-        monkeypatch.setattr("acpterm.hooks.run_permission_hook", approve)
+        monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", approve)
         client = AgentClient(
             silent=True,
             recorder=recorder,
@@ -539,11 +539,13 @@ async def test_permission_tool_call_update_populates_path_command_and_raw_input(
     """Real ACP ToolCallUpdate locations and raw_input reach the hook environment."""
     captured: dict[str, Any] = {}
 
-    async def capture(event: Any, *_args: object, **_kwargs: object) -> int:
+    async def capture(
+        event: Any, *_args: object, **_kwargs: object
+    ) -> PermissionHookResult:
         captured["event"] = event
-        return 1
+        return PermissionHookResult(code=1, hook_label="capture")
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", capture)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", capture)
     client = AgentClient(
         silent=True,
         permission_hooks=[HookDefinition(name="capture", on="permission")],
@@ -575,11 +577,13 @@ def _capture_permission_hook(
 ) -> dict[str, Any]:
     captured: dict[str, Any] = {}
 
-    async def capture(event: Any, *_args: object, **_kwargs: object) -> int:
+    async def capture(
+        event: Any, *_args: object, **_kwargs: object
+    ) -> PermissionHookResult:
         captured["event"] = event
-        return code
+        return PermissionHookResult(code=code, hook_label="capture")
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", capture)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", capture)
     return captured
 
 
@@ -1045,13 +1049,13 @@ def test_permission_path_precedence_and_bad_inputs(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("hook_code", "expected_option", "expected_outcome"),
+    ("hook_code", "expected_option", "expected_outcome", "expected_source"),
     [
-        (0, "allow", "approved"),
-        (1, "reject", "denied"),
-        (2, "allow", "approved"),
-        (None, "allow", "approved"),
-        (42, "reject", "denied"),
+        (0, "allow", "approved", None),
+        (1, "reject", "denied", "policy"),
+        (2, "allow", "approved", None),
+        (None, "allow", "approved", None),
+        (42, "reject", "denied", "policy"),
     ],
     ids=["approve", "deny", "fallback", "no-match", "unexpected"],
 )
@@ -1059,17 +1063,23 @@ async def test_read_only_evaluates_permission_hooks_for_read_kind(
     hook_code: int | None,
     expected_option: str,
     expected_outcome: str,
+    expected_source: str | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Read-only reads run hooks first and only auto-approve on allow/fallback."""
     captured: dict[str, Any] = {}
 
-    async def result(event: Any, *_args: object, **_kwargs: object) -> int | None:
+    async def result(
+        event: Any, *_args: object, **_kwargs: object
+    ) -> PermissionHookResult | None:
         captured["event"] = event
-        return hook_code
+        if hook_code is None:
+            return None
+        reason = "blocked by policy" if hook_code not in (0, 2) else None
+        return PermissionHookResult(code=hook_code, hook_label="policy", reason=reason)
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", result)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", result)
     recorder = TranscriptRecorder("prompt")
     client = AgentClient(
         read_only=True,
@@ -1092,9 +1102,15 @@ async def test_read_only_evaluates_permission_hooks_for_read_kind(
     assert resp.outcome.outcome == "selected"
     assert resp.outcome.option_id == expected_option
     assert captured["event"].extra["path"] == "/etc/hosts"
-    assert recorder.permissions == [
-        {"title": "Read /etc/hosts", "kind": "read", "outcome": expected_outcome}
-    ]
+    expected_entry: dict[str, str] = {
+        "title": "Read /etc/hosts",
+        "kind": "read",
+        "outcome": expected_outcome,
+    }
+    if expected_source is not None:
+        expected_entry["source"] = expected_source
+        expected_entry["reason"] = "blocked by policy"
+    assert recorder.permissions == [expected_entry]
 
 
 @pytest.mark.asyncio
@@ -1103,10 +1119,10 @@ async def test_read_only_hook_approval_does_not_report_auto_approval(
 ) -> None:
     """A hook-approved read is not reported as an automatic read-only approval."""
 
-    async def approve(*_args: object, **_kwargs: object) -> int:
-        return 0
+    async def approve(*_args: object, **_kwargs: object) -> PermissionHookResult:
+        return PermissionHookResult(code=0, hook_label="policy")
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", approve)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", approve)
     stream = StringIO()
     console = Console(
         file=stream,
@@ -1236,7 +1252,12 @@ async def test_read_only_denies_mutating_kinds_without_prompting(
 
     assert resp.outcome.outcome == "cancelled"
     assert recorder.permissions == [
-        {"title": f"Do {kind}", "kind": kind, "outcome": "denied"}
+        {
+            "title": f"Do {kind}",
+            "kind": kind,
+            "outcome": "denied",
+            "source": "read_only",
+        }
     ]
 
 
@@ -1287,7 +1308,12 @@ async def test_read_only_denies_mutating_kind_with_reject_option(
     assert resp.outcome.outcome == "selected"
     assert resp.outcome.option_id == "reject-option"
     assert recorder.permissions == [
-        {"title": "Run shell", "kind": "execute", "outcome": "denied"}
+        {
+            "title": "Run shell",
+            "kind": "execute",
+            "outcome": "denied",
+            "source": "read_only",
+        }
     ]
 
 
@@ -1314,7 +1340,12 @@ async def test_denial_without_reject_option_falls_back_to_cancelled(
 
     assert resp.outcome.outcome == "cancelled"
     assert recorder.permissions == [
-        {"title": "Run shell", "kind": "execute", "outcome": "denied"}
+        {
+            "title": "Run shell",
+            "kind": "execute",
+            "outcome": "denied",
+            "source": "read_only",
+        }
     ]
 
 
@@ -1324,10 +1355,10 @@ async def test_read_only_does_not_run_permission_hooks_for_mutating_kinds(
 ) -> None:
     """An approving permission hook cannot override read-only denial."""
 
-    async def fail_hook(*_args: object, **_kwargs: object) -> int:
+    async def fail_hook(*_args: object, **_kwargs: object) -> PermissionHookResult:
         raise AssertionError("permission hooks must not run in read-only mode")
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", fail_hook)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", fail_hook)
     client = AgentClient(
         read_only=True,
         silent=True,
@@ -1349,10 +1380,10 @@ async def test_read_only_delegate_execute_allows_execute_via_hook(
 ) -> None:
     """An explicit hook allow approves kind='execute' when delegation is enabled."""
 
-    async def approve(*_args: object, **_kwargs: object) -> int:
-        return 0
+    async def approve(*_args: object, **_kwargs: object) -> PermissionHookResult:
+        return PermissionHookResult(code=0, hook_label="allow")
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", approve)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", approve)
     recorder = TranscriptRecorder("prompt")
     client = AgentClient(
         read_only=True,
@@ -1386,11 +1417,13 @@ async def test_read_only_delegate_execute_forwards_command_to_hook(
     """The delegated hook receives the raw command, not just agent metadata."""
     captured: dict[str, Any] = {}
 
-    async def capture(event: Any, *_args: object, **_kwargs: object) -> int:
+    async def capture(
+        event: Any, *_args: object, **_kwargs: object
+    ) -> PermissionHookResult:
         captured["event"] = event
-        return 1
+        return PermissionHookResult(code=1, hook_label="policy")
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", capture)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", capture)
     client = AgentClient(
         read_only=True,
         read_only_delegate_execute=True,
@@ -1467,13 +1500,18 @@ async def test_read_only_delegate_execute_hook_matches_command_env(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hook_code", [1, 2, None, 42], ids=str)
+@pytest.mark.parametrize(
+    ("hook_code", "expected_source"),
+    [(1, "policy"), (2, "read_only"), (None, "read_only"), (42, "policy")],
+    ids=["deny", "fallback", "no-match", "unexpected"],
+)
 @pytest.mark.parametrize(
     ("silent", "auto_approve"),
     [(True, False), (False, True), (True, True), (False, False)],
 )
 async def test_read_only_delegate_execute_fail_closed(
     hook_code: int | None,
+    expected_source: str,
     silent: bool,
     auto_approve: bool,
     tmp_path: Path,
@@ -1481,10 +1519,13 @@ async def test_read_only_delegate_execute_fail_closed(
 ) -> None:
     """Only an explicit hook allow may approve; every fallback path denies."""
 
-    async def result(*_args: object, **_kwargs: object) -> int | None:
-        return hook_code
+    async def result(*_args: object, **_kwargs: object) -> PermissionHookResult | None:
+        if hook_code is None:
+            return None
+        reason = "delegated deny" if hook_code not in (0, 2) else None
+        return PermissionHookResult(code=hook_code, hook_label="policy", reason=reason)
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", result)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", result)
 
     def fail_prompt(*_args: object, **_kwargs: object) -> bool:
         raise AssertionError("interactive prompt must not run when delegation denies")
@@ -1512,9 +1553,15 @@ async def test_read_only_delegate_execute_fail_closed(
 
     assert resp.outcome.outcome == "selected"
     assert resp.outcome.option_id == "reject-once"
-    assert recorder.permissions == [
-        {"title": "Run rg", "kind": "execute", "outcome": "denied"}
-    ]
+    expected_entry: dict[str, str] = {
+        "title": "Run rg",
+        "kind": "execute",
+        "outcome": "denied",
+        "source": expected_source,
+    }
+    if expected_source == "policy":
+        expected_entry["reason"] = "delegated deny"
+    assert recorder.permissions == [expected_entry]
 
 
 @pytest.mark.asyncio
@@ -1523,10 +1570,10 @@ async def test_read_only_delegate_execute_fail_closed_without_hooks(
 ) -> None:
     """Delegation without registered hooks denies instead of auto-approving."""
 
-    async def fail_hook(*_args: object, **_kwargs: object) -> int:
+    async def fail_hook(*_args: object, **_kwargs: object) -> PermissionHookResult:
         raise AssertionError("no hook can run when none are registered")
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", fail_hook)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", fail_hook)
     client = AgentClient(
         read_only=True,
         read_only_delegate_execute=True,
@@ -1555,10 +1602,10 @@ async def test_read_only_delegate_execute_denies_mutating_kinds(
 ) -> None:
     """Delegation never opens the door to non-execute mutating kinds."""
 
-    async def fail_hook(*_args: object, **_kwargs: object) -> int:
+    async def fail_hook(*_args: object, **_kwargs: object) -> PermissionHookResult:
         raise AssertionError(f"permission hook must not run for kind={kind}")
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", fail_hook)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", fail_hook)
     recorder = TranscriptRecorder("prompt")
     client = AgentClient(
         read_only=True,
@@ -1581,7 +1628,12 @@ async def test_read_only_delegate_execute_denies_mutating_kinds(
     assert resp.outcome.outcome == "selected"
     assert resp.outcome.option_id == "reject-once"
     assert recorder.permissions == [
-        {"title": f"Do {kind}", "kind": kind, "outcome": "denied"}
+        {
+            "title": f"Do {kind}",
+            "kind": kind,
+            "outcome": "denied",
+            "source": "read_only",
+        }
     ]
 
 
@@ -1664,7 +1716,15 @@ async def test_permission_hook_failure_denies_and_records_denied(
     )
 
     assert resp.outcome.outcome == "cancelled"
-    assert recorder.permissions[-1]["outcome"] == "denied"
+    assert recorder.permissions == [
+        {
+            "title": "Test tool",
+            "kind": "edit",
+            "outcome": "denied",
+            "source": "broken",
+            "reason": f"exited with unexpected code {exit_code}",
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -1673,10 +1733,12 @@ async def test_permission_hook_failure_selects_reject_option(
 ) -> None:
     """A failing hook declines via the reject option rather than cancelling."""
 
-    async def broken_hook(*_args: object, **_kwargs: object) -> int:
-        return 1
+    async def broken_hook(*_args: object, **_kwargs: object) -> PermissionHookResult:
+        return PermissionHookResult(
+            code=1, hook_label="broken", reason="blocked by rule"
+        )
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", broken_hook)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", broken_hook)
     recorder = TranscriptRecorder("prompt")
     client = AgentClient(
         silent=True,
@@ -1697,7 +1759,15 @@ async def test_permission_hook_failure_selects_reject_option(
 
     assert resp.outcome.outcome == "selected"
     assert resp.outcome.option_id == "reject-once"
-    assert recorder.permissions[-1]["outcome"] == "denied"
+    assert recorder.permissions == [
+        {
+            "title": "Test tool",
+            "kind": "edit",
+            "outcome": "denied",
+            "source": "broken",
+            "reason": "blocked by rule",
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -1721,7 +1791,14 @@ async def test_auto_approval_without_allow_option_selects_reject_option(
 
     assert resp.outcome.outcome == "selected"
     assert resp.outcome.option_id == "reject-always"
-    assert recorder.permissions[-1]["outcome"] == "denied"
+    assert recorder.permissions == [
+        {
+            "title": "Test tool",
+            "kind": "edit",
+            "outcome": "denied",
+            "source": "no allow option",
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -1747,7 +1824,12 @@ async def test_interactive_decline_selects_reject_option(
     assert resp.outcome.outcome == "selected"
     assert resp.outcome.option_id == "reject-once"
     assert recorder.permissions == [
-        {"title": "Edit File src/foo.py", "kind": "edit", "outcome": "denied"}
+        {
+            "title": "Edit File src/foo.py",
+            "kind": "edit",
+            "outcome": "denied",
+            "source": "user",
+        }
     ]
 
 
@@ -1785,7 +1867,15 @@ async def test_permission_hook_launch_failure_denies_without_interactive_prompt(
     )
 
     assert resp.outcome.outcome == "cancelled"
-    assert recorder.permissions[-1]["outcome"] == "denied"
+    assert recorder.permissions == [
+        {
+            "title": "Test tool",
+            "kind": "edit",
+            "outcome": "denied",
+            "source": "broken",
+            "reason": "OSError: cannot-launch",
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -1799,10 +1889,12 @@ async def test_permission_hook_undefined_code_denies_without_fallback(
     behaviour; 127/42 and spawn failures are exercised end-to-end above.
     """
 
-    async def undefined(*_args: object, **_kwargs: object) -> int:
-        return 7
+    async def undefined(*_args: object, **_kwargs: object) -> PermissionHookResult:
+        return PermissionHookResult(
+            code=7, hook_label="broken", reason="unexpected code"
+        )
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", undefined)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", undefined)
     recorder = TranscriptRecorder("prompt")
     client = AgentClient(
         silent=True,
@@ -1819,7 +1911,15 @@ async def test_permission_hook_undefined_code_denies_without_fallback(
     )
 
     assert resp.outcome.outcome == "cancelled"
-    assert recorder.permissions[-1]["outcome"] == "denied"
+    assert recorder.permissions == [
+        {
+            "title": "Test tool",
+            "kind": "edit",
+            "outcome": "denied",
+            "source": "broken",
+            "reason": "unexpected code",
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -1921,7 +2021,12 @@ async def test_interactive_prompt_failure_denies_and_records(
 
     assert resp.outcome.outcome == "cancelled"
     assert recorder.permissions == [
-        {"title": "Edit File src/foo.py", "kind": "edit", "outcome": "denied"}
+        {
+            "title": "Edit File src/foo.py",
+            "kind": "edit",
+            "outcome": "denied",
+            "source": "user",
+        }
     ]
 
 
@@ -2022,7 +2127,12 @@ async def test_permission_with_only_reject_options_denies(
 
     assert resp.outcome.outcome == "selected"
     assert resp.outcome.option_id == "decline-once"
-    assert recorder.permissions[-1]["outcome"] == "denied"
+    assert recorder.permissions[-1] == {
+        "title": tool_call.title,
+        "kind": tool_call.kind,
+        "outcome": "denied",
+        "source": "no allow option",
+    }
 
 
 @pytest.mark.asyncio
@@ -5665,6 +5775,118 @@ def test_transcript_recorder_to_markdown_with_token_usage() -> None:
     assert "- **Token Usage**: 150 tokens" in markdown
 
 
+@pytest.mark.parametrize(
+    ("add_kwargs", "expected_entry", "expected_line"),
+    [
+        (
+            {},
+            {"title": "Run rm", "kind": "execute", "outcome": "denied"},
+            "- ❌ **Run rm** (execute) — denied",
+        ),
+        (
+            {"source": "read_only"},
+            {
+                "title": "Run rm",
+                "kind": "execute",
+                "outcome": "denied",
+                "source": "read_only",
+            },
+            "- ❌ **Run rm** (execute) — denied (read_only)",
+        ),
+        (
+            {"reason": "blocked destructive command"},
+            {
+                "title": "Run rm",
+                "kind": "execute",
+                "outcome": "denied",
+                "reason": "blocked destructive command",
+            },
+            "- ❌ **Run rm** (execute) — denied: blocked destructive command",
+        ),
+        (
+            {"source": "hook-rule", "reason": "blocked destructive command"},
+            {
+                "title": "Run rm",
+                "kind": "execute",
+                "outcome": "denied",
+                "source": "hook-rule",
+                "reason": "blocked destructive command",
+            },
+            "- ❌ **Run rm** (execute) — denied (hook-rule): blocked destructive command",
+        ),
+        (
+            {"source": "", "reason": ""},
+            {"title": "Run rm", "kind": "execute", "outcome": "denied"},
+            "- ❌ **Run rm** (execute) — denied",
+        ),
+    ],
+    ids=["no-metadata", "source-only", "reason-only", "source-and-reason", "blank"],
+)
+def test_transcript_recorder_persists_and_renders_permission_metadata(
+    add_kwargs: dict[str, str],
+    expected_entry: dict[str, str],
+    expected_line: str,
+) -> None:
+    recorder = TranscriptRecorder("prompt")
+
+    recorder.add_permission("Run rm", "execute", "denied", **add_kwargs)
+
+    assert recorder.permissions == [expected_entry]
+    markdown = recorder.to_markdown()
+    assert "## Permissions" in markdown
+    assert expected_line in markdown
+
+
+def test_transcript_recorder_approved_permission_omits_source_and_reason() -> None:
+    recorder = TranscriptRecorder("prompt")
+
+    recorder.add_permission("Read file", "read", "approved")
+
+    assert recorder.permissions == [
+        {"title": "Read file", "kind": "read", "outcome": "approved"}
+    ]
+    assert "- ✅ **Read file** (read) — approved" in recorder.to_markdown()
+
+
+@pytest.mark.asyncio
+async def test_hook_denial_reason_recorded_and_rendered_in_transcript(
+    tmp_path: Path,
+) -> None:
+    """A hook's stderr flows into both the recorder entry and Markdown export."""
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        silent=True,
+        recorder=recorder,
+        permission_hooks=[
+            HookDefinition(
+                name="deny-rm",
+                on="permission",
+                run="printf 'blocked destructive command: rm' >&2; exit 1",
+            )
+        ],
+        project_root=tmp_path,
+    )
+
+    await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("execute", title="Run rm"),
+        options=[_make_option("allow")],
+    )
+
+    assert recorder.permissions == [
+        {
+            "title": "Run rm",
+            "kind": "execute",
+            "outcome": "denied",
+            "source": "deny-rm",
+            "reason": "blocked destructive command: rm",
+        }
+    ]
+    assert (
+        "- ❌ **Run rm** (execute) — denied (deny-rm): blocked destructive command: rm"
+    ) in recorder.to_markdown()
+
+
 def test_transcript_recorder_derives_token_total_from_breakdown() -> None:
     recorder = TranscriptRecorder("prompt")
     recorder.set_usage({"input_tokens": 100, "output_tokens": 40, "thought_tokens": 10})
@@ -6055,11 +6277,13 @@ async def test_request_permission_includes_name(
 
     async def fake_run_permission_hook(
         event: Any, _hooks: Any, *, verbose: bool = False
-    ) -> int:
+    ) -> PermissionHookResult:
         captured["event"] = event
-        return 0
+        return PermissionHookResult(code=0, hook_label="capture")
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", fake_run_permission_hook)
+    monkeypatch.setattr(
+        "acpterm.hooks.evaluate_permission_hook", fake_run_permission_hook
+    )
     stream = StringIO()
     console = Console(
         file=stream,
@@ -7183,7 +7407,12 @@ async def test_fail_closed_prompt_defaults_to_false_and_denies(
     assert calls == [("  Allow?", {"default": False})]
     assert resp.outcome.outcome == "cancelled"
     assert recorder.permissions == [
-        {"title": "Edit File src/foo.py", "kind": "edit", "outcome": "denied"}
+        {
+            "title": "Edit File src/foo.py",
+            "kind": "edit",
+            "outcome": "denied",
+            "source": "user",
+        }
     ]
 
 
@@ -7213,7 +7442,12 @@ async def test_permission_mode_deny_all_denies_all_requests(
 
     assert resp.outcome.outcome == "cancelled"
     assert recorder.permissions == [
-        {"title": f"Tool {kind}", "kind": kind, "outcome": "denied"}
+        {
+            "title": f"Tool {kind}",
+            "kind": kind,
+            "outcome": "denied",
+            "source": "--deny-all",
+        }
     ]
 
 
@@ -7312,7 +7546,14 @@ async def test_permission_mode_approve_reads_silent_denies_non_read(
     )
 
     assert resp.outcome.outcome == "cancelled"
-    assert recorder.permissions[-1]["outcome"] == "denied"
+    assert recorder.permissions == [
+        {
+            "title": "Edit README.md",
+            "kind": "edit",
+            "outcome": "denied",
+            "source": "--approve-reads",
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -7364,10 +7605,10 @@ async def test_permission_mode_runs_hooks_before_mode_policy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def hook(*_args: object, **_kwargs: object) -> int:
-        return hook_code
+    async def hook(*_args: object, **_kwargs: object) -> PermissionHookResult:
+        return PermissionHookResult(code=hook_code, hook_label="policy")
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", hook)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", hook)
     client = AgentClient(
         permission_mode=cast(Any, mode),
         silent=True,
@@ -7572,11 +7813,13 @@ async def test_request_permission_sanitizes_control_chars(
 ) -> None:
     captured: dict[str, Any] = {}
 
-    async def capture_hook(event: Any, _hooks: Any, *, verbose: bool = False) -> int:
+    async def capture_hook(
+        event: Any, _hooks: Any, *, verbose: bool = False
+    ) -> PermissionHookResult:
         captured["event"] = event
-        return 2
+        return PermissionHookResult(code=2, hook_label="capture")
 
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", capture_hook)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", capture_hook)
     stream = StringIO()
     console = Console(
         file=stream,
@@ -7628,20 +7871,22 @@ async def test_request_permission_lock_serializes_concurrent_prompts(
             label = "first" if "first" in message else "second"
             events.append(f"print:{label}")
 
-    async def yielding_hook(event: Any, _hooks: Any, *, verbose: bool = False) -> int:
+    async def yielding_hook(
+        event: Any, _hooks: Any, *, verbose: bool = False
+    ) -> PermissionHookResult:
         title = event.extra["title"]
         events.append(f"hook-start:{title}")
         if title == "first":
             await asyncio.sleep(0.02)
         events.append(f"hook-end:{title}")
-        return 2
+        return PermissionHookResult(code=2, hook_label="capture")
 
     def fake_confirm(*_args: object, **_kwargs: object) -> bool:
         events.append("ask")
         return False
 
     monkeypatch.setattr("acpterm.acp_agent._console", _RecordingConsole())
-    monkeypatch.setattr("acpterm.hooks.run_permission_hook", yielding_hook)
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", yielding_hook)
     monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fake_confirm)
     client = AgentClient(
         silent=False,
