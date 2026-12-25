@@ -5090,3 +5090,380 @@ def test_cache_refresh_error_json_quiet_writes_stderr(
     assert result.exit_code == 1
     assert result.stdout == ""
     assert result.stderr == "error: no command configured\n"
+
+
+class _FakeDoctorAgent:
+    def __init__(self, **kwargs: Any) -> None:
+        self.init_kwargs = kwargs
+        self.initialize_response: acp_schema.InitializeResponse | None = (
+            _doctor_full_response()
+        )
+        self.start_error: BaseException | None = None
+        self.start_kwargs: dict[str, Any] = {}
+        self.stopped = False
+
+    async def start(self, **kwargs: Any) -> None:
+        self.start_kwargs = kwargs
+        if self.start_error is not None:
+            raise self.start_error
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+
+_DEFAULT_DOCTOR_RESPONSE = object()
+
+
+def _doctor_full_response() -> acp_schema.InitializeResponse:
+    return acp_schema.InitializeResponse(
+        protocol_version=1,
+        agent_info=acp_schema.Implementation(
+            name="opencode", title="OpenCode", version="1.0.0"
+        ),
+        agent_capabilities=acp_schema.AgentCapabilities(
+            load_session=True,
+            prompt_capabilities=acp_schema.PromptCapabilities(
+                image=True, audio=False, embedded_context=True
+            ),
+            mcp_capabilities=acp_schema.McpCapabilities(http=True, sse=True, acp=False),
+            session_capabilities=acp_schema.SessionCapabilities(
+                list=acp_schema.SessionListCapabilities(),
+                resume=acp_schema.SessionResumeCapabilities(),
+                fork=acp_schema.SessionForkCapabilities(),
+                delete=acp_schema.SessionDeleteCapabilities(),
+                close=acp_schema.SessionCloseCapabilities(),
+                title=acp_schema.SessionTitleCapabilities(),
+            ),
+        ),
+        auth_methods=[
+            acp_schema.AuthMethodAgent(
+                id="api-key", name="API Key", description="Use an API key"
+            ),
+            acp_schema.TerminalAuthMethod(
+                id="terminal", name="Terminal Login", description=None
+            ),
+        ],
+    )
+
+
+def _doctor_minimal_response() -> acp_schema.InitializeResponse:
+    return acp_schema.InitializeResponse(
+        protocol_version=1,
+        agent_info=None,
+        agent_capabilities=None,
+        auth_methods=None,
+    )
+
+
+def _install_doctor_agent(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    response: Any = _DEFAULT_DOCTOR_RESPONSE,
+    start_error: BaseException | None = None,
+) -> list[_FakeDoctorAgent]:
+    created: list[_FakeDoctorAgent] = []
+
+    def factory(**kwargs: Any) -> _FakeDoctorAgent:
+        agent = _FakeDoctorAgent(**kwargs)
+        if response is not _DEFAULT_DOCTOR_RESPONSE:
+            agent.initialize_response = response
+        if start_error is not None:
+            agent.start_error = start_error
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+    return created
+
+
+@pytest.mark.parametrize(
+    "start_error", [None, RuntimeError("boom")], ids=["success", "failure"]
+)
+def test_doctor_probe_uses_strict_read_only_flags_and_stops(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    start_error: BaseException | None,
+) -> None:
+    cache_store = MagicMock()
+    session_save = MagicMock()
+    monkeypatch.setattr("acpterm.agent_cache.store", cache_store)
+    monkeypatch.setattr("acpterm.session_store.save", session_save)
+    created = _install_doctor_agent(monkeypatch, start_error=start_error)
+
+    result = _invoke(["-a", "fake-agent", "-C", str(tmp_path), "doctor"])
+
+    assert len(created) == 1
+    assert created[0].init_kwargs == {
+        "project_root": tmp_path.resolve(),
+        "agent_binary": "fake-agent",
+        "enable_fs": False,
+        "read_only": True,
+        "permission_mode": "deny-all",
+        "enable_elicitation": False,
+        "silent": True,
+        "verbose": False,
+        "output_format": "text",
+        "json_strict": False,
+    }
+    assert created[0].start_kwargs == {
+        "load_existing": False,
+        "create_if_missing": False,
+    }
+    assert created[0].stopped is True
+    cache_store.assert_not_called()
+    session_save.assert_not_called()
+    assert result.exit_code == (0 if start_error is None else 1)
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["json", "json-strict"])
+@pytest.mark.parametrize(
+    ("response_factory", "expected_caps", "expected_info", "expected_auth"),
+    [
+        (
+            _doctor_full_response,
+            {
+                "session": {
+                    "list": True,
+                    "resume": True,
+                    "load": True,
+                    "fork": True,
+                    "delete": True,
+                    "close": True,
+                    "title": True,
+                },
+                "prompt": {"image": True, "audio": False, "embeddedContext": True},
+                "mcp": {"http": True, "sse": True, "acp": False},
+            },
+            {"name": "opencode", "title": "OpenCode", "version": "1.0.0"},
+            [
+                {
+                    "id": "api-key",
+                    "name": "API Key",
+                    "description": "Use an API key",
+                },
+                {"id": "terminal", "name": "Terminal Login", "description": None},
+            ],
+        ),
+        (
+            _doctor_minimal_response,
+            {
+                "session": {
+                    "list": False,
+                    "resume": False,
+                    "load": False,
+                    "fork": False,
+                    "delete": False,
+                    "close": False,
+                    "title": False,
+                },
+                "prompt": {"image": False, "audio": False, "embeddedContext": False},
+                "mcp": {"http": False, "sse": False, "acp": False},
+            },
+            None,
+            [],
+        ),
+    ],
+    ids=["full", "null-empty"],
+)
+def test_doctor_json_outputs_snapshot_without_stderr(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    strict: bool,
+    response_factory: Any,
+    expected_caps: dict[str, Any],
+    expected_info: dict[str, Any] | None,
+    expected_auth: list[dict[str, Any]],
+) -> None:
+    created = _install_doctor_agent(monkeypatch, response=response_factory())
+    flags = ["--format", "json"]
+    if strict:
+        flags.append("--json-strict")
+
+    result = _invoke(
+        [*flags, "--verbose", "-a", "fake-agent", "-C", str(tmp_path), "doctor"]
+    )
+
+    assert result.exit_code == 0
+    assert result.stderr == ""
+    assert "\x1b" not in result.stdout
+    assert json.loads(result.stdout) == {
+        "agent": "fake-agent",
+        "protocolVersion": 1,
+        "agentInfo": expected_info,
+        "agentCapabilities": expected_caps,
+        "authMethods": expected_auth,
+    }
+    assert created[0].init_kwargs["output_format"] == "json"
+    assert created[0].init_kwargs["json_strict"] is strict
+    assert created[0].init_kwargs["verbose"] is True
+
+
+@pytest.mark.parametrize("variant", ["full", "null-empty"])
+def test_doctor_text_renders_handshake_fields(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: str,
+) -> None:
+    response = (
+        _doctor_full_response() if variant == "full" else _doctor_minimal_response()
+    )
+    _install_doctor_agent(monkeypatch, response=response)
+
+    result = _invoke(["-a", "fake-agent", "-C", str(tmp_path), "doctor"])
+
+    assert result.exit_code == 0
+    assert "fake-agent" in result.stdout
+    assert "protocolVersion" in result.stdout
+    if variant == "full":
+        assert "OpenCode" in result.stdout
+        assert "1.0.0" in result.stdout
+        assert "agentCapabilities.session.list" in result.stdout
+        assert "agentCapabilities.prompt.embeddedContext" in result.stdout
+        assert "agentCapabilities.mcp.http" in result.stdout
+        assert "api-key" in result.stdout
+        assert "API Key" in result.stdout
+        assert "Terminal Login" in result.stdout
+    else:
+        assert "—" in result.stdout
+        assert "none" in result.stdout
+        assert "authMethods" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("response_factory", "expected_lines"),
+    [
+        (
+            _doctor_full_response,
+            [
+                "agent=fake-agent",
+                "protocol_version=1",
+                "agent_name=opencode",
+                "agent_title=OpenCode",
+                "agent_version=1.0.0",
+                "session_capabilities=list,resume,load,fork,delete,close,title",
+                "prompt_capabilities=image,embeddedContext",
+                "mcp_capabilities=http,sse",
+                "auth_methods=api-key,terminal",
+            ],
+        ),
+        (
+            _doctor_minimal_response,
+            [
+                "agent=fake-agent",
+                "protocol_version=1",
+                "agent_name=",
+                "agent_title=",
+                "agent_version=",
+                "session_capabilities=none",
+                "prompt_capabilities=none",
+                "mcp_capabilities=none",
+                "auth_methods=none",
+            ],
+        ),
+    ],
+    ids=["full", "null-empty"],
+)
+def test_doctor_quiet_renders_plain_key_value_lines(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    response_factory: Any,
+    expected_lines: list[str],
+) -> None:
+    _install_doctor_agent(monkeypatch, response=response_factory())
+
+    result = _invoke(
+        ["--format", "quiet", "-a", "fake-agent", "-C", str(tmp_path), "doctor"]
+    )
+
+    assert result.exit_code == 0
+    assert result.stderr == ""
+    assert "\x1b" not in result.stdout
+    assert result.stdout == "\n".join(expected_lines) + "\n"
+
+
+def test_doctor_error_missing_agent_exits_2_before_spawn(
+    cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_factory(**_kwargs: Any) -> Any:
+        raise AssertionError("ACPAgent must not be instantiated without an agent")
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", fail_factory)
+
+    result = _invoke(["doctor"])
+
+    assert result.exit_code == 2
+    assert "no agent specified" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_fragment"),
+    [
+        (OSError("spawn failed"), "spawn failed"),
+        (RequestError(-32000, "initialize failed"), "initialize failed"),
+        (RuntimeError("protocol broke"), "protocol broke"),
+    ],
+    ids=["oserror", "request-error", "runtime-error"],
+)
+@pytest.mark.parametrize(
+    ("format_args", "output_format"),
+    [
+        ([], "text"),
+        (["--format", "quiet"], "quiet"),
+        (["--format", "json", "--json-strict"], "json"),
+    ],
+    ids=["text", "quiet", "json"],
+)
+def test_doctor_error_exits_1_and_reports_diagnostic(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
+    expected_fragment: str,
+    format_args: list[str],
+    output_format: str,
+) -> None:
+    created = _install_doctor_agent(monkeypatch, start_error=error)
+
+    result = _invoke([*format_args, "-a", "fake-agent", "-C", str(tmp_path), "doctor"])
+
+    assert result.exit_code == 1
+    assert created[0].stopped is True
+    prefix = "Failed to initialize agent 'fake-agent':"
+    if output_format == "text":
+        assert prefix in result.stdout
+        assert expected_fragment in result.stdout
+        assert result.stderr == ""
+    else:
+        assert result.stdout == ""
+        assert result.stderr.startswith(f"error: {prefix} ")
+        assert expected_fragment in result.stderr
+        assert "\x1b" not in result.stderr
+
+
+def test_doctor_error_missing_initialize_response_exits_1(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = _install_doctor_agent(monkeypatch, response=None)
+
+    result = _invoke(
+        ["--format", "json", "-a", "fake-agent", "-C", str(tmp_path), "doctor"]
+    )
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "did not return an initialize response" in result.stderr
+    assert created[0].stopped is True
+
+
+def test_doctor_help_documents_read_only_initialize_probe(cli_env: Path) -> None:
+    result = _invoke(["doctor", "--help"])
+
+    assert result.exit_code == 0
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "doctor" in plain
+    assert "initialize" in plain
+    assert "read-only" in plain

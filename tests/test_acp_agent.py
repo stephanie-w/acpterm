@@ -8213,3 +8213,54 @@ async def test_client_enable_fs_false_raises_method_not_found(
             await client.write_text_file(session_id="s", path="file.txt", content="x")
 
     assert info.value.code == -32601
+
+
+@pytest.mark.asyncio
+async def test_initialize_response_retained_and_reset_on_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    init_resp = _init_response()
+    conn.initialize.return_value = init_resp
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    assert agent.initialize_response is None
+
+    await agent.start(load_existing=False)
+
+    assert agent.initialize_response is init_resp
+
+    await agent.stop()
+
+    assert agent.initialize_response is None
+
+
+@pytest.mark.asyncio
+async def test_initialize_response_probe_creates_no_session_or_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    init_resp = _init_response()
+    conn.initialize.return_value = init_resp
+    _install_start_harness(monkeypatch, conn)
+    get_saved = MagicMock()
+    cache_store = MagicMock()
+    store_save = MagicMock()
+    monkeypatch.setattr("acpterm.acp_agent.get_saved_session", get_saved)
+    monkeypatch.setattr("acpterm.agent_cache.store", cache_store)
+    monkeypatch.setattr("acpterm.session_store.save", store_save)
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+
+    await agent.start(load_existing=False, create_if_missing=False)
+
+    assert agent.initialize_response is init_resp
+    assert agent.session_id is None
+    conn.new_session.assert_not_awaited()
+    conn.load_session.assert_not_awaited()
+    conn.resume_session.assert_not_awaited()
+    conn.fork_session.assert_not_awaited()
+    get_saved.assert_not_called()
+    cache_store.assert_not_called()
+    store_save.assert_not_called()

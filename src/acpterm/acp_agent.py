@@ -1573,6 +1573,7 @@ class ACPAgent:
         self._process: asyncio.subprocess.Process | None = None
         self._transport_ctx: AbstractAsyncContextManager | None = None
         self._session_id: str | None = None
+        self._initialize_response: acp_schema.InitializeResponse | None = None
         self._model_uses_config_option: bool | None = None
         self._supports_delete: bool = False
         self._supports_close: bool = False
@@ -1593,6 +1594,11 @@ class ACPAgent:
         else:
             console = _err_console if self._output_format == "quiet" else _console
         console.print(f"[yellow]Warning: {message}[/yellow]")
+
+    @property
+    def initialize_response(self) -> acp_schema.InitializeResponse | None:
+        """Return the most recent ``initialize`` response, if any."""
+        return self._initialize_response
 
     @property
     def compaction_events(self) -> tuple[CompactionEvent, ...]:
@@ -1753,6 +1759,7 @@ class ACPAgent:
             self._conn._conn.add_observer(self._stream_observer)
 
         cwd = str(self.project_root_path.absolute())
+        self._initialize_response = None
         self._supports_delete = False
         self._supports_close = False
         self._supports_list_sessions = False
@@ -1766,6 +1773,7 @@ class ACPAgent:
                 version="0.1.0",
             ),
         )
+        self._initialize_response = init_resp
         self._supports_delete = _supports_delete_session(init_resp)
         self._supports_close = _supports_close_session(init_resp)
         self._supports_list_sessions = _supports_list_sessions(init_resp)
@@ -2351,6 +2359,7 @@ class ACPAgent:
             self._transport_ctx = None
         self._process = None
         self._session_id = None
+        self._initialize_response = None
         self._supports_delete = False
         self._supports_close = False
         self._supports_list_sessions = False

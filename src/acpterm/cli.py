@@ -23,6 +23,12 @@ from .acp_agent import (
     _is_method_not_found,
     _sanitize_terminal_text,
     _supports_close_session,
+    _supports_delete_session,
+    _supports_fork,
+    _supports_list_sessions,
+    _supports_load_session,
+    _supports_resume,
+    _supports_session_title,
     ACPAgent,
     AgentClient,
     validate_config_option_value,
@@ -1853,6 +1859,213 @@ def close_session(
 
 
 # ── top-level commands ────────────────────────────────────────────────────────
+
+_SESSION_CAPABILITY_ORDER = (
+    "list",
+    "resume",
+    "load",
+    "fork",
+    "delete",
+    "close",
+    "title",
+)
+_PROMPT_CAPABILITY_ORDER = ("image", "audio", "embeddedContext")
+_MCP_CAPABILITY_ORDER = ("http", "sse", "acp")
+
+
+async def _probe_agent_handshake(
+    agent_binary: str,
+    project_root: Path,
+    *,
+    verbose: bool = False,
+    output_format: OutputFormat = "text",
+    json_strict: bool = False,
+) -> acp_schema.InitializeResponse:
+    """Start an agent read-only and return its ``initialize`` handshake."""
+    agent_obj = ACPAgent(
+        project_root=project_root,
+        agent_binary=agent_binary,
+        enable_fs=False,
+        read_only=True,
+        permission_mode="deny-all",
+        enable_elicitation=False,
+        silent=True,
+        verbose=verbose,
+        output_format=output_format,
+        json_strict=json_strict,
+    )
+    try:
+        await agent_obj.start(load_existing=False, create_if_missing=False)
+        init_resp = agent_obj.initialize_response
+        if init_resp is None:
+            raise RuntimeError(
+                f"Agent '{agent_binary}' did not return an initialize response."
+            )
+        return init_resp
+    finally:
+        await agent_obj.stop()
+
+
+def _build_doctor_snapshot(
+    agent_binary: str,
+    init_resp: acp_schema.InitializeResponse,
+) -> dict[str, Any]:
+    """Normalize an ``initialize`` response into a stable doctor snapshot."""
+    agent_info = init_resp.agent_info
+    agent_caps = init_resp.agent_capabilities
+    prompt_caps = agent_caps.prompt_capabilities if agent_caps is not None else None
+    mcp_caps = agent_caps.mcp_capabilities if agent_caps is not None else None
+    return {
+        "agent": agent_binary,
+        "protocolVersion": init_resp.protocol_version,
+        "agentInfo": (
+            {
+                "name": agent_info.name,
+                "title": agent_info.title,
+                "version": agent_info.version,
+            }
+            if agent_info is not None
+            else None
+        ),
+        "agentCapabilities": {
+            "session": {
+                "list": _supports_list_sessions(init_resp),
+                "resume": _supports_resume(init_resp),
+                "load": _supports_load_session(init_resp),
+                "fork": _supports_fork(init_resp),
+                "delete": _supports_delete_session(init_resp),
+                "close": _supports_close_session(init_resp),
+                "title": _supports_session_title(init_resp),
+            },
+            "prompt": {
+                "image": bool(prompt_caps and prompt_caps.image),
+                "audio": bool(prompt_caps and prompt_caps.audio),
+                "embeddedContext": bool(prompt_caps and prompt_caps.embedded_context),
+            },
+            "mcp": {
+                "http": bool(mcp_caps and mcp_caps.http),
+                "sse": bool(mcp_caps and mcp_caps.sse),
+                "acp": bool(mcp_caps and mcp_caps.acp),
+            },
+        },
+        "authMethods": [
+            {
+                "id": method.id,
+                "name": method.name,
+                "description": method.description,
+            }
+            for method in (init_resp.auth_methods or [])
+        ],
+    }
+
+
+def _format_capability_statuses(values: dict[str, bool], order: tuple[str, ...]) -> str:
+    """Render every capability status as ``name=true|false`` pairs."""
+    return ", ".join(f"{name}={'true' if values[name] else 'false'}" for name in order)
+
+
+def _enabled_capability_names(values: dict[str, bool], order: tuple[str, ...]) -> str:
+    """Render enabled capability names in a fixed order, or ``none``."""
+    enabled = [name for name in order if values[name]]
+    return ",".join(enabled) if enabled else "none"
+
+
+def _render_doctor_snapshot(
+    snapshot: dict[str, Any],
+    output_format: OutputFormat,
+) -> None:
+    """Render the doctor snapshot in text, quiet, or json format."""
+    if output_format == "json":
+        _emit_json(snapshot)
+        return
+
+    agent = str(snapshot["agent"])
+    protocol_version = str(snapshot["protocolVersion"])
+    agent_info = snapshot["agentInfo"] or {}
+    caps = snapshot["agentCapabilities"]
+    auth_methods = snapshot["authMethods"]
+
+    if output_format == "quiet":
+        _emit_lines(
+            [
+                f"agent={agent}",
+                f"protocol_version={protocol_version}",
+                f"agent_name={agent_info.get('name') or ''}",
+                f"agent_title={agent_info.get('title') or ''}",
+                f"agent_version={agent_info.get('version') or ''}",
+                "session_capabilities="
+                + _enabled_capability_names(caps["session"], _SESSION_CAPABILITY_ORDER),
+                "prompt_capabilities="
+                + _enabled_capability_names(caps["prompt"], _PROMPT_CAPABILITY_ORDER),
+                "mcp_capabilities="
+                + _enabled_capability_names(caps["mcp"], _MCP_CAPABILITY_ORDER),
+                "auth_methods="
+                + (
+                    ",".join(method["id"] for method in auth_methods)
+                    if auth_methods
+                    else "none"
+                ),
+            ]
+        )
+        return
+
+    table = Table(title=f"Agent Doctor — {agent}")
+    table.add_column("Field", style="bold", no_wrap=True)
+    table.add_column("Value")
+    table.add_row("agent", agent)
+    table.add_row("protocolVersion", protocol_version)
+    table.add_row("agentInfo.name", agent_info.get("name") or "—")
+    table.add_row("agentInfo.title", agent_info.get("title") or "—")
+    table.add_row("agentInfo.version", agent_info.get("version") or "—")
+    for section, order in (
+        ("session", _SESSION_CAPABILITY_ORDER),
+        ("prompt", _PROMPT_CAPABILITY_ORDER),
+        ("mcp", _MCP_CAPABILITY_ORDER),
+    ):
+        for name in order:
+            table.add_row(
+                f"agentCapabilities.{section}.{name}",
+                "true" if caps[section][name] else "false",
+            )
+    if auth_methods:
+        for method in auth_methods:
+            table.add_row(f"authMethods.{method['id']}", method["name"])
+            if method["description"]:
+                table.add_row(
+                    f"authMethods.{method['id']}.description",
+                    method["description"],
+                )
+    else:
+        table.add_row("authMethods", "none")
+    _console.print(table)
+
+
+@app.command(name="doctor")
+def doctor(ctx: typer.Context) -> None:
+    """Probe an agent's initialize handshake read-only without creating a session."""
+    agent_binary = _require_agent(ctx)
+    effective_format = _effective_output_format(ctx)
+    quiet = effective_format != "text"
+    project_root: Path = ctx.obj["cwd"]
+    try:
+        init_resp = asyncio.run(
+            _probe_agent_handshake(
+                agent_binary,
+                project_root,
+                verbose=ctx.obj.get("verbose", False),
+                output_format=effective_format,
+                json_strict=ctx.obj.get("json_strict", False),
+            )
+        )
+    except (RequestError, RuntimeError, OSError, ValueError) as exc:
+        _emit_error(
+            f"Failed to initialize agent '{agent_binary}': {exc}",
+            quiet=quiet,
+        )
+        raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from None
+    _render_doctor_snapshot(
+        _build_doctor_snapshot(agent_binary, init_resp), effective_format
+    )
 
 
 def _resolve_prompt_text(prompt: list[str] | None, file: Path | None) -> str:
