@@ -66,7 +66,7 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 | `--deny-all` | Deny all permission requests without prompting |
 | `--read-only` | Run the agent in read-only mode (disables file modifications); cannot be combined with permission mode flags |
 | `--no-fs` | Disable client filesystem capabilities (`fs/read_text_file` and `fs/write_text_file`) |
-| `--format <text\|quiet\|json>` | Output format for `prompt` and management list/show commands (`sessions list`, `sessions show`, `models list`, `modes list`, `options list`, `commands list`) (default: `text`; falls back to `format` in config) |
+| `--format <text\|quiet\|json>` | Output format for `prompt`, `doctor`, and management list/show commands (`sessions list`, `sessions show`, `models list`, `modes list`, `options list`, `commands list`) (default: `text`; falls back to `format` in config) |
 | `--json-strict` | Suppress non-error informational stderr output in `json` mode (requires effective format `json`; exits with code `2` otherwise) |
 | `--suppress-reads / --no-suppress-reads` | Suppress file contents from read-like tool output in `text` mode and read-like tool-call/`fs/read_text_file` payloads in `json` NDJSON logs, rendering a compact line-count and size summary instead (overrides `suppress_reads` in config) |
 
@@ -79,6 +79,27 @@ acpterm -a opencode -C . --add-dir ../shared-specs --add-dir docs prompt "list t
 ```
 
 ### Commands
+
+#### `doctor`
+
+Probe the agent's `initialize` handshake without creating a session. `acpterm doctor`
+runs the selected agent with strict read-only probe settings (`enable_fs=False`,
+`terminal=False`, permission mode `deny-all`, no elicitation, no session restore or
+creation) and prints what the agent advertises: `protocolVersion`, `agentInfo`,
+session/prompt/MCP capabilities, and `authMethods`.
+
+```bash
+acpterm -a opencode doctor
+acpterm --format json --json-strict -a opencode doctor
+acpterm --format quiet -a opencode doctor
+```
+
+The command always stops the spawned subprocess before exiting and never calls
+`session/new`, `session/load`, `session/resume`, or `session/fork`. Use `--format
+json` (optionally with `--json-strict`) for a single structured JSON document or
+`--format quiet` for plain ANSI-free `key=value` lines. Spawn or `initialize`
+failures exit with code `1` and a diagnostic; a missing `-a/--agent` (with no
+configured `default_agent`) exits with code `2` before spawning anything.
 
 #### `prompt`
 
@@ -205,14 +226,15 @@ config `"format": "json"`), and exits with code `2` otherwise:
 acpterm --format json --json-strict -y prompt -E "Reply with only the word ok" 2>err.txt | jq -c '{method: .method, id: .id}'
 ```
 
-The same `--format` and `--json-strict` options apply to the read-only management
-list/show commands: `sessions list`, `sessions show`, `models list`, `modes list`,
-`options list`, and `commands list`.
+The same `--format` and `--json-strict` options apply to `doctor` and the read-only
+management list/show commands: `sessions list`, `sessions show`, `models list`,
+`modes list`, `options list`, and `commands list`.
 
 - In `json` mode, each command writes a single pretty-printed JSON document to
   stdout with no Rich tables, markup, or ANSI escape sequences. For example:
 
   ```bash
+  acpterm -a opencode --format json --json-strict doctor | jq .
   acpterm -a opencode --format json --json-strict sessions list --local | jq .
   acpterm -a opencode --format json models list | jq '.models[].id'
   acpterm -a opencode --format json options list | jq '.options[] | {id, current_value}'
@@ -225,6 +247,7 @@ list/show commands: `sessions list`, `sessions show`, `models list`, `modes list
   Commands with no entries write nothing to stdout:
 
   ```bash
+  acpterm -a opencode --format quiet doctor
   acpterm -a opencode --format quiet sessions list --local
   acpterm -a opencode --format quiet commands list
   ```
