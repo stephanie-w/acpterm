@@ -18,7 +18,12 @@ from rich.table import Table
 import typer
 
 from . import agent_cache, session_store
-from .acp_agent import _supports_close_session, ACPAgent, AgentClient
+from .acp_agent import (
+    _supports_close_session,
+    ACPAgent,
+    AgentClient,
+    validate_config_option_value,
+)
 from .config import OutputFormat, PermissionMode
 from .output import SessionUpdate
 from .transcript import TranscriptRecorder
@@ -49,7 +54,7 @@ app.add_typer(modes_app, name="modes")
 config_app = typer.Typer(help="Configuration management")
 app.add_typer(config_app, name="config")
 
-options_app = typer.Typer(help="Session config option discovery")
+options_app = typer.Typer(help="Session config option discovery and control")
 app.add_typer(options_app, name="options")
 
 commands_app = typer.Typer(help="Discover available slash commands")
@@ -867,6 +872,111 @@ def list_options(
         _console.print("[dim]No config options information available[/dim]")
         return
     _console.print(table)
+
+
+async def _set_config_option_on_agent(
+    agent_binary: str,
+    cwd: str,
+    session_name: str,
+    key: str,
+    value: str,
+    verbose: bool = False,
+    additional_directories: list[Path] | None = None,
+) -> bool | None:
+    entry = session_store.get_entry(agent_binary, cwd, session_name)
+    if not entry:
+        return None
+    session_id = entry.get("session_id")
+    if not session_id:
+        return None
+
+    agent_obj = ACPAgent(
+        project_root=Path(cwd),
+        agent_binary=agent_binary,
+        session_name=session_name,
+        verbose=verbose,
+        silent=True,
+        additional_directories=additional_directories,
+    )
+    try:
+        await agent_obj.start(target=session_id, load_existing=True)
+        if agent_obj.session_id and agent_obj.session_id != session_id:
+            session_store.save(agent_binary, cwd, agent_obj.session_id, session_name)
+        coerced = validate_config_option_value(
+            agent_binary,
+            key,
+            value,
+            agent_cache.get_config_options(agent_binary),
+        )
+        await agent_obj.set_config_option(key, coerced)
+    except ValueError as e:
+        typer.echo(str(e), err=True)
+        return False
+    except Exception as e:
+        if "session/set_config_option" in str(e) or (
+            isinstance(e, RequestError) and e.code == -32601
+        ):
+            typer.echo(
+                f"Error: Agent '{agent_binary}' does not support changing configuration options via the standard protocol (method not found: session/set_config_option).",
+                err=True,
+            )
+        else:
+            typer.echo(f"Error setting config option '{key}': {e}", err=True)
+        return False
+    finally:
+        await agent_obj.stop()
+    return True
+
+
+@options_app.command(name="set")
+def set_option(
+    ctx: typer.Context,
+    key: Annotated[str, typer.Argument(help="Config option ID to update")],
+    value: Annotated[str, typer.Argument(help="New value for the config option")],
+) -> None:
+    """Update a session config option on the saved session."""
+    agent_binary = _require_agent(ctx)
+    session_name = ctx.obj["session_name"]
+    cwd = str(ctx.obj["cwd"].absolute())
+    verbose = ctx.obj.get("verbose", False)
+
+    success: bool | None = None
+
+    async def run() -> None:
+        nonlocal success
+        success = await _set_config_option_on_agent(
+            agent_binary,
+            cwd,
+            session_name,
+            key,
+            value,
+            verbose,
+            additional_directories=ctx.obj.get("additional_directories"),
+        )
+
+    _run_async(run())
+
+    if success is None:
+        typer.echo(
+            f"Session '{session_name}' not found for {agent_binary} in {cwd}."
+            " Start a session with 'acpterm prompt' first (or pass"
+            " '--config key=value' to 'prompt').",
+            err=True,
+        )
+        raise typer.Exit(code=ExitCode.SESSION_NOT_FOUND)
+    if success is False:
+        raise typer.Exit(code=ExitCode.RUNTIME_ERROR)
+
+    coerced = validate_config_option_value(
+        agent_binary,
+        key,
+        value,
+        agent_cache.get_config_options(agent_binary),
+    )
+    typer.echo(
+        f"Config option '{key}' set to '{_format_config_current(coerced)}'"
+        f" for session '{session_name}'."
+    )
 
 
 # ── models ────────────────────────────────────────────────────────────────────

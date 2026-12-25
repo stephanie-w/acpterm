@@ -48,6 +48,7 @@ from acpterm.acp_agent import (
     _verbose_stream_observer,
     ACPAgent,
     AgentClient,
+    validate_config_option_value,
 )
 from acpterm.cli import _fetch_and_cache_agent_info
 from acpterm.hooks import HookDefinition, PermissionHookResult
@@ -6708,6 +6709,163 @@ async def test_set_config_option_requires_started_agent() -> None:
 
     with pytest.raises(RuntimeError, match="Agent not started"):
         await agent.set_config_option("thought_level", "high")
+
+
+@pytest.mark.parametrize(
+    ("known_options", "raw_value", "expected"),
+    [
+        pytest.param(None, "opaque", "opaque", id="none-string"),
+        pytest.param(None, True, True, id="none-bool"),
+        pytest.param([], "opaque", "opaque", id="empty-string"),
+        pytest.param([], False, False, id="empty-bool"),
+        pytest.param(
+            [{"name": "missing id"}],
+            "opaque",
+            "opaque",
+            id="malformed-options-pass-through",
+        ),
+    ],
+)
+def test_validate_config_option_value_passes_through_without_known_options(
+    known_options: list[dict[str, Any]] | None,
+    raw_value: str | bool,
+    expected: str | bool,
+) -> None:
+    assert (
+        validate_config_option_value(
+            "fake-agent", "custom_option", raw_value, known_options
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("config_id", "expected_fragment"),
+    [
+        ("thought_levl", "Did you mean 'thought_level'?"),
+        ("zzz", "Available options: thought_level, auto_approve"),
+    ],
+    ids=["fuzzy", "available"],
+)
+def test_validate_config_option_value_rejects_unknown_option(
+    config_id: str, expected_fragment: str
+) -> None:
+    with pytest.raises(ValueError) as info:
+        validate_config_option_value(
+            "fake-agent", config_id, "high", _known_config_options()
+        )
+
+    message = str(info.value)
+    assert f"Config option '{config_id}' is not recognized" in message
+    assert expected_fragment in message
+
+
+def test_validate_config_option_value_coerces_select_string() -> None:
+    assert (
+        validate_config_option_value(
+            "fake-agent", "thought_level", "high", _known_config_options()
+        )
+        == "high"
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [(True, "true"), (False, "false")],
+    ids=["true-bool", "false-bool"],
+)
+def test_validate_config_option_value_coerces_select_boolean(
+    raw_value: bool, expected: str
+) -> None:
+    options = [
+        {
+            "id": "toggle_mode",
+            "type": "select",
+            "options": [{"id": "true"}, {"id": "false"}],
+        }
+    ]
+
+    assert (
+        validate_config_option_value("fake-agent", "toggle_mode", raw_value, options)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected_fragment"),
+    [
+        ("hgh", "Did you mean 'high'?"),
+        ("zzz", "Available values: low, medium, high"),
+    ],
+    ids=["fuzzy", "available"],
+)
+def test_validate_config_option_value_rejects_invalid_select(
+    raw_value: str, expected_fragment: str
+) -> None:
+    with pytest.raises(ValueError) as info:
+        validate_config_option_value(
+            "fake-agent", "thought_level", raw_value, _known_config_options()
+        )
+
+    message = str(info.value)
+    assert "Config option 'thought_level' value" in message
+    assert expected_fragment in message
+
+
+def test_validate_config_option_value_handles_malformed_select_options() -> None:
+    options = [
+        {
+            "id": "thought_level",
+            "type": "select",
+            "options": "not-a-list",
+        }
+    ]
+
+    assert (
+        validate_config_option_value(
+            "fake-agent", "thought_level", "arbitrary", options
+        )
+        == "arbitrary"
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        ("true", True),
+        ("TRUE", True),
+        (True, True),
+        ("false", False),
+        ("False", False),
+        (False, False),
+    ],
+    ids=["true", "upper-true", "bool-true", "false", "mixed-false", "bool-false"],
+)
+def test_validate_config_option_value_coerces_boolean(
+    raw_value: str | bool, expected: bool
+) -> None:
+    assert (
+        validate_config_option_value(
+            "fake-agent", "auto_approve", raw_value, _known_config_options()
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "raw_value", ["yes", "1", "", " true "], ids=["yes", "one", "empty", "padded"]
+)
+def test_validate_config_option_value_rejects_invalid_boolean(
+    raw_value: str,
+) -> None:
+    with pytest.raises(ValueError) as info:
+        validate_config_option_value(
+            "fake-agent", "auto_approve", raw_value, _known_config_options()
+        )
+
+    assert str(info.value) == (
+        f"Boolean option 'auto_approve' expects 'true' or 'false', got '{raw_value}'."
+    )
 
 
 @pytest.mark.asyncio

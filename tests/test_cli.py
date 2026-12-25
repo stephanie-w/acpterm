@@ -24,6 +24,7 @@ from acpterm.cli import (
     _resolve_prompt_text,
     _resolve_suppress_reads,
     _run_prompt,
+    _set_config_option_on_agent,
     _set_mode_on_agent,
     _set_model_on_agent,
     app,
@@ -845,6 +846,462 @@ def test_modes_set_forwards_cwd(
     )
 
 
+class _FakeSetConfigOptionAgent:
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.agent_binary = kwargs.get("agent_binary", "fake-agent")
+        self.session_id: str | None = None
+        self.start_kwargs: dict[str, Any] = {}
+        self.set_calls: list[tuple[str, str | bool]] = []
+        self.stopped = False
+        self.next_session_id: str | None = None
+        self.set_error: Exception | None = None
+        self.response_options: list[Any] | None = None
+
+    async def start(self, **kwargs: Any) -> None:
+        self.start_kwargs = kwargs
+        target = kwargs.get("target")
+        self.session_id = self.next_session_id or (
+            target if isinstance(target, str) else None
+        )
+
+    async def set_config_option(self, config_id: str, value: str | bool) -> None:
+        self.set_calls.append((config_id, value))
+        if self.set_error is not None:
+            raise self.set_error
+        if self.response_options is not None:
+            agent_cache.store(self.agent_binary, config_options=self.response_options)
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+
+def _config_option_dicts() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "thought_level",
+            "name": "Thought Level",
+            "type": "select",
+            "current_value": "medium",
+            "options": [
+                {"id": "low", "name": "Low"},
+                {"id": "medium", "name": "Medium"},
+                {"id": "high", "name": "High"},
+            ],
+        },
+        {
+            "id": "auto_approve",
+            "name": "Auto Approve",
+            "type": "boolean",
+            "current_value": False,
+            "options": [],
+        },
+    ]
+
+
+def _install_set_config_option_agent(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    next_session_id: str | None = None,
+    set_error: Exception | None = None,
+    response_options: list[Any] | None = None,
+    patch_config_options: bool = True,
+) -> list[_FakeSetConfigOptionAgent]:
+    created: list[_FakeSetConfigOptionAgent] = []
+
+    def factory(**kwargs: Any) -> _FakeSetConfigOptionAgent:
+        agent = _FakeSetConfigOptionAgent(**kwargs)
+        agent.next_session_id = next_session_id
+        agent.set_error = set_error
+        agent.response_options = response_options
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+    if patch_config_options:
+        monkeypatch.setattr(
+            "acpterm.cli.agent_cache.get_config_options",
+            lambda _agent: _config_option_dicts(),
+        )
+    return created
+
+
+def test_options_set_select_option_reconnects_and_echoes(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "work", "sid-saved")
+    created = _install_set_config_option_agent(monkeypatch)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "-s",
+            "work",
+            "options",
+            "set",
+            "thought_level",
+            "high",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert result.stderr == ""
+    assert result.stdout == (
+        "Config option 'thought_level' set to 'high' for session 'work'.\n"
+    )
+    agent = created[0]
+    assert agent.kwargs["project_root"] == target.resolve()
+    assert agent.kwargs["silent"] is True
+    assert agent.start_kwargs == {"target": "sid-saved", "load_existing": True}
+    assert agent.set_calls == [("thought_level", "high")]
+    assert agent.stopped is True
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected_value", "display_value"),
+    [
+        ("true", True, "true"),
+        ("TRUE", True, "true"),
+        ("false", False, "false"),
+        ("False", False, "false"),
+    ],
+    ids=["true", "upper-true", "false", "mixed-false"],
+)
+def test_options_set_coerces_boolean_options(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_value: str,
+    expected_value: bool,
+    display_value: str,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "default", "sid-saved")
+    created = _install_set_config_option_agent(monkeypatch)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "options",
+            "set",
+            "auto_approve",
+            raw_value,
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert result.stderr == ""
+    assert result.stdout == (
+        "Config option 'auto_approve' set to"
+        f" '{display_value}' for session 'default'.\n"
+    )
+    assert created[0].set_calls == [("auto_approve", expected_value)]
+
+
+def test_options_set_refreshes_sibling_options_in_cache(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("acpterm.agent_cache.CACHE_FILE", tmp_path / "cache.json")
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "default", "sid-saved")
+    agent_cache.store(
+        "fake-agent",
+        config_options=[
+            acp_schema.SessionConfigOptionSelect(
+                id="thought_level",
+                name="Thought Level",
+                current_value="medium",
+                options=[
+                    acp_schema.SessionConfigSelectOption(value="high", name="High")
+                ],
+            ),
+            acp_schema.SessionConfigOptionBoolean(
+                id="auto_approve",
+                name="Auto Approve",
+                current_value=False,
+            ),
+        ],
+    )
+    created = _install_set_config_option_agent(
+        monkeypatch,
+        response_options=[
+            acp_schema.SessionConfigOptionSelect(
+                id="thought_level",
+                name="Thought Level",
+                current_value="high",
+                options=[
+                    acp_schema.SessionConfigSelectOption(value="high", name="High")
+                ],
+            ),
+            acp_schema.SessionConfigOptionBoolean(
+                id="auto_approve",
+                name="Auto Approve",
+                current_value=True,
+            ),
+        ],
+        patch_config_options=False,
+    )
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "options",
+            "set",
+            "thought_level",
+            "high",
+        ]
+    )
+
+    assert result.exit_code == 0
+    options = {
+        option["id"]: option["current_value"]
+        for option in agent_cache.get_config_options("fake-agent") or []
+    }
+    assert options == {"thought_level": "high", "auto_approve": True}
+    assert created[0].set_calls == [("thought_level", "high")]
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected_fragment"),
+    [
+        (
+            "thought_levl",
+            "high",
+            "Config option 'thought_levl' is not recognized for agent"
+            " 'fake-agent'. Did you mean 'thought_level'?",
+        ),
+        (
+            "zzz",
+            "high",
+            "Config option 'zzz' is not recognized for agent 'fake-agent'."
+            " Available options: thought_level, auto_approve",
+        ),
+        (
+            "thought_level",
+            "hgh",
+            "Config option 'thought_level' value 'hgh' is not recognized for"
+            " agent 'fake-agent'. Did you mean 'high'?",
+        ),
+        (
+            "thought_level",
+            "zzz",
+            "Config option 'thought_level' value 'zzz' is not recognized for"
+            " agent 'fake-agent'. Available values: low, medium, high",
+        ),
+        (
+            "auto_approve",
+            "yes",
+            "Boolean option 'auto_approve' expects 'true' or 'false', got 'yes'.",
+        ),
+    ],
+    ids=[
+        "unknown-key-fuzzy",
+        "unknown-key-available",
+        "bad-select-fuzzy",
+        "bad-select-available",
+        "bad-boolean",
+    ],
+)
+def test_options_set_rejects_invalid_key_and_value_without_protocol_call(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    value: str,
+    expected_fragment: str,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "default", "sid-saved")
+    created = _install_set_config_option_agent(monkeypatch)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "options",
+            "set",
+            key,
+            value,
+        ]
+    )
+
+    assert result.exit_code == 1
+    assert result.stderr == f"{expected_fragment}\n"
+    assert created[0].set_calls == []
+    assert created[0].stopped is True
+
+
+def test_options_set_missing_session_exits_4_without_spawning(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+
+    def factory(**_kwargs: object) -> Any:
+        raise AssertionError("agent should not be spawned without a saved session")
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "options",
+            "set",
+            "thought_level",
+            "high",
+        ]
+    )
+
+    assert result.exit_code == ExitCode.SESSION_NOT_FOUND
+    assert result.stderr == (
+        f"Session 'default' not found for fake-agent in {target.resolve()}."
+        " Start a session with 'acpterm prompt' first (or pass '--config key=value'"
+        " to 'prompt').\n"
+    )
+
+
+def test_options_set_without_agent_exits_2(cli_env: Path) -> None:
+    result = _invoke(["options", "set", "thought_level", "high"])
+
+    assert result.exit_code == ExitCode.USAGE_ERROR
+    assert "no agent specified" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_fragment"),
+    [
+        (
+            RequestError.method_not_found("session/set_config_option"),
+            "Error: Agent 'fake-agent' does not support changing configuration"
+            " options via the standard protocol"
+            " (method not found: session/set_config_option).",
+        ),
+        (
+            RequestError(-32601, "unknown method"),
+            "Error: Agent 'fake-agent' does not support changing configuration"
+            " options via the standard protocol"
+            " (method not found: session/set_config_option).",
+        ),
+        (
+            RuntimeError("transport exploded"),
+            "Error setting config option 'thought_level': transport exploded",
+        ),
+    ],
+    ids=["method-not-found-text", "method-not-found-code", "runtime-error"],
+)
+def test_options_set_protocol_errors_exit_1_and_stop_agent(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    expected_fragment: str,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "default", "sid-saved")
+    created = _install_set_config_option_agent(monkeypatch, set_error=error)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "options",
+            "set",
+            "thought_level",
+            "high",
+        ]
+    )
+
+    assert result.exit_code == 1
+    assert result.stderr == f"{expected_fragment}\n"
+    assert created[0].stopped is True
+
+
+def test_options_set_forwards_cwd_and_add_dir(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    docs = tmp_path / "docs"
+    target.mkdir()
+    docs.mkdir()
+    setter = AsyncMock(return_value=True)
+    monkeypatch.setattr("acpterm.cli._set_config_option_on_agent", setter)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--add-dir",
+            str(docs),
+            "options",
+            "set",
+            "thought_level",
+            "high",
+        ]
+    )
+
+    assert result.exit_code == 0
+    setter.assert_awaited_once_with(
+        "fake-agent",
+        str(target.resolve()),
+        "default",
+        "thought_level",
+        "high",
+        False,
+        additional_directories=[docs.resolve()],
+    )
+
+
+@pytest.mark.asyncio
+async def test_set_config_option_on_agent_persists_stale_id_fallback(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    cwd = str(target.resolve())
+    _save_session("fake-agent", target, "work", "sid-stale")
+    created = _install_set_config_option_agent(
+        monkeypatch, next_session_id="sid-fallback"
+    )
+
+    assert (
+        await _set_config_option_on_agent(
+            "fake-agent", cwd, "work", "thought_level", "high"
+        )
+        is True
+    )
+
+    assert session_store.get("fake-agent", cwd, "work") == "sid-fallback"
+    assert created[0].stopped is True
+
+
 def test_options_list_displays_select_and_boolean_options(
     cli_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1223,12 +1680,19 @@ def test_options_help_lists_list(cli_env: Path) -> None:
 
     assert result.exit_code == 0
     assert "list" in result.output
+    assert "set" in result.output
 
 
 def test_readme_documents_options_list(cli_env: Path) -> None:
     readme = Path(__file__).parent.parent / "README.md"
 
     assert "options list" in readme.read_text(encoding="utf-8")
+
+
+def test_readme_documents_options_set(cli_env: Path) -> None:
+    readme = Path(__file__).parent.parent / "README.md"
+
+    assert "options set <key> <value>" in readme.read_text(encoding="utf-8")
 
 
 def test_prompt_help_lists_fork_option(cli_env: Path) -> None:
