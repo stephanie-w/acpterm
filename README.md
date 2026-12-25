@@ -356,6 +356,15 @@ acpterm -a agy options list
 └───────────────┴───────────────┴─────────┴─────────┴──────────────────┘
 ```
 
+Use `options set <key> <value>` to update a config option directly on the saved session for the current agent and working directory. The command reconnects to the saved session, validates the key and value against the advertised options, and refreshes the cached options with any sibling changes returned by the agent:
+
+```bash
+acpterm -a agy options set thought_level high
+acpterm -a agy options set auto_approve true
+```
+
+Boolean options accept `true` or `false` (case-insensitive). Unknown option keys and invalid values fail with an error and a close-match suggestion without calling `session/set_config_option`.
+
 Pass `--config key=value` to `prompt` to set any of these options for the run. Repeat the flag to set several options; `select` values are matched against the advertised choices and `boolean` options accept `true` or `false` (case-insensitive):
 
 ```bash

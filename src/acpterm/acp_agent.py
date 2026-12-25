@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+import difflib
 from functools import partial
 import json
 import logging
@@ -1426,6 +1427,90 @@ class AgentClient:
         pass
 
 
+def validate_config_option_value(
+    agent_binary: str,
+    config_id: str,
+    raw_value: str | bool,
+    known_options: Sequence[Mapping[str, Any]] | None,
+) -> str | bool:
+    """Validate and coerce a config option value against advertised options."""
+    known_by_id = {
+        str(opt["id"]): opt
+        for opt in (known_options or [])
+        if isinstance(opt, Mapping) and opt.get("id")
+    }
+    if not known_by_id:
+        return raw_value
+
+    option = known_by_id.get(config_id)
+    if option is None:
+        matches = difflib.get_close_matches(
+            config_id, list(known_by_id), n=1, cutoff=0.5
+        )
+        if matches:
+            message = (
+                f"Config option '{config_id}' is not recognized for agent"
+                f" '{agent_binary}'. Did you mean '{matches[0]}'?"
+            )
+        else:
+            message = (
+                f"Config option '{config_id}' is not recognized for agent"
+                f" '{agent_binary}'. Available options:"
+                f" {', '.join(known_by_id)}"
+            )
+        raise ValueError(message)
+
+    option_type = option.get("type")
+    if option_type == "boolean":
+        if isinstance(raw_value, bool):
+            return raw_value
+        if isinstance(raw_value, str) and raw_value.lower() in ("true", "false"):
+            return raw_value.lower() == "true"
+        raise ValueError(
+            f"Boolean option '{config_id}' expects 'true' or 'false',"
+            f" got '{raw_value}'."
+        )
+
+    if option_type == "select":
+        coerced = (
+            "true"
+            if raw_value is True
+            else "false"
+            if raw_value is False
+            else str(raw_value)
+        )
+        raw_options = option.get("options")
+        allowed_values: list[str] = []
+        if isinstance(raw_options, Sequence) and not isinstance(
+            raw_options, (str, bytes)
+        ):
+            allowed_values = [
+                str(opt.get("id"))
+                for opt in raw_options
+                if isinstance(opt, Mapping) and opt.get("id")
+            ]
+        if allowed_values and coerced not in allowed_values:
+            matches = difflib.get_close_matches(
+                coerced, allowed_values, n=1, cutoff=0.5
+            )
+            if matches:
+                message = (
+                    f"Config option '{config_id}' value '{coerced}' is not"
+                    f" recognized for agent '{agent_binary}'. Did you mean"
+                    f" '{matches[0]}'?"
+                )
+            else:
+                message = (
+                    f"Config option '{config_id}' value '{coerced}' is not"
+                    f" recognized for agent '{agent_binary}'. Available values:"
+                    f" {', '.join(allowed_values)}"
+                )
+            raise ValueError(message)
+        return coerced
+
+    return raw_value
+
+
 class ACPAgent:
     """Concrete agent that spawns an ACP-protocol subprocess and communicates via ClientSideConnection."""
 
@@ -1815,8 +1900,6 @@ class ACPAgent:
                 agent_cache.store(self.agent_binary, config_options=co, modes=modes)
 
         # Apply model override or config-defined default model if set
-        import difflib
-
         from . import agent_cache
         from .config import Config
 
@@ -1936,79 +2019,10 @@ class ACPAgent:
         # option, including ones that were not explicitly modelled above.
         if config_overrides:
             known_options = agent_cache.get_config_options(self.agent_binary) or []
-            known_by_id = {opt["id"]: opt for opt in known_options if opt.get("id")}
             for config_id, raw_value in config_overrides.items():
-                coerced: str | bool = raw_value
-                if known_by_id:
-                    option = known_by_id.get(config_id)
-                    if option is None:
-                        matches = difflib.get_close_matches(
-                            config_id, list(known_by_id), n=1, cutoff=0.5
-                        )
-                        if matches:
-                            message = (
-                                f"Config option '{config_id}' is not recognized for"
-                                f" agent '{self.agent_binary}'. Did you mean"
-                                f" '{matches[0]}'?"
-                            )
-                        else:
-                            message = (
-                                f"Config option '{config_id}' is not recognized for"
-                                f" agent '{self.agent_binary}'. Available options:"
-                                f" {', '.join(known_by_id)}"
-                            )
-                        raise ValueError(message)
-
-                    option_type = option.get("type")
-                    if option_type == "boolean":
-                        if isinstance(raw_value, bool):
-                            coerced = raw_value
-                        elif isinstance(raw_value, str) and raw_value.lower() in (
-                            "true",
-                            "false",
-                        ):
-                            coerced = raw_value.lower() == "true"
-                        else:
-                            raise ValueError(
-                                f"Boolean option '{config_id}' expects 'true' or"
-                                f" 'false', got '{raw_value}'."
-                            )
-                    elif option_type == "select":
-                        coerced = (
-                            "true"
-                            if raw_value is True
-                            else "false"
-                            if raw_value is False
-                            else str(raw_value)
-                        )
-                        allowed_values = [
-                            opt.get("id")
-                            for opt in option.get("options", [])
-                            if isinstance(opt, dict) and opt.get("id")
-                        ]
-                        if (
-                            allowed_values
-                            and isinstance(coerced, str)
-                            and coerced not in allowed_values
-                        ):
-                            matches = difflib.get_close_matches(
-                                coerced, allowed_values, n=1, cutoff=0.5
-                            )
-                            if matches:
-                                message = (
-                                    f"Config option '{config_id}' value '{coerced}'"
-                                    f" is not recognized for agent"
-                                    f" '{self.agent_binary}'. Did you mean"
-                                    f" '{matches[0]}'?"
-                                )
-                            else:
-                                message = (
-                                    f"Config option '{config_id}' value '{coerced}'"
-                                    f" is not recognized for agent"
-                                    f" '{self.agent_binary}'. Available values:"
-                                    f" {', '.join(allowed_values)}"
-                                )
-                            raise ValueError(message)
+                coerced = validate_config_option_value(
+                    self.agent_binary, config_id, raw_value, known_options
+                )
 
                 try:
                     await self.set_config_option(config_id, coerced)
