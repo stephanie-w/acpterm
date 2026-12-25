@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Coroutine, Iterable
 import contextlib
+from dataclasses import dataclass
 from enum import IntEnum
 import json
 from pathlib import Path
@@ -19,6 +20,8 @@ import typer
 
 from . import agent_cache, session_store
 from .acp_agent import (
+    _is_method_not_found,
+    _sanitize_terminal_text,
     _supports_close_session,
     ACPAgent,
     AgentClient,
@@ -874,6 +877,14 @@ def list_options(
     _console.print(table)
 
 
+@dataclass(frozen=True)
+class _SetConfigOptionResult:
+    """Outcome of setting a session config option on a reconnected agent."""
+
+    ok: bool
+    value: str | bool | None = None
+
+
 async def _set_config_option_on_agent(
     agent_binary: str,
     cwd: str,
@@ -882,7 +893,7 @@ async def _set_config_option_on_agent(
     value: str,
     verbose: bool = False,
     additional_directories: list[Path] | None = None,
-) -> bool | None:
+) -> _SetConfigOptionResult | None:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
         return None
@@ -910,22 +921,27 @@ async def _set_config_option_on_agent(
         )
         await agent_obj.set_config_option(key, coerced)
     except ValueError as e:
-        typer.echo(str(e), err=True)
-        return False
+        typer.echo(_sanitize_terminal_text(str(e)), err=True)
+        return _SetConfigOptionResult(ok=False)
     except Exception as e:
-        if "session/set_config_option" in str(e) or (
-            isinstance(e, RequestError) and e.code == -32601
-        ):
+        if "session/set_config_option" in str(e) or _is_method_not_found(e):
             typer.echo(
-                f"Error: Agent '{agent_binary}' does not support changing configuration options via the standard protocol (method not found: session/set_config_option).",
+                _sanitize_terminal_text(
+                    f"Error: Agent '{agent_binary}' does not support changing"
+                    " configuration options via the standard protocol (method"
+                    " not found: session/set_config_option)."
+                ),
                 err=True,
             )
         else:
-            typer.echo(f"Error setting config option '{key}': {e}", err=True)
-        return False
+            typer.echo(
+                _sanitize_terminal_text(f"Error setting config option '{key}': {e}"),
+                err=True,
+            )
+        return _SetConfigOptionResult(ok=False)
     finally:
         await agent_obj.stop()
-    return True
+    return _SetConfigOptionResult(ok=True, value=coerced)
 
 
 @options_app.command(name="set")
@@ -940,11 +956,11 @@ def set_option(
     cwd = str(ctx.obj["cwd"].absolute())
     verbose = ctx.obj.get("verbose", False)
 
-    success: bool | None = None
+    result: _SetConfigOptionResult | None = None
 
     async def run() -> None:
-        nonlocal success
-        success = await _set_config_option_on_agent(
+        nonlocal result
+        result = await _set_config_option_on_agent(
             agent_binary,
             cwd,
             session_name,
@@ -956,26 +972,24 @@ def set_option(
 
     _run_async(run())
 
-    if success is None:
+    if result is None:
         typer.echo(
-            f"Session '{session_name}' not found for {agent_binary} in {cwd}."
-            " Start a session with 'acpterm prompt' first (or pass"
-            " '--config key=value' to 'prompt').",
+            _sanitize_terminal_text(
+                f"Session '{session_name}' not found for {agent_binary} in {cwd}."
+                " Start a session with 'acpterm prompt' first (or pass"
+                " '--config key=value' to 'prompt')."
+            ),
             err=True,
         )
         raise typer.Exit(code=ExitCode.SESSION_NOT_FOUND)
-    if success is False:
+    if not result.ok or result.value is None:
         raise typer.Exit(code=ExitCode.RUNTIME_ERROR)
 
-    coerced = validate_config_option_value(
-        agent_binary,
-        key,
-        value,
-        agent_cache.get_config_options(agent_binary),
-    )
     typer.echo(
-        f"Config option '{key}' set to '{_format_config_current(coerced)}'"
-        f" for session '{session_name}'."
+        _sanitize_terminal_text(
+            f"Config option '{key}' set to '{_format_config_current(result.value)}'"
+            f" for session '{session_name}'."
+        )
     )
 
 

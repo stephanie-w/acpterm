@@ -27,6 +27,7 @@ from acpterm.cli import (
     _set_config_option_on_agent,
     _set_mode_on_agent,
     _set_model_on_agent,
+    _SetConfigOptionResult,
     app,
     complete_session,
     ExitCode,
@@ -1247,7 +1248,7 @@ def test_options_set_forwards_cwd_and_add_dir(
     docs = tmp_path / "docs"
     target.mkdir()
     docs.mkdir()
-    setter = AsyncMock(return_value=True)
+    setter = AsyncMock(return_value=_SetConfigOptionResult(ok=True, value="high"))
     monkeypatch.setattr("acpterm.cli._set_config_option_on_agent", setter)
 
     result = _invoke(
@@ -1291,14 +1292,126 @@ async def test_set_config_option_on_agent_persists_stale_id_fallback(
         monkeypatch, next_session_id="sid-fallback"
     )
 
-    assert (
-        await _set_config_option_on_agent(
-            "fake-agent", cwd, "work", "thought_level", "high"
-        )
-        is True
-    )
+    assert await _set_config_option_on_agent(
+        "fake-agent", cwd, "work", "thought_level", "high"
+    ) == _SetConfigOptionResult(ok=True, value="high")
 
     assert session_store.get("fake-agent", cwd, "work") == "sid-fallback"
+    assert created[0].stopped is True
+
+
+def test_options_set_success_does_not_revalidate_post_write_response(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("acpterm.agent_cache.CACHE_FILE", tmp_path / "cache.json")
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "default", "sid-saved")
+    agent_cache.store(
+        "fake-agent",
+        config_options=[
+            acp_schema.SessionConfigOptionSelect(
+                id="thought_level",
+                name="Thought Level",
+                current_value="medium",
+                options=[
+                    acp_schema.SessionConfigSelectOption(value="high", name="High")
+                ],
+            )
+        ],
+    )
+    created = _install_set_config_option_agent(
+        monkeypatch,
+        response_options=[
+            acp_schema.SessionConfigOptionBoolean(
+                id="thought_level",
+                name="Thought Level",
+                current_value=True,
+            )
+        ],
+        patch_config_options=False,
+    )
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "options",
+            "set",
+            "thought_level",
+            "high",
+        ]
+    )
+
+    assert result.exit_code == 0, (result.stdout, result.stderr)
+    assert result.stderr == ""
+    assert result.stdout == (
+        "Config option 'thought_level' set to 'high' for session 'default'.\n"
+    )
+    assert created[0].set_calls == [("thought_level", "high")]
+
+
+def test_options_set_sanitizes_agent_sourced_validation_diagnostics(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "default", "sid-saved")
+    poisoned_id = "thought_levl\x1b]52;c;AAAA\x07"
+    _install_set_config_option_agent(monkeypatch, patch_config_options=False)
+    monkeypatch.setattr(
+        "acpterm.cli.agent_cache.get_config_options",
+        lambda _agent: [{"id": poisoned_id, "type": "select", "options": []}],
+    )
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "options",
+            "set",
+            "thought_levl",
+            "high",
+        ]
+    )
+
+    assert result.exit_code == 1
+    assert "\x1b" not in result.stderr
+    assert "\x07" not in result.stderr
+    assert "\\x1b]52;c;AAAA\\x07" in result.stderr
+
+
+def test_options_set_sanitizes_protocol_error_diagnostics(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "default", "sid-saved")
+    created = _install_set_config_option_agent(
+        monkeypatch, set_error=RuntimeError("bad\x1b]52;c;AAAA\x07agent")
+    )
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "options",
+            "set",
+            "thought_level",
+            "high",
+        ]
+    )
+
+    assert result.exit_code == 1
+    assert "\x1b" not in result.stderr
+    assert "\x07" not in result.stderr
+    assert "\\x1b]52;c;AAAA\\x07" in result.stderr
     assert created[0].stopped is True
 
 
