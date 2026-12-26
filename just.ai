@@ -1,0 +1,171 @@
+# Personal AI developer CLI powered by acpterm + coding-ai-resources.
+#
+# Suggested shell alias (works from any repository without touching its files):
+#   alias ai='just -f /path/to/just.ai -d .'
+#
+# Inspect available commands and per-command CLI flags:
+#   ai --list
+#   ai --usage review
+#   ai --usage audit-tests
+
+default_agent := env("AGENT", "")
+ai_resources := env("AI_RESOURCES", env("HOME") + "/DEV/coding-ai-resources")
+code_indexer_skill := env("CODE_INDEXER_SKILL", env("HOME") + "/DEV/code-indexer/skills/code-indexer-cli/SKILL.md")
+factory_py := env("FACTORY_PY", env("HOME") + "/.local/share/uv/tools/acp-factory/bin/python")
+explore_hook := env("EXPLORE_HOOK", env("HOME") + "/.acpterm/safe_explore_hook.py")
+no_subagents := "Execute directly in this session: do not spawn background/async subagents or delegate to a task/subagent tool; complete the work and output the full response in this turn."
+
+# List available AI developer commands
+[private]
+default:
+    @just --justfile {{justfile()}} --list
+
+# Quick branch diff review (piped git diff + reviewer persona)
+[arg('base', long='base', short='b', help='Base git ref to diff against')]
+[arg('agent', long='agent', short='a', help='Override ACP agent (defaults to config default_agent)')]
+[arg('out', long='out', short='o', help='Write quiet Markdown output to file instead of terminal')]
+review base="main" agent=default_agent out="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=()
+    prompt_args=(-E --resource "{{ai_resources}}/agents/reviewer.agent.md")
+    if [[ -x "{{factory_py}}" ]]; then
+      args+=(-y)
+      prompt_args+=(-p "\"{{factory_py}}\" -W ignore::RuntimeWarning -m acp_factory.runner.guardrails --deny-writes --no-nudges --resources-dir \"{{ai_resources}}\"")
+    else
+      args+=(--approve-reads)
+      [[ -f "{{explore_hook}}" ]] && prompt_args+=(-p "python3 \"{{explore_hook}}\"")
+    fi
+    [[ -n "{{agent}}" ]] && args+=(-a "{{agent}}")
+    [[ -n "{{out}}" ]] && args+=(--format quiet)
+    cmd=(acpterm "${args[@]}" prompt "${prompt_args[@]}"
+      "Review this branch diff for bugs, edge cases, missing tests, and regressions. Cite file:line and group by severity. {{no_subagents}}")
+    if [[ -n "{{out}}" ]]; then
+      git diff "{{base}}...HEAD" | "${cmd[@]}" > "{{out}}"
+      echo "Review written to {{out}}" >&2
+    else
+      git diff "{{base}}...HEAD" | "${cmd[@]}"
+    fi
+
+# Warm up a reusable repo-map session with code-indexer for subsequent --fork passes
+[arg('session', long='session', short='s', help='Saved session name to create or update')]
+[arg('agent', long='agent', short='a', help='Override ACP agent (defaults to config default_agent)')]
+map-repo session="repo-map" agent=default_agent:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=(--suppress-reads)
+    prompt_args=(-s "{{session}}")
+    if [[ -x "{{factory_py}}" ]]; then
+      args+=(-y)
+      hook="\"{{factory_py}}\" -W ignore::RuntimeWarning -m acp_factory.runner.guardrails --deny-writes --no-nudges --resources-dir \"{{ai_resources}}\""
+      [[ -f "{{code_indexer_skill}}" ]] && hook+=" --resources-dir \"$(dirname "{{code_indexer_skill}}")\""
+      prompt_args+=(-p "$hook")
+    else
+      args+=(--approve-reads)
+      [[ -f "{{explore_hook}}" ]] && prompt_args+=(-p "python3 \"{{explore_hook}}\"")
+    fi
+    [[ -n "{{agent}}" ]] && args+=(-a "{{agent}}")
+    [[ -f "{{code_indexer_skill}}" ]] && prompt_args+=(--resource "{{code_indexer_skill}}")
+    acpterm "${args[@]}" prompt "${prompt_args[@]}" \
+      "Use code-indexer to map this repository's architecture, entry points, key data flows, and test layout. Keep your summary compact. {{no_subagents}}"
+
+# Audit test suite quality (improve-tests.md), optionally forked from a warm session
+[arg('scope', long='scope', short='c', help='Optional extra instruction or file scope')]
+[arg('fork', long='fork', short='F', help='Fork from an existing saved session (e.g. repo-map)')]
+[arg('session', long='session', short='s', help='Saved session name for follow-up questions')]
+[arg('agent', long='agent', short='a', help='Override ACP agent (defaults to config default_agent)')]
+audit-tests scope="" fork="" session="audit-tests" agent=default_agent:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=(--suppress-reads)
+    prompt_args=(-s "{{session}}" -f "{{ai_resources}}/prompts/improve-tests.md")
+    if [[ -x "{{factory_py}}" ]]; then
+      args+=(-y)
+      prompt_args+=(-p "\"{{factory_py}}\" -W ignore::RuntimeWarning -m acp_factory.runner.guardrails --deny-writes --no-nudges --resources-dir \"{{ai_resources}}\"")
+    else
+      args+=(--approve-reads)
+      [[ -f "{{explore_hook}}" ]] && prompt_args+=(-p "python3 \"{{explore_hook}}\"")
+    fi
+    [[ -n "{{agent}}" ]] && args+=(-a "{{agent}}")
+    [[ -n "{{fork}}" ]] && prompt_args+=(--fork "{{fork}}")
+    extra="Rank findings by severity with file:line. {{no_subagents}}"
+    [[ -n "{{scope}}" ]] && extra="{{scope}} $extra"
+    acpterm "${args[@]}" prompt "${prompt_args[@]}" "$extra"
+
+# Fork a warm session into a specialist persona (ephemeral)
+[arg('from', long='from', short='F', help='Source session name or raw ACP session ID')]
+[arg('persona', long='persona', short='p', pattern='^(architect|base|implementer|reviewer|security|teach|triage)$', help='Persona name from $AI_RESOURCES/agents/')]
+[arg('task', help='Prompt instruction to run in the forked session')]
+[arg('agent', long='agent', short='a', help='Override ACP agent (defaults to config default_agent)')]
+fork-with from persona task agent=default_agent:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=(--suppress-reads)
+    prompt_args=(--fork "{{from}}" -E --resource "{{ai_resources}}/agents/{{persona}}.agent.md")
+    if [[ -x "{{factory_py}}" ]]; then
+      args+=(-y)
+      prompt_args+=(-p "\"{{factory_py}}\" -W ignore::RuntimeWarning -m acp_factory.runner.guardrails --deny-writes --no-nudges --resources-dir \"{{ai_resources}}\"")
+    else
+      args+=(--approve-reads)
+      [[ -f "{{explore_hook}}" ]] && prompt_args+=(-p "python3 \"{{explore_hook}}\"")
+    fi
+    [[ -n "{{agent}}" ]] && args+=(-a "{{agent}}")
+    acpterm "${args[@]}" prompt "${prompt_args[@]}" \
+      "{{task}} {{no_subagents}}"
+
+# Draft a clean PR description from the current branch (unslop -> file)
+[arg('base', long='base', short='b', help='Base git ref to diff against')]
+[arg('out', long='out', short='o', help='Output Markdown file path')]
+[arg('agent', long='agent', short='a', help='Override ACP agent (defaults to config default_agent)')]
+pr-body base="main" out="/tmp/pr-body.md" agent=default_agent:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=(--format quiet)
+    prompt_args=(-E --resource "{{ai_resources}}/skills/unslop/SKILL.md")
+    if [[ -x "{{factory_py}}" ]]; then
+      args+=(-y)
+      prompt_args+=(-p "\"{{factory_py}}\" -W ignore::RuntimeWarning -m acp_factory.runner.guardrails --deny-writes --no-nudges --resources-dir \"{{ai_resources}}\"")
+    else
+      args+=(--approve-reads)
+      [[ -f "{{explore_hook}}" ]] && prompt_args+=(-p "python3 \"{{explore_hook}}\"")
+    fi
+    [[ -n "{{agent}}" ]] && args+=(-a "{{agent}}")
+    {
+      git log "{{base}}..HEAD" --oneline
+      echo "---"
+      git diff --stat "{{base}}...HEAD"
+      echo "---"
+      git diff "{{base}}...HEAD"
+    } | acpterm "${args[@]}" prompt "${prompt_args[@]}" \
+      "Write a concise PR description in Markdown (Summary, Key Changes, Verification) based on this branch. Output only the Markdown body. {{no_subagents}}" \
+      > "{{out}}"
+    echo "PR body written to {{out}}" >&2
+
+# Triage a GitHub issue against the current repository
+[arg('issue', pattern='^\d+$', help='GitHub issue number')]
+[arg('agent', long='agent', short='a', help='Override ACP agent (defaults to config default_agent)')]
+triage issue agent=default_agent:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=(--suppress-reads)
+    prompt_args=(-E --resource "{{ai_resources}}/agents/triage.agent.md")
+    if [[ -x "{{factory_py}}" ]]; then
+      args+=(-y)
+      prompt_args+=(-p "\"{{factory_py}}\" -W ignore::RuntimeWarning -m acp_factory.runner.guardrails --deny-writes --no-nudges --resources-dir \"{{ai_resources}}\"")
+    else
+      args+=(--approve-reads)
+      [[ -f "{{explore_hook}}" ]] && prompt_args+=(-p "python3 \"{{explore_hook}}\"")
+    fi
+    [[ -n "{{agent}}" ]] && args+=(-a "{{agent}}")
+    gh issue view "{{issue}}" --json number,title,body,labels,comments \
+      | acpterm "${args[@]}" prompt "${prompt_args[@]}" \
+        "Triage this GitHub issue against the current codebase: ground affected files, check edge cases, and assess whether it fits a single <400-line PR. {{no_subagents}}"
+
+# Probe agent handshake capabilities read-only without creating a session
+[arg('agent', long='agent', short='a', help='Override ACP agent (defaults to config default_agent)')]
+probe agent=default_agent:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=()
+    [[ -n "{{agent}}" ]] && args+=(-a "{{agent}}")
+    acpterm "${args[@]}" doctor
