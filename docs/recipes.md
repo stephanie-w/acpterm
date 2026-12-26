@@ -474,7 +474,17 @@ _FOR_LOOP_RE = re.compile(
     re.DOTALL,
 )
 UNSAFE_FIND_FLAGS = frozenset(
-    {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
+    {
+        "-delete",
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-fprint",
+        "-fprint0",
+        "-fprintf",
+        "-fls",
+    }
 )
 UNSAFE_GIT_BRANCH_FLAGS = frozenset(
     {"-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy"}
@@ -522,16 +532,16 @@ def _is_safe_compound(cmd: str, prefixes: list[tuple[str, ...]]) -> bool:
     if not cleaned or any(tok in cleaned for tok in HARD_BLOCK_TOKENS):
         return False
     segments = [seg.strip() for seg in _COMPOUND_SPLIT_RE.split(cleaned) if seg.strip()]
-    return bool(segments) and all(
-        _is_safe_segment(seg, prefixes) for seg in segments
-    )
+    return bool(segments) and all(_is_safe_segment(seg, prefixes) for seg in segments)
 
 
 def _is_safe_command(cmd: str, prefixes: list[tuple[str, ...]]) -> bool:
     loop_match = _FOR_LOOP_RE.match(cmd)
     if loop_match:
         items, body = loop_match.group(1), loop_match.group(2)
-        if any(tok in items for tok in (*HARD_BLOCK_TOKENS, "&&", "||", ";", "|", "\n")):
+        if any(
+            tok in items for tok in (*HARD_BLOCK_TOKENS, "&&", "||", ";", "|", "\n")
+        ):
             return False
         return _is_safe_compound(body, prefixes)
     return _is_safe_compound(cmd, prefixes)
