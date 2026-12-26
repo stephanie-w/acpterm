@@ -1688,6 +1688,7 @@ async def test_fetch_and_cache_structured_agent_passes_argv_and_env_to_spawn(
         "OPENAI_API_KEY": "ok",
         "PATH": "/bin",
     }
+    assert spawn.call_args.kwargs["stderr"] == asyncio.subprocess.DEVNULL
 
 
 @pytest.mark.asyncio

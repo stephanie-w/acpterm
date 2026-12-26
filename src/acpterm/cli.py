@@ -723,7 +723,13 @@ async def _fetch_and_cache_agent_info(
 
     cmd, env = resolve_agent_spawn(agent_binary)
     cwd_str = str((cwd or Path.cwd()).absolute())
-    transport_ctx = spawn_stdio_transport(cmd[0], *cmd[1:], env=env, cwd=cwd_str)
+    transport_ctx = spawn_stdio_transport(
+        cmd[0],
+        *cmd[1:],
+        env=env,
+        cwd=cwd_str,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
     reader, writer, _process = await transport_ctx.__aenter__()  # type: ignore[func-returns-value]
     conn = ClientSideConnection(
         CachingClient(silent=True, enable_fs=enable_fs), writer, reader
