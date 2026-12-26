@@ -711,9 +711,6 @@ async def _fetch_and_cache_agent_info(
             read_text_file=enable_fs,
             write_text_file=enable_fs,
         ),
-        elicitation=acp_schema.ElicitationCapabilities(
-            form=acp_schema.ElicitationFormCapabilities(),
-        ),
         session=acp_schema.ClientSessionCapabilities(
             config_options=acp_schema.SessionConfigOptionsCapabilities(
                 boolean=acp_schema.BooleanConfigOptionCapabilities()

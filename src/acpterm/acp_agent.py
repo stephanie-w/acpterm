@@ -1395,11 +1395,10 @@ class AgentClient:
     async def complete_elicitation(self, elicitation_id: str, **kwargs: object) -> None:
         pass
 
-    # MCP-over-ACP is an unstable extension this client does not opt into
-    # (ClientSideConnection is built without use_unstable_protocol, so the router
-    # rejects these methods with method_not_found before they run). The stub below
-    # exists only to satisfy the static `Client` protocol, which declares it as a
-    # required member, so `AgentClient`/`CachingClient` stay type-assignable.
+    # MCP-over-ACP is an unstable extension this client does not opt into.
+    # Even when `use_unstable_protocol=True` is enabled for elicitation, this
+    # handler explicitly rejects `mcp/message` with method_not_found while
+    # satisfying the static `Client` protocol for `AgentClient`/`CachingClient`.
     async def mcp_message(
         self,
         server_id: str,
@@ -1737,7 +1736,12 @@ class ACPAgent:
         Any exception propagates to :meth:`start`, which tears down the
         subprocess and transport exactly once.
         """
-        self._conn = ClientSideConnection(client, writer, reader)
+        self._conn = ClientSideConnection(
+            client,
+            writer,
+            reader,
+            use_unstable_protocol=self._enable_elicitation,
+        )
 
         if self._output_format == "json" and not self._silent:
             observer = (

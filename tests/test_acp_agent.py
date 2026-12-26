@@ -522,6 +522,7 @@ async def test_caching_client_capabilities(monkeypatch: pytest.MonkeyPatch) -> N
     assert call is not None
     capabilities = call.kwargs["client_capabilities"]
     assert capabilities.terminal is False
+    assert capabilities.elicitation is None
 
 
 def _permission_options() -> list[acp_schema.PermissionOption]:
@@ -7281,6 +7282,79 @@ async def test_start_elicitation_disabled_forwards_to_agent_client(
     )
     assert isinstance(response, acp_schema.DeclineElicitationResponse)
     assert response.action == "decline"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enable_elicitation", "expect_unstable"),
+    [(True, True), (False, False)],
+    ids=["enabled", "disabled"],
+)
+async def test_start_routes_elicitation_through_real_client_router(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enable_elicitation: bool,
+    expect_unstable: bool,
+) -> None:
+    from acp.client.router import build_client_router
+
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    captured: dict[str, Any] = {}
+
+    def capture_connection(
+        client: AgentClient, *_args: object, **kwargs: object
+    ) -> Any:
+        captured["client"] = client
+        captured["use_unstable_protocol"] = kwargs.get("use_unstable_protocol", False)
+        return conn
+
+    _install_start_harness(monkeypatch, conn)
+    monkeypatch.setattr("acpterm.acp_agent.ClientSideConnection", capture_connection)
+    monkeypatch.setattr(
+        "acpterm.elicitation.render_form",
+        lambda **_kwargs: {"api_key": "secret"},
+    )
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=False,
+        auto_approve=True,
+        enable_elicitation=enable_elicitation,
+    )
+
+    await agent.start(load_existing=False)
+
+    assert captured["use_unstable_protocol"] is expect_unstable
+
+    router = build_client_router(
+        captured["client"],
+        use_unstable_protocol=captured["use_unstable_protocol"],
+    )
+    payload = {
+        "sessionId": "fresh",
+        "mode": "form",
+        "message": "Enter API key",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {"api_key": {"type": "string"}},
+        },
+    }
+    if enable_elicitation:
+        result = await router("elicitation/create", payload, is_notification=False)
+        assert result == {"action": "accept", "content": {"api_key": "secret"}}
+        with pytest.raises(RequestError) as exc_info:
+            await router(
+                "mcp/message",
+                {"serverId": "s1", "requestId": "r1", "method": "tools/list"},
+                is_notification=False,
+            )
+        assert exc_info.value.code == -32601
+    else:
+        with pytest.warns(UserWarning, match="unstable protocol"):
+            with pytest.raises(RequestError) as exc_info:
+                await router("elicitation/create", payload, is_notification=False)
+        assert exc_info.value.code == -32601
 
 
 _MODE_URI = "https://agentclientprotocol.com/protocol/session-modes#plan"
