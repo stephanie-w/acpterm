@@ -6434,3 +6434,306 @@ def test_render_doctor_snapshot_sanitizes_agent_strings_in_text_and_quiet(
     assert "\u202e" not in text_out
     assert "[red]Title[/red]" in text_out
     assert "[bold]OAuth[/bold]" in text_out
+
+
+def _make_git_dir(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / ".git").mkdir()
+    return path
+
+
+def test_sessions_show_from_nested_git_subdir_displays_ancestor_cwd(
+    cli_env: Path, tmp_path: Path
+) -> None:
+    repo = _make_git_dir(tmp_path / "repo")
+    nested = repo / "src" / "pkg"
+    nested.mkdir(parents=True)
+    _save_session("fake-agent", repo, "work", "sid-root")
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(nested),
+            "--format",
+            "json",
+            "sessions",
+            "show",
+            "work",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["cwd"] == str(repo.resolve())
+    assert json.loads(result.stdout)["session_id"] == "sid-root"
+
+
+def test_sessions_close_from_nested_git_subdir_removes_ancestor_entry(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_git_dir(tmp_path / "repo")
+    nested = repo / "src" / "pkg"
+    nested.mkdir(parents=True)
+    _save_session("fake-agent", repo, "work", "sid-root")
+    created: list[_FakeAgent] = []
+
+    def factory(**_kwargs: object) -> _FakeAgent:
+        agent = _FakeAgent()
+        created.append(agent)
+        return agent
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+
+    result = _invoke(
+        ["-a", "fake-agent", "-C", str(nested), "sessions", "close", "work"]
+    )
+
+    assert result.exit_code == 0
+    assert created[0].close_session_calls == 1
+    assert session_store.get_entry("fake-agent", str(repo.resolve()), "work") is None
+    assert session_store.list_sessions(agent_name="fake-agent", cwd=str(nested)) == []
+
+
+def test_sessions_list_local_from_nested_git_subdir_includes_ancestor(
+    cli_env: Path, tmp_path: Path
+) -> None:
+    repo = _make_git_dir(tmp_path / "repo")
+    nested = repo / "src" / "pkg"
+    nested.mkdir(parents=True)
+    _save_session("fake-agent", repo, "root-session", "sid-root")
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(nested),
+            "--format",
+            "json",
+            "sessions",
+            "list",
+            "--local",
+        ]
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    sessions = payload["sessions"] if isinstance(payload, dict) else payload
+    assert [s["name"] for s in sessions] == ["root-session"]
+    assert sessions[0]["cwd"] == str(repo.resolve())
+
+
+def test_resume_and_completion_from_nested_git_subdir_resolve_ancestor(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_git_dir(tmp_path / "repo")
+    nested = repo / "src" / "pkg"
+    nested.mkdir(parents=True)
+    _save_session("fake-agent", repo, "work", "sid-root")
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(["-a", "fake-agent", "-C", str(nested), "-r", "prompt", "hi"])
+    names = complete_session(_context({"cwd": nested, "agent": "fake-agent"}), "wo")
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["session_name"] == "work"
+    assert names == ["work"]
+
+
+@pytest.mark.asyncio
+async def test_prompt_from_nested_git_subdir_updates_ancestor_without_duplicate(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_git_dir(tmp_path / "repo")
+    nested = repo / "src" / "pkg"
+    nested.mkdir(parents=True)
+    _save_session("fake-agent", repo, "work", "sid-old")
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _FakePromptAgent)
+    monkeypatch.setattr(_FakePromptAgent, "session_id_after_start", "sid-updated")
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        persist=True,
+        project_root=nested,
+        session_name="work",
+    )
+
+    data = json.loads((cli_env / "sessions.json").read_text(encoding="utf-8"))
+    repo_key = f"fake-agent:{repo.resolve()}:work"
+    assert list(data) == [repo_key]
+    assert data[repo_key]["session_id"] == "sid-updated"
+    assert data[repo_key]["cwd"] == str(repo.resolve())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("setter", "agent_double"),
+    [
+        (_set_model_on_agent, _FakeSetModelAgent),
+        (_set_mode_on_agent, _FakeSetModeAgent),
+    ],
+    ids=["set_model", "set_mode"],
+)
+async def test_set_on_agent_from_nested_git_subdir_updates_ancestor_scope(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setter: Any,
+    agent_double: type[Any],
+) -> None:
+    repo = _make_git_dir(tmp_path / "repo")
+    nested = repo / "src" / "pkg"
+    nested.mkdir(parents=True)
+    _save_session("fake-agent", repo, "work", "sid-old")
+    monkeypatch.setattr("acpterm.cli.ACPAgent", agent_double)
+
+    assert await setter("fake-agent", str(nested.resolve()), "work", "value") is True
+
+    data = json.loads((cli_env / "sessions.json").read_text(encoding="utf-8"))
+    repo_key = f"fake-agent:{repo.resolve()}:work"
+    assert list(data) == [repo_key]
+    assert data[repo_key]["session_id"] == "sid-fallback"
+
+
+def test_options_set_from_nested_git_subdir_updates_ancestor_scope(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_git_dir(tmp_path / "repo")
+    nested = repo / "src" / "pkg"
+    nested.mkdir(parents=True)
+    _save_session("fake-agent", repo, "work", "sid-old")
+    _install_set_config_option_agent(monkeypatch, next_session_id="sid-fallback")
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(nested),
+            "-s",
+            "work",
+            "options",
+            "set",
+            "thought_level",
+            "high",
+        ]
+    )
+
+    assert result.exit_code == 0
+    data = json.loads((cli_env / "sessions.json").read_text(encoding="utf-8"))
+    repo_key = f"fake-agent:{repo.resolve()}:work"
+    assert list(data) == [repo_key]
+    assert data[repo_key]["session_id"] == "sid-fallback"
+
+
+def test_models_and_modes_set_from_nested_git_subdir_resolve_ancestor(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_git_dir(tmp_path / "repo")
+    nested = repo / "src" / "pkg"
+    nested.mkdir(parents=True)
+    _save_session("fake-agent", repo, "work", "sid-old")
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _FakeSetModeAgent)
+
+    models_result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(nested),
+            "-s",
+            "work",
+            "models",
+            "set",
+            "gpt-test",
+        ]
+    )
+    modes_result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(nested),
+            "-s",
+            "work",
+            "modes",
+            "set",
+            "code",
+        ]
+    )
+
+    assert models_result.exit_code == 0
+    assert modes_result.exit_code == 0
+    data = json.loads((cli_env / "sessions.json").read_text(encoding="utf-8"))
+    repo_key = f"fake-agent:{repo.resolve()}:work"
+    assert list(data) == [repo_key]
+    assert data[repo_key]["session_id"] == "sid-fallback"
+
+
+def test_worktree_git_file_cli_isolated_from_parent_repo(
+    cli_env: Path, tmp_path: Path
+) -> None:
+    parent = _make_git_dir(tmp_path / "parent")
+    worktree = parent / "worktrees" / "feature"
+    worktree.mkdir(parents=True)
+    (worktree / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+    nested = worktree / "src"
+    nested.mkdir()
+    _save_session("fake-agent", parent, "parent-session", "sid-parent")
+
+    missing = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(nested),
+            "sessions",
+            "show",
+            "parent-session",
+        ]
+    )
+    _save_session("fake-agent", worktree, "worktree-session", "sid-worktree")
+    found = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(nested),
+            "--format",
+            "json",
+            "sessions",
+            "show",
+            "worktree-session",
+        ]
+    )
+
+    assert missing.exit_code == ExitCode.SESSION_NOT_FOUND
+    assert found.exit_code == 0
+    assert json.loads(found.stdout)["cwd"] == str(worktree.resolve())
+
+
+def test_non_git_subdir_cli_does_not_match_parent_session(
+    cli_env: Path, tmp_path: Path
+) -> None:
+    parent = tmp_path / "plain"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    _save_session("fake-agent", parent, "parent-session", "sid-parent")
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(child),
+            "sessions",
+            "show",
+            "parent-session",
+        ]
+    )
+
+    assert result.exit_code == ExitCode.SESSION_NOT_FOUND
