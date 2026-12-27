@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Coroutine, Iterable
 import contextlib
 from dataclasses import dataclass
+from datetime import datetime, timedelta, UTC
 from enum import IntEnum
 import json
 from pathlib import Path
@@ -1920,6 +1921,143 @@ def close_session(
     else:
         typer.echo(f"Session '{session_name}' not found for {agent_binary} in {cwd}")
         raise typer.Exit(code=ExitCode.SESSION_NOT_FOUND)
+
+
+def _render_pruned_sessions(
+    agent_binary: str,
+    cwd: str,
+    cutoff: datetime,
+    pruned: list[dict[str, Any]],
+    *,
+    dry_run: bool,
+    output_format: OutputFormat = "text",
+) -> None:
+    """Render pruned or previewed local session entries."""
+    if output_format == "json":
+        _emit_json(
+            {
+                "agent": agent_binary,
+                "cwd": cwd,
+                "dry_run": dry_run,
+                "cutoff": cutoff.isoformat(),
+                "count": len(pruned),
+                "pruned": [
+                    {
+                        "name": s.get("name"),
+                        "session_id": s.get("session_id"),
+                        "agent_name": s.get("agent_name"),
+                        "cwd": s.get("cwd"),
+                        "created_at": s.get("created_at"),
+                        "last_used_at": s.get("last_used_at"),
+                    }
+                    for s in pruned
+                ],
+            }
+        )
+        return
+    if output_format == "quiet":
+        _emit_lines(
+            f"{s.get('name') or ''}\t{s.get('session_id') or ''}" for s in pruned
+        )
+        return
+
+    if not pruned:
+        if dry_run:
+            _console.print("[dim]No sessions would be pruned.[/dim]")
+        else:
+            _console.print("[dim]No sessions pruned.[/dim]")
+        return
+
+    title = (
+        f"Sessions to Prune (dry run) — {agent_binary}"
+        if dry_run
+        else f"Pruned Sessions — {agent_binary}"
+    )
+    table = Table(title=title)
+    table.add_column("Name", style="bold")
+    table.add_column("Last Used")
+    table.add_column("Session ID")
+
+    for s in pruned:
+        raw_last = s.get("last_used_at") or s.get("created_at")
+        last_used = raw_last[:19] if isinstance(raw_last, str) and raw_last else "—"
+        raw_id = s.get("session_id")
+        session_id = raw_id if isinstance(raw_id, str) else ""
+        short_id = f"{session_id[:16]}..." if session_id else "—"
+        table.add_row(str(s.get("name") or "—"), last_used, short_id)
+
+    _console.print(table)
+    if dry_run:
+        _console.print(
+            f"Would prune {len(pruned)} session(s) (dry run; no changes made)."
+        )
+    else:
+        _console.print(f"Pruned {len(pruned)} session(s).")
+
+
+@sessions_app.command(name="prune")
+def prune_sessions(
+    ctx: typer.Context,
+    older_than: Annotated[
+        int | None,
+        typer.Option(
+            "--older-than",
+            help="Prune sessions last used more than this many days ago",
+        ),
+    ] = None,
+    before: Annotated[
+        str | None,
+        typer.Option(
+            "--before",
+            help="Prune sessions last used before this date or ISO-8601 timestamp",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview matching sessions without removing them",
+        ),
+    ] = False,
+) -> None:
+    """Prune stale local session entries by age or cutoff timestamp."""
+    effective_format = _effective_output_format(ctx)
+    quiet = effective_format != "text"
+
+    if older_than is not None and before is not None:
+        _emit_error("Cannot combine --older-than and --before.", quiet=quiet)
+        raise typer.Exit(code=ExitCode.USAGE_ERROR)
+    if older_than is not None:
+        if older_than < 0:
+            _emit_error("--older-than must be greater than or equal to 0.", quiet=quiet)
+            raise typer.Exit(code=ExitCode.USAGE_ERROR)
+        cutoff = datetime.now(UTC) - timedelta(days=older_than)
+    elif before is not None:
+        try:
+            cutoff = session_store.parse_timestamp(before)
+        except ValueError as exc:
+            _emit_error(f"Invalid --before value '{before}': {exc}", quiet=quiet)
+            raise typer.Exit(code=ExitCode.USAGE_ERROR) from None
+    else:
+        _emit_error("Specify either --older-than or --before.", quiet=quiet)
+        raise typer.Exit(code=ExitCode.USAGE_ERROR)
+
+    agent_binary = _require_agent(ctx)
+    cwd = str(ctx.obj["cwd"].absolute())
+    pruned = session_store.prune(
+        before=cutoff,
+        agent_name=agent_binary,
+        cwd=cwd,
+        dry_run=dry_run,
+    )
+    _render_pruned_sessions(
+        agent_binary,
+        cwd,
+        cutoff,
+        pruned,
+        dry_run=dry_run,
+        output_format=effective_format,
+    )
 
 
 # ── top-level commands ────────────────────────────────────────────────────────

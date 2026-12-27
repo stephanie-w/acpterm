@@ -136,3 +136,59 @@ def list_sessions(
     if cwd:
         result = [e for e in result if e.get("cwd") == cwd]
     return result
+
+
+def parse_timestamp(value: str) -> datetime:
+    """Parse a date or ISO-8601 timestamp and normalize it to UTC."""
+    text = value.strip()
+    if not text:
+        raise ValueError("timestamp must not be blank")
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def prune(
+    *,
+    before: datetime,
+    agent_name: str | None = None,
+    cwd: str | None = None,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Remove local session entries strictly older than ``before``.
+
+    Entries missing a parseable timestamp or not matching the optional
+    ``agent_name``/``cwd`` filters are preserved.
+    """
+    cutoff = (
+        before.replace(tzinfo=UTC) if before.tzinfo is None else before.astimezone(UTC)
+    )
+    data = _read()
+    if not data:
+        return []
+
+    matched: list[tuple[datetime, dict[str, Any], str]] = []
+    for key, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        if agent_name is not None and entry.get("agent_name") != agent_name:
+            continue
+        if cwd is not None and entry.get("cwd") != cwd:
+            continue
+        raw_ts = entry.get("last_used_at") or entry.get("created_at")
+        if not isinstance(raw_ts, str):
+            continue
+        try:
+            parsed_ts = parse_timestamp(raw_ts)
+        except ValueError:
+            continue
+        if parsed_ts < cutoff:
+            matched.append((parsed_ts, entry, key))
+
+    matched.sort(key=lambda item: (item[0], str(item[1].get("name", ""))))
+    if not dry_run and matched:
+        for _parsed_ts, _entry, key in matched:
+            data.pop(key, None)
+        _write(data)
+    return [entry for _parsed_ts, entry, _key in matched]

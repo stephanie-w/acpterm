@@ -767,6 +767,495 @@ def test_sessions_close_help_lists_delete(cli_env: Path) -> None:
     assert "delete the session on the agent" in plain_output
 
 
+def _session_entry(
+    agent: str,
+    cwd: Path,
+    name: str,
+    session_id: str,
+    *,
+    last_used_at: str | None = None,
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "agent_name": agent,
+        "cwd": str(cwd.resolve()),
+        "name": name,
+        "session_id": session_id,
+    }
+    if created_at is not None:
+        entry["created_at"] = created_at
+    if last_used_at is not None:
+        entry["last_used_at"] = last_used_at
+    return entry
+
+
+def _write_sessions(cli_env: Path, entries: list[dict[str, Any]]) -> Path:
+    path = cli_env / "sessions.json"
+    path.write_text(
+        json.dumps({f"{e['agent_name']}:{e['cwd']}:{e['name']}": e for e in entries}),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _utc_ago(*, days: int) -> str:
+    from datetime import datetime, timedelta, UTC
+
+    return (datetime.now(UTC) - timedelta(days=days)).isoformat()
+
+
+def test_sessions_prune_older_than_filters_and_removes(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    other = tmp_path / "other-repo"
+    target.mkdir()
+    other.mkdir()
+    _write_sessions(
+        cli_env,
+        [
+            _session_entry(
+                "fake-agent",
+                target,
+                "old",
+                "sid-old",
+                last_used_at=_utc_ago(days=40),
+            ),
+            _session_entry(
+                "fake-agent",
+                target,
+                "recent",
+                "sid-recent",
+                last_used_at=_utc_ago(days=1),
+            ),
+            _session_entry(
+                "fake-agent",
+                other,
+                "other-cwd",
+                "sid-other-cwd",
+                last_used_at=_utc_ago(days=40),
+            ),
+            _session_entry(
+                "other-agent",
+                target,
+                "other-agent",
+                "sid-other-agent",
+                last_used_at=_utc_ago(days=40),
+            ),
+        ],
+    )
+    monkeypatch.setattr(
+        "acpterm.cli.ACPAgent",
+        lambda **_kwargs: pytest.fail("prune must not spawn an agent"),
+    )
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "sessions",
+            "prune",
+            "--older-than",
+            "30",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert "Pruned Sessions — fake-agent" in result.output
+    assert "old" in result.output
+    assert "Pruned 1 session(s)." in result.output
+    remaining = json.loads((cli_env / "sessions.json").read_text(encoding="utf-8"))
+    assert f"fake-agent:{target.resolve()}:old" not in remaining
+    assert f"fake-agent:{target.resolve()}:recent" in remaining
+    assert f"fake-agent:{other.resolve()}:other-cwd" in remaining
+    assert f"other-agent:{target.resolve()}:other-agent" in remaining
+
+
+@pytest.mark.parametrize(
+    ("before", "timestamp", "expect_match"),
+    [
+        ("2026-01-01", "2025-12-31T23:59:59Z", True),
+        ("2026-01-01", "2026-01-01T00:00:00+00:00", False),
+        ("2026-01-01T12:00:00+02:00", "2026-01-01T09:30:00Z", True),
+        ("2026-01-01T12:00:00Z", "2026-01-01T14:00:00+02:00", False),
+    ],
+    ids=["naive-date", "boundary", "offset-cutoff", "zulu-cutoff"],
+)
+def test_sessions_prune_before_parses_timestamps(
+    cli_env: Path,
+    tmp_path: Path,
+    before: str,
+    timestamp: str,
+    expect_match: bool,
+) -> None:
+    _write_sessions(
+        cli_env,
+        [
+            _session_entry(
+                "fake-agent",
+                tmp_path,
+                "entry",
+                "sid-entry",
+                last_used_at=timestamp,
+            )
+        ],
+    )
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "sessions",
+            "prune",
+            "--before",
+            before,
+            "--dry-run",
+        ]
+    )
+
+    assert result.exit_code == 0
+    if expect_match:
+        assert "entry" in result.output
+        assert "Would prune 1 session(s) (dry run; no changes made)." in result.output
+    else:
+        assert "No sessions would be pruned." in result.output
+
+
+def test_sessions_prune_dry_run_does_not_mutate_store(
+    cli_env: Path, tmp_path: Path
+) -> None:
+    path = _write_sessions(
+        cli_env,
+        [
+            _session_entry(
+                "fake-agent",
+                tmp_path,
+                "old",
+                "sid-old",
+                last_used_at=_utc_ago(days=40),
+            ),
+            _session_entry(
+                "fake-agent",
+                tmp_path,
+                "recent",
+                "sid-recent",
+                last_used_at=_utc_ago(days=1),
+            ),
+        ],
+    )
+    original = path.read_text(encoding="utf-8")
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "sessions",
+            "prune",
+            "--older-than",
+            "30",
+            "--dry-run",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert "Sessions to Prune (dry run) — fake-agent" in result.output
+    assert "Would prune 1 session(s) (dry run; no changes made)." in result.output
+    assert path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize(
+    ("dry_run", "expected"),
+    [
+        (False, "No sessions pruned."),
+        (True, "No sessions would be pruned."),
+    ],
+    ids=["prune", "dry-run"],
+)
+def test_sessions_prune_text_reports_no_matches(
+    cli_env: Path,
+    tmp_path: Path,
+    dry_run: bool,
+    expected: str,
+) -> None:
+    _write_sessions(
+        cli_env,
+        [
+            _session_entry(
+                "fake-agent",
+                tmp_path,
+                "recent",
+                "sid-recent",
+                last_used_at=_utc_ago(days=1),
+            )
+        ],
+    )
+    args = [
+        "-a",
+        "fake-agent",
+        "-C",
+        str(tmp_path),
+        "sessions",
+        "prune",
+        "--older-than",
+        "30",
+    ]
+    if dry_run:
+        args.append("--dry-run")
+
+    result = _invoke(args)
+
+    assert result.exit_code == 0
+    assert expected in result.output
+
+
+def test_sessions_prune_quiet_prints_matching_name_and_id(
+    cli_env: Path, tmp_path: Path
+) -> None:
+    _write_sessions(
+        cli_env,
+        [
+            _session_entry(
+                "fake-agent",
+                tmp_path,
+                "old",
+                "sid-old",
+                last_used_at=_utc_ago(days=40),
+            )
+        ],
+    )
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "quiet",
+            "sessions",
+            "prune",
+            "--older-than",
+            "30",
+            "--dry-run",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == "old\tsid-old\n"
+
+
+def test_sessions_prune_quiet_prints_nothing_when_no_matches(
+    cli_env: Path, tmp_path: Path
+) -> None:
+    _write_sessions(
+        cli_env,
+        [
+            _session_entry(
+                "fake-agent",
+                tmp_path,
+                "recent",
+                "sid-recent",
+                last_used_at=_utc_ago(days=1),
+            )
+        ],
+    )
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "quiet",
+            "sessions",
+            "prune",
+            "--older-than",
+            "30",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == ""
+
+
+def test_sessions_prune_json_output_shape(cli_env: Path, tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, UTC
+
+    _write_sessions(
+        cli_env,
+        [
+            _session_entry(
+                "fake-agent",
+                tmp_path,
+                "old",
+                "sid-old",
+                created_at="2025-01-01T00:00:00+00:00",
+                last_used_at=_utc_ago(days=40),
+            )
+        ],
+    )
+    lower = datetime.now(UTC) - timedelta(days=30, seconds=5)
+    upper = datetime.now(UTC) - timedelta(days=30) + timedelta(seconds=5)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            "json",
+            "sessions",
+            "prune",
+            "--older-than",
+            "30",
+            "--dry-run",
+        ]
+    )
+
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    assert payload["agent"] == "fake-agent"
+    assert payload["cwd"] == str(tmp_path.resolve())
+    assert payload["dry_run"] is True
+    assert payload["count"] == 1
+    cutoff = datetime.fromisoformat(payload["cutoff"])
+    assert lower <= cutoff <= upper
+    assert payload["pruned"] == [
+        {
+            "name": "old",
+            "session_id": "sid-old",
+            "agent_name": "fake-agent",
+            "cwd": str(tmp_path.resolve()),
+            "created_at": "2025-01-01T00:00:00+00:00",
+            "last_used_at": payload["pruned"][0]["last_used_at"],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_fragment"),
+    [
+        ([], "--older-than"),
+        (["--before", "not-a-date"], "before"),
+        (["--before", "2026-02-30"], "before"),
+        (["--older-than", "-1"], "older-than"),
+        (["--older-than", "abc"], "Invalid value"),
+        (["--older-than", "1", "--before", "2026-01-01"], "Cannot combine"),
+    ],
+    ids=[
+        "missing",
+        "invalid-before",
+        "impossible-date",
+        "negative-days",
+        "non-integer",
+        "combined",
+    ],
+)
+def test_sessions_prune_invalid_input_exits_2_without_mutation(
+    cli_env: Path,
+    tmp_path: Path,
+    extra_args: list[str],
+    expected_fragment: str,
+) -> None:
+    path = _write_sessions(
+        cli_env,
+        [
+            _session_entry(
+                "fake-agent",
+                tmp_path,
+                "old",
+                "sid-old",
+                last_used_at="2020-01-01T00:00:00+00:00",
+            )
+        ],
+    )
+    original = path.read_text(encoding="utf-8")
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "sessions",
+            "prune",
+            *extra_args,
+        ]
+    )
+
+    assert result.exit_code == ExitCode.USAGE_ERROR
+    assert expected_fragment in result.output
+    assert path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("output_format", ["quiet", "json"])
+def test_sessions_prune_validation_errors_use_stderr_in_machine_formats(
+    cli_env: Path,
+    tmp_path: Path,
+    output_format: str,
+) -> None:
+    path = _write_sessions(
+        cli_env,
+        [
+            _session_entry(
+                "fake-agent",
+                tmp_path,
+                "old",
+                "sid-old",
+                last_used_at="2020-01-01T00:00:00+00:00",
+            )
+        ],
+    )
+    original = path.read_text(encoding="utf-8")
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(tmp_path),
+            "--format",
+            output_format,
+            "sessions",
+            "prune",
+            "--before",
+            "not-a-date",
+        ]
+    )
+
+    assert result.exit_code == ExitCode.USAGE_ERROR
+    assert result.stdout == ""
+    assert "error:" in result.stderr
+    assert "before" in result.stderr
+    assert path.read_text(encoding="utf-8") == original
+
+
+def test_sessions_prune_validates_before_requiring_agent(cli_env: Path) -> None:
+    result = _invoke(["sessions", "prune", "--before", "not-a-date"])
+
+    assert result.exit_code == ExitCode.USAGE_ERROR
+    assert "before" in result.output
+    assert "no agent specified" not in result.output
+
+
+def test_sessions_prune_help_lists_flags(cli_env: Path) -> None:
+    result = _invoke(["sessions", "prune", "--help"])
+
+    assert result.exit_code == 0
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--older-than" in plain_output
+    assert "--before" in plain_output
+    assert "--dry-run" in plain_output
+
+
 def test_resume_uses_cwd_for_latest_lookup(
     cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
