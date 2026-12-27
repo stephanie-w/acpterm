@@ -923,3 +923,41 @@ async def test_turn_end_hook_handles_oversized_prompt_without_e2big(
 
     assert marker.exists()
     assert prompts == [huge_prompt]
+
+
+@pytest.mark.asyncio
+async def test_evaluate_permission_hook_sanitizes_launch_error_and_hook_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hook launch errors and labels sanitize ANSI/control/bidi sequences."""
+    stream = _capture_console(monkeypatch)
+
+    async def boom(*_args: object, **_kwargs: object) -> object:
+        raise OSError("boom \x1b[31mred\x1b[0m\ninjected\u202espoof")
+
+    monkeypatch.setattr("asyncio.create_subprocess_shell", boom)
+
+    event = HookEvent(
+        event_type="permission",
+        session_id="s1",
+        agent_name="opencode",
+        cwd=tmp_path,
+        extra={"title": "shell", "kind": "execute"},
+    )
+    hooks = [
+        HookDefinition(
+            name="bad\x1b[31m\nlabel\u202e",
+            on="permission",
+            run="false",
+        )
+    ]
+
+    result = await evaluate_permission_hook(event, hooks, verbose=True)
+
+    assert result is not None
+    assert result.code == 1
+    rendered = stream.getvalue()
+    assert "\x1b" not in rendered
+    assert "\u202e" not in rendered
+    assert r"\x1b[31m\x0alabel\u202e" in rendered
+    assert "OSError: boom red injectedspoof" in rendered

@@ -473,6 +473,35 @@ def test_env_allow_empty_keeps_only_present_essentials() -> None:
     assert "SECRET" not in env
 
 
+def test_env_allow_preserves_tz_language_and_lc_xdg_prefixes() -> None:
+    config = Config(agents={"a": {"argv": ["a"], "env_allow": []}})
+    base = {
+        "PATH": "/bin",
+        "TZ": "UTC",
+        "LANGUAGE": "en_US:en",
+        "LC_MESSAGES": "C",
+        "LC_TIME": "en_GB.UTF-8",
+        "XDG_SESSION_TYPE": "wayland",
+        "XDG": "not-a-prefix",
+        "LC": "not-a-prefix",
+        "SECRET": "x",
+    }
+
+    env = config.get_agent_env("a", base_env=base)
+
+    assert env == {
+        "PATH": "/bin",
+        "TZ": "UTC",
+        "LANGUAGE": "en_US:en",
+        "LC_MESSAGES": "C",
+        "LC_TIME": "en_GB.UTF-8",
+        "XDG_SESSION_TYPE": "wayland",
+    }
+    assert "XDG" not in env
+    assert "LC" not in env
+    assert "SECRET" not in env
+
+
 def test_env_allow_lists_names_and_does_not_fabricate_missing() -> None:
     config = Config(
         agents={

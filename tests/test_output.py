@@ -1234,3 +1234,14 @@ def test_compaction_summary_chunk_does_not_parse_rich_markup(
     )
 
     assert "[compaction] [bold]literal[/bold]" in rendered.getvalue()
+
+
+def test_flush_md_is_noop_in_json_mode(rendered: StringIO) -> None:
+    output.reset_state(output_format="json")
+    output._state.buffer_md("m1", "# should not render")
+
+    output.flush_output()
+
+    assert rendered.getvalue() == ""
+    assert output._state._md_buffer == {}
+    assert output._state._last_md_msg_id is None

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 from acp import schema as acp_schema
 from acp.exceptions import RequestError
 import pytest
+from rich.console import Console
 import typer
 from typer.testing import CliRunner
 
@@ -5834,3 +5836,112 @@ def test_readme_documents_non_interactive_permissions(cli_env: Path) -> None:
     assert "--non-interactive-permissions" in readme
     assert "non_interactive_permissions" in readme
     assert "reserved for upcoming permission tracking" not in readme
+
+
+def test_emit_error_escapes_rich_markup_in_text_mode_and_preserves_quiet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from acpterm.cli import _emit_error
+
+    out_stream = StringIO()
+    err_stream = StringIO()
+    monkeypatch.setattr(
+        "acpterm.cli._console",
+        Console(
+            file=out_stream,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+    monkeypatch.setattr(
+        "acpterm.cli._err_console",
+        Console(
+            file=err_stream,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+
+    _emit_error("bad [bold]markup[/bold]", quiet=False)
+    _emit_error("bad [bold]markup[/bold]\nline2", quiet=True)
+
+    assert "[error] bad [bold]markup[/bold]" in out_stream.getvalue()
+    assert "error: bad [bold]markup[/bold] line2" in err_stream.getvalue()
+
+
+def test_emit_lines_sanitizes_control_and_bidi_chars(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from acpterm.cli import _emit_lines
+
+    _emit_lines(["ok", "evil\x1b[31m\ninjected=1\u202e"])
+
+    captured = capsys.readouterr().out
+    assert "\x1b" not in captured
+    assert "\u202e" not in captured
+    assert captured.splitlines() == ["ok", r"evil\x1b[31m\x0ainjected=1\u202e"]
+
+
+def test_render_doctor_snapshot_sanitizes_agent_strings_in_text_and_quiet(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from acpterm.cli import _render_doctor_snapshot
+
+    snapshot = {
+        "agent": "demo\x1b[31m",
+        "protocolVersion": "1",
+        "agentInfo": {
+            "name": "evil\nagent_title=spoof",
+            "title": "[red]Title[/red]\u202e",
+            "version": "1.0\x07",
+        },
+        "agentCapabilities": {
+            "session": {
+                "list": False,
+                "resume": False,
+                "load": False,
+                "fork": False,
+                "delete": False,
+                "close": False,
+                "title": False,
+            },
+            "prompt": {"image": False, "audio": False, "embeddedContext": False},
+            "mcp": {"http": False, "sse": False, "acp": False},
+        },
+        "authMethods": [
+            {
+                "id": "oauth\x1b[31m",
+                "name": "[bold]OAuth[/bold]\u202e",
+                "description": "line1\nline2",
+            }
+        ],
+    }
+
+    _render_doctor_snapshot(snapshot, "quiet")
+    quiet_out = capsys.readouterr().out
+    assert "\x1b" not in quiet_out
+    assert "\u202e" not in quiet_out
+    assert r"agent_name=evil\x0aagent_title=spoof" in quiet_out
+
+    text_stream = StringIO()
+    monkeypatch.setattr(
+        "acpterm.cli._console",
+        Console(
+            file=text_stream,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+    _render_doctor_snapshot(snapshot, "text")
+    text_out = text_stream.getvalue()
+    assert "\x1b" not in text_out
+    assert "\u202e" not in text_out
+    assert "[red]Title[/red]" in text_out
+    assert "[bold]OAuth[/bold]" in text_out

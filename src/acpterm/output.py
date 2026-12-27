@@ -137,6 +137,10 @@ class _State:
     def flush_md(self) -> None:
         if not self._md_buffer:
             return
+        if self.output_format == "json":
+            self._md_buffer.clear()
+            self._last_md_msg_id = None
+            return
         if self.output_format == "quiet":
             text = "".join("".join(parts) for parts in self._md_buffer.values())
             self._md_buffer.clear()

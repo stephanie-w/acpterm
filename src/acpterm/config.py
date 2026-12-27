@@ -30,6 +30,8 @@ ESSENTIAL_ENV_VARS: frozenset[str] = frozenset(
         "TEMP",
         "TMP",
         "LANG",
+        "LANGUAGE",
+        "TZ",
         "LC_ALL",
         "LC_CTYPE",
         "XDG_CONFIG_HOME",
@@ -43,6 +45,13 @@ ESSENTIAL_ENV_VARS: frozenset[str] = frozenset(
         "PATHEXT",
     }
 )
+
+ESSENTIAL_ENV_PREFIXES: tuple[str, ...] = ("LC_", "XDG_")
+
+
+def _is_essential_env_var(name: str) -> bool:
+    """Return True when ``name`` is a baseline OS/locale/XDG env var."""
+    return name in ESSENTIAL_ENV_VARS or name.startswith(ESSENTIAL_ENV_PREFIXES)
 
 
 def _validate_env_name(name: str) -> None:
@@ -181,7 +190,7 @@ class Config(BaseModel):
             result = {
                 key: value
                 for key, value in env_source.items()
-                if key in ESSENTIAL_ENV_VARS or key in allow_set
+                if _is_essential_env_var(key) or key in allow_set
             }
         for name in entry.env_block:
             result.pop(name, None)

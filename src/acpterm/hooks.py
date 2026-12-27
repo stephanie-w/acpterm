@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 from typing import Any
+import unicodedata
 
 from pydantic import BaseModel, Field
 from rich.console import Console
@@ -73,6 +74,23 @@ class PermissionHookResult:
     reason: str | None = None
 
 
+def _sanitize_terminal_label(text: str) -> str:
+    """Escape terminal control and Unicode format characters in hook labels."""
+    sanitized: list[str] = []
+    for char in text:
+        code = ord(char)
+        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            sanitized.append(f"\\x{code:02x}")
+        elif unicodedata.category(char) in {"Cf", "Zl", "Zp"}:
+            if code <= 0xFFFF:
+                sanitized.append(f"\\u{code:04x}")
+            else:
+                sanitized.append(f"\\U{code:08x}")
+        else:
+            sanitized.append(char)
+    return "".join(sanitized)
+
+
 def _sanitize_hook_reason(raw: bytes | str, *, max_chars: int = 500) -> str | None:
     """Turn hook stderr into a bounded single-line denial reason.
 
@@ -86,7 +104,12 @@ def _sanitize_hook_reason(raw: bytes | str, *, max_chars: int = 500) -> str | No
     text = "".join(
         char
         for char in text
-        if not (ord(char) < 0x20 or ord(char) == 0x7F or 0x80 <= ord(char) <= 0x9F)
+        if not (
+            ord(char) < 0x20
+            or ord(char) == 0x7F
+            or 0x80 <= ord(char) <= 0x9F
+            or unicodedata.category(char) in {"Cf", "Zl", "Zp"}
+        )
     )
     text = re.sub(r"\s+", " ", text).strip()
     if not text:
@@ -396,7 +419,7 @@ async def evaluate_permission_hook(
 
     for hook in matching_hooks:
         hook_label = hook.name or hook.run or "permission_hook"
-        safe_label = escape(hook_label)
+        safe_label = escape(_sanitize_terminal_label(hook_label))
 
         if hook.condition and not _eval_condition(hook.condition, context):
             if verbose:
@@ -473,7 +496,8 @@ async def evaluate_permission_hook(
                 reason = _sanitize_hook_reason(error_summary)
                 _console.print(
                     f"[red][hook:error][/red] Permission hook '{safe_label}' "
-                    f"failed: {escape(error_summary)}; denying (fail-closed)"
+                    f"failed: {escape(reason or type(e).__name__)}; "
+                    "denying (fail-closed)"
                 )
                 return PermissionHookResult(
                     code=1, hook_label=hook_label, reason=reason

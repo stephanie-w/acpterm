@@ -15,6 +15,7 @@ import warnings
 from acp import schema as acp_schema
 from acp.exceptions import RequestError
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 import typer
 
@@ -79,13 +80,7 @@ sessions_app = typer.Typer(help="Session management")
 app.add_typer(sessions_app, name="sessions")
 
 
-def _run_async(coro: Coroutine[object, object, object]) -> None:
-    asyncio.run(coro)
-
-
-def _run_async_result(
-    coro: Coroutine[object, object, acp_schema.ListSessionsResponse | None],
-) -> acp_schema.ListSessionsResponse | None:
+def _run_async[T](coro: Coroutine[Any, Any, T]) -> T:
     return asyncio.run(coro)
 
 
@@ -95,7 +90,7 @@ def _emit_error(error: object, *, quiet: bool = False) -> None:
         message = " ".join(str(error).splitlines())
         _err_console.print(f"error: {message}", markup=False)
     else:
-        _console.print(f"[red]\\[error][/red] {error}")
+        _console.print(f"[red]\\[error][/red] {escape(str(error))}")
 
 
 def _emit_json(payload: object) -> None:
@@ -104,9 +99,16 @@ def _emit_json(payload: object) -> None:
 
 
 def _emit_lines(lines: Iterable[str]) -> None:
-    """Write plain lines to stdout without Rich markup or ANSI escapes."""
+    """Write plain lines to stdout without Rich markup or ANSI escapes.
+
+    Preserves literal tab delimiters used by TSV quiet output while escaping
+    control, newline, and Unicode format characters within each field.
+    """
     for line in lines:
-        sys.stdout.write(f"{line}\n")
+        safe_line = "\t".join(
+            _sanitize_terminal_text(part) for part in line.split("\t")
+        )
+        sys.stdout.write(f"{safe_line}\n")
 
 
 def _parse_config_overrides(
@@ -1734,7 +1736,7 @@ def list_sessions(
         resolved_filter_cwd = str(expanded.resolve(strict=False))
 
     try:
-        response = _run_async_result(
+        response = _run_async(
             _list_sessions_on_agent(
                 agent_binary,
                 effective_cwd,
@@ -1743,10 +1745,7 @@ def list_sessions(
             )
         )
     except (RequestError, RuntimeError, OSError) as exc:
-        if effective_format == "text":
-            _console.print(f"[red]\\[error][/red] {exc}")
-        else:
-            _emit_error(exc, quiet=True)
+        _emit_error(exc, quiet=effective_format != "text")
         raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from exc
 
     if response is not None:
@@ -2024,11 +2023,6 @@ def _build_doctor_snapshot(
     }
 
 
-def _format_capability_statuses(values: dict[str, bool], order: tuple[str, ...]) -> str:
-    """Render every capability status as ``name=true|false`` pairs."""
-    return ", ".join(f"{name}={'true' if values[name] else 'false'}" for name in order)
-
-
 def _enabled_capability_names(values: dict[str, bool], order: tuple[str, ...]) -> str:
     """Render enabled capability names in a fixed order, or ``none``."""
     enabled = [name for name in order if values[name]]
@@ -2053,11 +2047,11 @@ def _render_doctor_snapshot(
     if output_format == "quiet":
         _emit_lines(
             [
-                f"agent={agent}",
-                f"protocol_version={protocol_version}",
-                f"agent_name={agent_info.get('name') or ''}",
-                f"agent_title={agent_info.get('title') or ''}",
-                f"agent_version={agent_info.get('version') or ''}",
+                f"agent={_sanitize_terminal_text(agent)}",
+                f"protocol_version={_sanitize_terminal_text(protocol_version)}",
+                f"agent_name={_sanitize_terminal_text(str(agent_info.get('name') or ''))}",
+                f"agent_title={_sanitize_terminal_text(str(agent_info.get('title') or ''))}",
+                f"agent_version={_sanitize_terminal_text(str(agent_info.get('version') or ''))}",
                 "session_capabilities="
                 + _enabled_capability_names(caps["session"], _SESSION_CAPABILITY_ORDER),
                 "prompt_capabilities="
@@ -2066,7 +2060,10 @@ def _render_doctor_snapshot(
                 + _enabled_capability_names(caps["mcp"], _MCP_CAPABILITY_ORDER),
                 "auth_methods="
                 + (
-                    ",".join(method["id"] for method in auth_methods)
+                    ",".join(
+                        _sanitize_terminal_text(str(method["id"]))
+                        for method in auth_methods
+                    )
                     if auth_methods
                     else "none"
                 ),
@@ -2074,14 +2071,26 @@ def _render_doctor_snapshot(
         )
         return
 
-    table = Table(title=f"Agent Doctor — {agent}")
+    def _safe_cell(value: str) -> str:
+        return escape(_sanitize_terminal_text(value))
+
+    table = Table(title=f"Agent Doctor — {_safe_cell(agent)}")
     table.add_column("Field", style="bold", no_wrap=True)
     table.add_column("Value")
-    table.add_row("agent", agent)
-    table.add_row("protocolVersion", protocol_version)
-    table.add_row("agentInfo.name", agent_info.get("name") or "—")
-    table.add_row("agentInfo.title", agent_info.get("title") or "—")
-    table.add_row("agentInfo.version", agent_info.get("version") or "—")
+    table.add_row("agent", _safe_cell(agent))
+    table.add_row("protocolVersion", _safe_cell(protocol_version))
+    table.add_row(
+        "agentInfo.name",
+        _safe_cell(str(agent_info["name"])) if agent_info.get("name") else "—",
+    )
+    table.add_row(
+        "agentInfo.title",
+        _safe_cell(str(agent_info["title"])) if agent_info.get("title") else "—",
+    )
+    table.add_row(
+        "agentInfo.version",
+        _safe_cell(str(agent_info["version"])) if agent_info.get("version") else "—",
+    )
     for section, order in (
         ("session", _SESSION_CAPABILITY_ORDER),
         ("prompt", _PROMPT_CAPABILITY_ORDER),
@@ -2094,11 +2103,15 @@ def _render_doctor_snapshot(
             )
     if auth_methods:
         for method in auth_methods:
-            table.add_row(f"authMethods.{method['id']}", method["name"])
+            method_id = _safe_cell(str(method["id"]))
+            table.add_row(
+                f"authMethods.{method_id}",
+                _safe_cell(str(method["name"])),
+            )
             if method["description"]:
                 table.add_row(
-                    f"authMethods.{method['id']}.description",
-                    method["description"],
+                    f"authMethods.{method_id}.description",
+                    _safe_cell(str(method["description"])),
                 )
     else:
         table.add_row("authMethods", "none")

@@ -13,6 +13,7 @@ from pathlib import Path
 import stat
 import sys
 from typing import Any
+import unicodedata
 
 import acp
 from acp import schema as acp_schema
@@ -238,6 +239,7 @@ _REJECT_OPTION_KINDS: frozenset[str] = frozenset({"reject_once", "reject_always"
 # Bound the tool-call metadata retained per session so a misbehaving agent that
 # never reports terminal statuses cannot grow client memory without limit.
 _MAX_CACHED_TOOL_CALLS = 256
+_MAX_PROMPT_FIELD_CHARS = 500
 _TERMINAL_TOOL_CALL_STATUSES: frozenset[str] = frozenset({"completed", "failed"})
 
 
@@ -519,7 +521,7 @@ class _SuppressingJsonStreamObserver:
     """Emit NDJSON with read-like payloads redacted without mutating live traffic."""
 
     def __init__(self) -> None:
-        self._pending_read_request_ids: set[int | str] = set()
+        self._pending_read_request_ids: dict[int | str, None] = {}
         self._tool_calls: dict[str, tuple[str | None, str | None]] = {}
 
     def __call__(self, event: StreamEvent) -> None:
@@ -536,7 +538,12 @@ class _SuppressingJsonStreamObserver:
         if method == "fs/read_text_file":
             request_id = message.get("id")
             if isinstance(request_id, int | str) and not isinstance(request_id, bool):
-                self._pending_read_request_ids.add(request_id)
+                self._pending_read_request_ids.pop(request_id, None)
+                self._pending_read_request_ids[request_id] = None
+                while len(self._pending_read_request_ids) > _MAX_CACHED_TOOL_CALLS:
+                    del self._pending_read_request_ids[
+                        next(iter(self._pending_read_request_ids))
+                    ]
             return message
         if method == "session/update":
             redacted = self._redact_session_update(message)
@@ -570,7 +577,16 @@ class _SuppressingJsonStreamObserver:
             effective_kind = kind
             effective_title = title
         if isinstance(tool_call_id, str):
-            self._tool_calls[tool_call_id] = (effective_kind, effective_title)
+            status = update.get("status")
+            if isinstance(status, str) and (
+                status in _TERMINAL_TOOL_CALL_STATUSES or status == "cancelled"
+            ):
+                self._tool_calls.pop(tool_call_id, None)
+            else:
+                self._tool_calls.pop(tool_call_id, None)
+                self._tool_calls[tool_call_id] = (effective_kind, effective_title)
+                while len(self._tool_calls) > _MAX_CACHED_TOOL_CALLS:
+                    del self._tool_calls[next(iter(self._tool_calls))]
         if not is_read_like_tool(effective_kind, effective_title):
             return None
         copied_update = dict(update)
@@ -595,7 +611,7 @@ class _SuppressingJsonStreamObserver:
             return message
         if response_id not in self._pending_read_request_ids:
             return message
-        self._pending_read_request_ids.discard(response_id)
+        self._pending_read_request_ids.pop(response_id, None)
         result = message.get("result")
         if not isinstance(result, dict):
             return message
@@ -713,19 +729,35 @@ class _CachedToolCall:
 
 
 def _sanitize_terminal_text(text: str) -> str:
-    """Escape terminal control characters so untrusted text cannot drive the TTY.
+    """Escape terminal control and format characters so untrusted text cannot spoof the TTY.
 
     C0 controls (including ESC and newlines), DEL, and C1 controls are rendered
-    as visible lowercase ``\\xNN`` sequences. Printable Unicode is unchanged.
+    as visible lowercase ``\\xNN`` sequences. Unicode format characters (``Cf``,
+    such as bidi overrides/isolates) and line/paragraph separators (``Zl``/``Zp``)
+    are rendered as ``\\uXXXX`` (or ``\\UXXXXXXXX``) escapes. Printable Unicode is
+    unchanged.
     """
     sanitized: list[str] = []
     for char in text:
         code = ord(char)
         if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
             sanitized.append(f"\\x{code:02x}")
+        elif unicodedata.category(char) in {"Cf", "Zl", "Zp"}:
+            if code <= 0xFFFF:
+                sanitized.append(f"\\u{code:04x}")
+            else:
+                sanitized.append(f"\\U{code:08x}")
         else:
             sanitized.append(char)
     return "".join(sanitized)
+
+
+def _format_prompt_field(text: str, *, max_chars: int = _MAX_PROMPT_FIELD_CHARS) -> str:
+    """Sanitize, bound, and Rich-escape an untrusted interactive prompt field."""
+    sanitized = _sanitize_terminal_text(text)
+    if len(sanitized) > max_chars:
+        sanitized = f"{sanitized[:max_chars]}... (truncated, {len(text)} chars total)"
+    return escape(sanitized)
 
 
 def _validate_fs_target(file_path: Path, raw_path: str, *, write: bool) -> None:
@@ -871,17 +903,6 @@ class AgentClient:
         self._permission_denied = 0
         self._permission_prompt_error = None
         self._permission_abort_event.clear()
-
-    def _print_warning(self, message: str) -> None:
-        if self._silent:
-            return
-        if self._output_format == "json":
-            if self._json_strict:
-                return
-            console = _err_console
-        else:
-            console = _err_console if self._output_format == "quiet" else _console
-        console.print(f"[yellow]Warning: {message}[/yellow]")
 
     def _emit_non_interactive_denial_notice(self, title: str, kind_str: str) -> None:
         """Emit a stderr notice explaining why prompting was skipped."""
@@ -1161,14 +1182,14 @@ class AgentClient:
             f"{name_suffix} [dim]({safe_kind})[/dim]"
         ]
         if command:
-            safe_command = escape(_sanitize_terminal_text(command))
+            safe_command = _format_prompt_field(command)
             lines.append(f"  [bold]Command:[/bold] {safe_command}")
         if target_path:
-            safe_path = escape(_sanitize_terminal_text(target_path))
+            safe_path = _format_prompt_field(target_path)
             lines.append(f"  [bold]Path:[/bold]    {safe_path}")
         if hook_result is not None and hook_result.code == 2 and hook_result.reason:
             safe_hook_label = escape(_sanitize_terminal_text(hook_result.hook_label))
-            safe_reason = escape(hook_result.reason)
+            safe_reason = escape(_sanitize_terminal_text(hook_result.reason))
             lines.append(f"  [dim]Hook ({safe_hook_label}):[/dim] {safe_reason}")
         _console.print("\n".join(lines))
 
@@ -1391,10 +1412,12 @@ class AgentClient:
                         force_cancel=True,
                     )
                     if self._permission_prompt_error is None:
+                        safe_title = _sanitize_terminal_text(title)
+                        safe_kind = _sanitize_terminal_text(kind_str)
                         self._permission_prompt_error = (
                             PermissionPromptUnavailableError(
                                 "PERMISSION_PROMPT_UNAVAILABLE: interactive permission "
-                                f"prompt required for '{title}' ({kind_str}) but "
+                                f"prompt required for '{safe_title}' ({safe_kind}) but "
                                 "stdin/stderr is not a TTY"
                             )
                         )
@@ -1811,7 +1834,8 @@ class ACPAgent:
             console = _err_console
         else:
             console = _err_console if self._output_format == "quiet" else _console
-        console.print(f"[yellow]Warning: {message}[/yellow]")
+        safe_message = escape(_sanitize_terminal_text(message))
+        console.print(f"[yellow]Warning: {safe_message}[/yellow]")
 
     @property
     def initialize_response(self) -> acp_schema.InitializeResponse | None:

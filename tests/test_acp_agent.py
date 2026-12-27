@@ -4250,6 +4250,30 @@ async def test_start_empty_model_override_is_treated_as_unset(
     assert transport.exit_count == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_override", ["", None])
+async def test_start_empty_mode_override_is_treated_as_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_override: str | None
+) -> None:
+    agent, conn, transport, _stream = _prepare_auto_apply_start(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        "acpterm.agent_cache.get_modes",
+        lambda *_args, **_kwargs: {
+            "available_modes": [
+                {"id": "code", "name": "Code"},
+                {"id": "plan", "name": "Plan"},
+            ]
+        },
+    )
+
+    await agent.start(load_existing=False, mode_override=empty_override)
+
+    conn.set_session_mode.assert_not_awaited()
+    assert agent.session_id == "fresh"
+    conn.close.assert_not_awaited()
+    assert transport.exit_count == 0
+
+
 def test_import_does_not_modify_warning_filters() -> None:
     code = (
         "import warnings\n"
@@ -8397,9 +8421,11 @@ async def test_read_only_leading_word_classification_in_request_permission(
         ("\x00\x1f", r"\x00\x1f"),
         ("\x7f", r"\x7f"),
         ("\x80\x9b\x9f", r"\x80\x9b\x9f"),
+        ("\u202e\u2066\u200b", r"\u202e\u2066\u200b"),
+        ("\u2028\u2029", r"\u2028\u2029"),
         ("plain [bold] café", "plain [bold] café"),
     ],
-    ids=["c0", "del", "c1", "printable"],
+    ids=["c0", "del", "c1", "unicode-cf", "unicode-zl-zp", "printable"],
 )
 def test_sanitize_terminal_text_escapes_control_chars(raw: str, expected: str) -> None:
     assert _sanitize_terminal_text(raw) == expected
@@ -8946,3 +8972,187 @@ async def test_initialize_response_probe_creates_no_session_or_state(
     get_saved.assert_not_called()
     cache_store.assert_not_called()
     store_save.assert_not_called()
+
+
+def test_acp_agent_print_warning_escapes_rich_markup_and_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream = StringIO()
+    monkeypatch.setattr(
+        "acpterm.acp_agent._console",
+        Console(
+            file=stream,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+    agent = ACPAgent(project_root=tmp_path, silent=False)
+
+    agent._print_warning("Model '[red]evil[/red]\x1b[31m\u202e' not found")
+
+    rendered = stream.getvalue()
+    assert "\x1b" not in rendered
+    assert "\u202e" not in rendered
+    assert "[red]evil[/red]" in rendered
+    assert r"\x1b[31m\u202e" in rendered
+
+
+@pytest.mark.asyncio
+async def test_permission_prompt_unavailable_error_sanitizes_title_and_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("acpterm.acp_agent._can_prompt_interactively", lambda: False)
+    client = AgentClient(
+        silent=False,
+        project_root=tmp_path,
+        non_interactive_permissions="fail",
+    )
+
+    await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("exec\x1b[31m", title="run\n\u202ecmd"),
+        options=[_make_option("allow")],
+    )
+
+    err = client.permission_prompt_error
+    assert err is not None
+    message = str(err)
+    assert "\x1b" not in message
+    assert "\u202e" not in message
+    assert r"run\x0a\u202ecmd" in message
+    assert r"exec\x1b[31m" in message
+
+
+def test_interactive_permission_prompt_bounds_long_fields_and_sanitizes_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream = StringIO()
+    monkeypatch.setattr(
+        "acpterm.acp_agent._console",
+        Console(
+            file=stream,
+            width=2000,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+    client = AgentClient(silent=False, project_root=tmp_path)
+    long_command = "a" * 600
+    long_path = "/" + "b" * 600
+
+    client._print_interactive_permission_prompt(
+        title="shell",
+        name="bash",
+        kind_str="execute",
+        command=long_command,
+        target_path=long_path,
+        hook_result=PermissionHookResult(
+            code=2,
+            hook_label="policy",
+            reason="needs review\x1b[31m\n[red]tag[/red]\u202e",
+        ),
+    )
+
+    rendered = stream.getvalue()
+    assert "... (truncated, 600 chars total)" in rendered
+    assert "... (truncated, 601 chars total)" in rendered
+    assert "\x1b" not in rendered
+    assert "\u202e" not in rendered
+    assert "[red]tag[/red]" in rendered
+    assert r"\x1b[31m\x0a[red]tag[/red]\u202e" in rendered
+
+
+def test_suppressing_json_stream_observer_evicts_terminal_and_caps_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from acp.connection import StreamDirection, StreamEvent
+
+    from acpterm.acp_agent import (
+        _MAX_CACHED_TOOL_CALLS,
+        _SuppressingJsonStreamObserver,
+    )
+
+    emitted: list[dict[str, Any]] = []
+    monkeypatch.setattr("acpterm.acp_agent.emit_json_message", emitted.append)
+    observer = _SuppressingJsonStreamObserver()
+
+    # Start a read tool call, then complete it — final update must still be
+    # redacted, and the entry must be evicted afterward.
+    observer(
+        StreamEvent(
+            direction=StreamDirection.INCOMING,
+            message={
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-1",
+                        "kind": "read",
+                        "title": "Read file",
+                        "status": "in_progress",
+                    }
+                },
+            },
+        )
+    )
+    assert "tc-1" in observer._tool_calls
+
+    observer(
+        StreamEvent(
+            direction=StreamDirection.INCOMING,
+            message={
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-1",
+                        "status": "completed",
+                        "rawOutput": "secret contents",
+                    }
+                },
+            },
+        )
+    )
+    assert "tc-1" not in observer._tool_calls
+    assert "secret contents" not in str(emitted[-1])
+
+    # Cap both _tool_calls and _pending_read_request_ids at _MAX_CACHED_TOOL_CALLS.
+    for idx in range(_MAX_CACHED_TOOL_CALLS + 20):
+        observer(
+            StreamEvent(
+                direction=StreamDirection.INCOMING,
+                message={
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": f"open-{idx}",
+                            "kind": "read",
+                            "status": "in_progress",
+                        }
+                    },
+                },
+            )
+        )
+        observer(
+            StreamEvent(
+                direction=StreamDirection.INCOMING,
+                message={
+                    "jsonrpc": "2.0",
+                    "id": idx,
+                    "method": "fs/read_text_file",
+                    "params": {"path": "x"},
+                },
+            )
+        )
+
+    assert len(observer._tool_calls) == _MAX_CACHED_TOOL_CALLS
+    assert "open-0" not in observer._tool_calls
+    assert len(observer._pending_read_request_ids) == _MAX_CACHED_TOOL_CALLS
+    assert 0 not in observer._pending_read_request_ids
