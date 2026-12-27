@@ -49,6 +49,31 @@ exit 1
 Unexpected exit codes and launch failures also surface a fail-closed denial
 reason in the same places.
 
+### Fallback Context (`exit 2`)
+
+When a policy script exits with code `2`, any message it writes to `stderr` is
+sanitized the same way and shown as context above the interactive confirmation
+prompt alongside the framed tool name, kind, command, and target path:
+
+```bash
+#!/usr/bin/env bash
+echo "command not in safe read-only allowlist" >&2
+exit 2
+```
+
+```text
+── [perm] ── Run shell [bash] (execute)
+  Command: cat pyproject.toml
+  Hook (./fallback_hook.sh): command not in safe read-only allowlist
+  Allow? [y/n] (n):
+```
+
+Fallback `stderr` is only explanatory: it does not turn the fallback into a
+denial. Hook evaluation and fallback trace lines (`Evaluating permission hook
+...`, `Fallback requested by hook ...`) are hidden by default and can be
+enabled with `--verbose`; denial reasons (`exit 1`), unexpected exit warnings,
+and launch errors remain visible without it.
+
 ---
 
 ## 🚀 Setting Up `scripts/command_whitelist.py`
