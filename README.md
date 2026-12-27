@@ -673,6 +673,14 @@ For copy-pasteable everyday one-liners and advanced prompting patterns (`--fork`
 Sessions are persisted in `~/.acpterm/sessions.json`, keyed by agent name, working
 directory, and session name. This lets you resume sessions across CLI invocations.
 
+Local session lookup, save, resume (`-r`/`--resume`), `sessions show`,
+`sessions close`, `models set`, `modes set`, `options set`, and shell completion
+walk up from `--cwd` (or the current directory) to the nearest git root,
+stopping at the enclosing directory of a `.git` directory or file (so git
+worktrees and submodules form their own boundary). Saving from a nested
+subdirectory updates the matched repository session in place instead of creating
+duplicate entries. Outside a git repository, only the exact `cwd` is checked.
+
 Use `acpterm sessions close <name> --delete` to also request server-side session
 deletion (`session/delete`) when the agent advertises `session_capabilities.delete`.
 Without `--delete`, closing only notifies the agent and removes local metadata, so

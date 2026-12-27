@@ -9156,3 +9156,62 @@ def test_suppressing_json_stream_observer_evicts_terminal_and_caps_state(
     assert "open-0" not in observer._tool_calls
     assert len(observer._pending_read_request_ids) == _MAX_CACHED_TOOL_CALLS
     assert 0 not in observer._pending_read_request_ids
+
+
+@pytest.mark.asyncio
+async def test_start_resolves_saved_session_from_nested_git_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acpterm import session_store
+
+    monkeypatch.setattr(
+        "acpterm.session_store.SESSIONS_FILE", tmp_path / "state" / "sessions.json"
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    nested = repo / "src" / "pkg"
+    nested.mkdir(parents=True)
+    session_store.save("opencode", str(repo), "sid-root", "default")
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(load_session=True)
+    conn.load_session.return_value = _session_response("sid-root")
+    _install_start_harness(monkeypatch, conn)
+
+    agent = ACPAgent(project_root=nested, silent=True)
+    await agent.start(load_existing=True)
+
+    assert agent.session_id == "sid-root"
+    conn.load_session.assert_awaited_once()
+    conn.new_session.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_start_removes_stale_session_from_nested_git_subdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acpterm import session_store
+
+    monkeypatch.setattr(
+        "acpterm.session_store.SESSIONS_FILE", tmp_path / "state" / "sessions.json"
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    nested = repo / "src" / "pkg"
+    nested.mkdir(parents=True)
+    session_store.save("opencode", str(repo), "sid-stale", "default")
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(
+        resume=acp_schema.SessionResumeCapabilities()
+    )
+    conn.resume_session.side_effect = RequestError.method_not_found("session/resume")
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+
+    agent = ACPAgent(project_root=nested, silent=True)
+    await agent.start(load_existing=True)
+
+    assert agent.session_id == "fresh"
+    assert session_store.get_entry("opencode", str(repo), "default") is None
+    assert session_store.list_sessions(agent_name="opencode", cwd=str(nested)) == []

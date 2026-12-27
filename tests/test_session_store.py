@@ -429,3 +429,293 @@ def test_prune_sorts_by_timestamp_then_name(sessions_file: Path) -> None:
     )
 
     assert [entry["name"] for entry in pruned] == ["older", "a", "b"]
+
+
+def _make_git_repo(path: Path, *, marker: str = "dir") -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    if marker == "dir":
+        (path / ".git").mkdir()
+    else:
+        (path / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+    return path
+
+
+def test_get_entry_from_nested_git_subdir_resolves_ancestor_and_shadows(
+    sessions_file: Path, tmp_path: Path
+) -> None:
+    repo = _make_git_repo(tmp_path / "repo")
+    subdir = repo / "src" / "pkg"
+    subdir.mkdir(parents=True)
+    _write_store(
+        sessions_file,
+        {
+            f"agent:{repo}:work": {
+                "agent_name": "agent",
+                "cwd": str(repo),
+                "name": "work",
+                "session_id": "sid-root",
+            },
+            f"agent:{repo / 'src'}:work": {
+                "agent_name": "agent",
+                "cwd": str(repo / "src"),
+                "name": "work",
+                "session_id": "sid-src",
+            },
+        },
+    )
+
+    assert session_store.get("agent", str(subdir), "work") == "sid-src"
+    entry = session_store.get_entry("agent", str(subdir), "work")
+    assert entry is not None
+    assert entry["cwd"] == str(repo / "src")
+
+    assert session_store.get("agent", str(repo), "work") == "sid-root"
+
+
+def test_get_entry_supports_relative_and_empty_cwd_without_walking(
+    sessions_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_git_repo(tmp_path / "repo")
+    session_store.save("agent", str(repo), "sid-root", "work")
+    monkeypatch.chdir(repo)
+    (repo / "nested").mkdir()
+
+    assert session_store.get("agent", "nested", "work") is None
+    assert session_store.get("agent", "", "work") is None
+
+
+def test_save_from_nested_subdir_updates_ancestor_in_place(
+    sessions_file: Path, tmp_path: Path
+) -> None:
+    repo = _make_git_repo(tmp_path / "repo")
+    subdir = repo / "src" / "pkg"
+    subdir.mkdir(parents=True)
+    _write_store(
+        sessions_file,
+        {
+            f"agent:{repo}:work": {
+                "agent_name": "agent",
+                "cwd": str(repo),
+                "name": "work",
+                "session_id": "sid-old",
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "last_used_at": "2026-01-01T00:00:00+00:00",
+            }
+        },
+    )
+
+    session_store.save("agent", str(subdir), "sid-new", "work")
+
+    data = json.loads(sessions_file.read_text(encoding="utf-8"))
+    assert list(data) == [f"agent:{repo}:work"]
+    entry = data[f"agent:{repo}:work"]
+    assert entry["cwd"] == str(repo)
+    assert entry["session_id"] == "sid-new"
+    assert entry["created_at"] == "2026-01-01T00:00:00+00:00"
+    assert entry["last_used_at"] != entry["created_at"]
+
+
+def test_save_from_nested_subdir_without_ancestor_creates_entry_at_cwd(
+    sessions_file: Path, tmp_path: Path
+) -> None:
+    repo = _make_git_repo(tmp_path / "repo")
+    subdir = repo / "src" / "pkg"
+    subdir.mkdir(parents=True)
+
+    session_store.save("agent", str(subdir), "sid-sub", "work")
+
+    data = json.loads(sessions_file.read_text(encoding="utf-8"))
+    assert list(data) == [f"agent:{subdir}:work"]
+    assert data[f"agent:{subdir}:work"]["cwd"] == str(subdir)
+
+
+def test_remove_from_nested_git_subdir_removes_ancestor_entry(
+    sessions_file: Path, tmp_path: Path
+) -> None:
+    repo = _make_git_repo(tmp_path / "repo")
+    subdir = repo / "src" / "pkg"
+    subdir.mkdir(parents=True)
+    _write_store(
+        sessions_file,
+        {
+            f"agent:{repo}:work": {
+                "agent_name": "agent",
+                "cwd": str(repo),
+                "name": "work",
+                "session_id": "sid-root",
+            },
+            f"agent:{repo / 'src'}:work": {
+                "agent_name": "agent",
+                "cwd": str(repo / "src"),
+                "name": "work",
+                "session_id": "sid-src",
+            },
+        },
+    )
+
+    assert session_store.remove("agent", str(subdir), "work") is True
+    assert session_store.get("agent", str(subdir), "work") == "sid-root"
+    assert session_store.remove("agent", str(subdir), "work") is True
+    assert session_store.get("agent", str(subdir), "work") is None
+    assert session_store.remove("agent", str(subdir), "work") is False
+
+
+def test_get_latest_from_nested_subdir_prefers_nearest_directory(
+    sessions_file: Path, tmp_path: Path
+) -> None:
+    repo = _make_git_repo(tmp_path / "repo")
+    subdir = repo / "src" / "pkg"
+    subdir.mkdir(parents=True)
+    _write_store(
+        sessions_file,
+        {
+            "root-newer": {
+                "agent_name": "agent",
+                "cwd": str(repo),
+                "name": "root",
+                "session_id": "sid-root",
+                "last_used_at": "2026-09-01T00:00:00+00:00",
+            },
+            "src-older": {
+                "agent_name": "agent",
+                "cwd": str(repo / "src"),
+                "name": "src-old",
+                "session_id": "sid-src-old",
+                "last_used_at": "2026-01-01T00:00:00+00:00",
+            },
+            "src-new": {
+                "agent_name": "agent",
+                "cwd": str(repo / "src"),
+                "name": "src-new",
+                "session_id": "sid-src-new",
+                "last_used_at": "2026-02-01T00:00:00+00:00",
+            },
+        },
+    )
+
+    latest = session_store.get_latest("agent", str(subdir))
+
+    assert latest is not None
+    assert latest["session_id"] == "sid-src-new"
+
+
+def test_get_latest_from_nested_subdir_falls_back_to_root(
+    sessions_file: Path, tmp_path: Path
+) -> None:
+    repo = _make_git_repo(tmp_path / "repo")
+    subdir = repo / "src" / "pkg"
+    subdir.mkdir(parents=True)
+    session_store.save("agent", str(repo), "sid-root", "work")
+
+    latest = session_store.get_latest("agent", str(subdir))
+
+    assert latest is not None
+    assert latest["session_id"] == "sid-root"
+
+
+def test_list_sessions_from_nested_subdir_dedupes_and_shadows(
+    sessions_file: Path, tmp_path: Path
+) -> None:
+    repo = _make_git_repo(tmp_path / "repo")
+    subdir = repo / "src" / "pkg"
+    subdir.mkdir(parents=True)
+    _write_store(
+        sessions_file,
+        {
+            "root-work": {
+                "agent_name": "agent",
+                "cwd": str(repo),
+                "name": "work",
+                "session_id": "sid-root-work",
+            },
+            "src-work": {
+                "agent_name": "agent",
+                "cwd": str(repo / "src"),
+                "name": "work",
+                "session_id": "sid-src-work",
+            },
+            "root-other": {
+                "agent_name": "other-agent",
+                "cwd": str(repo),
+                "name": "work",
+                "session_id": "sid-other-work",
+            },
+            "root-only": {
+                "agent_name": "agent",
+                "cwd": str(repo),
+                "name": "only-root",
+                "session_id": "sid-root-only",
+            },
+            "outside": {
+                "agent_name": "agent",
+                "cwd": str(tmp_path),
+                "name": "outside",
+                "session_id": "sid-outside",
+            },
+        },
+    )
+
+    listed = session_store.list_sessions(agent_name="agent", cwd=str(subdir))
+    ids = {entry["session_id"] for entry in listed}
+
+    assert ids == {"sid-src-work", "sid-root-only"}
+    assert len(listed) == 2
+    assert {entry["session_id"] for entry in session_store.list_sessions()} == {
+        "sid-root-work",
+        "sid-src-work",
+        "sid-other-work",
+        "sid-root-only",
+        "sid-outside",
+    }
+
+
+def test_worktree_git_file_stops_walk_and_does_not_match_parent_repo(
+    sessions_file: Path, tmp_path: Path
+) -> None:
+    parent = _make_git_repo(tmp_path / "parent")
+    worktree = _make_git_repo(parent / "worktrees" / "feature", marker="file")
+    nested = worktree / "src"
+    nested.mkdir(parents=True)
+    session_store.save("agent", str(parent), "sid-parent", "work")
+    session_store.save("agent", str(worktree), "sid-worktree", "work")
+
+    assert session_store.get("agent", str(nested), "work") == "sid-worktree"
+
+    session_store.remove("agent", str(worktree), "work")
+    assert session_store.get("agent", str(nested), "work") is None
+    assert session_store.get("agent", str(parent), "work") == "sid-parent"
+
+
+def test_submodule_git_file_stops_walk_and_does_not_match_parent_repo(
+    sessions_file: Path, tmp_path: Path
+) -> None:
+    parent = _make_git_repo(tmp_path / "parent")
+    submodule = _make_git_repo(parent / "vendor" / "lib", marker="file")
+    nested = submodule / "pkg"
+    nested.mkdir()
+    session_store.save("agent", str(parent), "sid-parent", "work")
+
+    assert session_store.get("agent", str(nested), "work") is None
+    assert session_store.list_sessions(agent_name="agent", cwd=str(nested)) == []
+    assert session_store.get_latest("agent", str(nested)) is None
+    assert session_store.remove("agent", str(nested), "work") is False
+    assert session_store.get("agent", str(parent), "work") == "sid-parent"
+
+
+def test_non_git_subdir_does_not_match_parent_directory(
+    sessions_file: Path, tmp_path: Path
+) -> None:
+    parent = tmp_path / "plain"
+    child = parent / "child"
+    child.mkdir(parents=True)
+    session_store.save("agent", str(parent), "sid-parent", "work")
+
+    assert session_store.get("agent", str(child), "work") is None
+    assert session_store.get_latest("agent", str(child)) is None
+    assert session_store.list_sessions(agent_name="agent", cwd=str(child)) == []
+    assert session_store.remove("agent", str(child), "work") is False
+    assert session_store.get("agent", str(parent), "work") == "sid-parent"
+
+    session_store.save("agent", str(child), "sid-child", "work")
+    assert session_store.get("agent", str(child), "work") == "sid-child"
+    assert session_store.get("agent", str(parent), "work") == "sid-parent"

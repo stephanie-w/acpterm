@@ -59,12 +59,33 @@ def _make_key(agent_name: str, cwd: str, name: str) -> str:
     return f"{agent_name}:{cwd}:{name}"
 
 
+def _candidate_cwds(cwd: str) -> list[str]:
+    if not cwd:
+        return [cwd]
+    path = Path(cwd)
+    if not path.is_absolute():
+        return [cwd]
+    candidates: list[str] = []
+    try:
+        for current in (path, *path.parents):
+            candidates.append(str(current))
+            git_marker = current / ".git"
+            if git_marker.is_dir() or git_marker.is_file():
+                return candidates
+    except OSError:
+        return [cwd]
+    return [cwd]
+
+
 def get_entry(
     agent_name: str, cwd: str, name: str = DEFAULT_SESSION_NAME
 ) -> dict[str, Any] | None:
     data = _read()
-    entry = data.get(_make_key(agent_name, cwd, name))
-    return entry if isinstance(entry, dict) else None
+    for candidate_cwd in _candidate_cwds(cwd):
+        entry = data.get(_make_key(agent_name, candidate_cwd, name))
+        if isinstance(entry, dict):
+            return entry
+    return None
 
 
 def get(agent_name: str, cwd: str, name: str = DEFAULT_SESSION_NAME) -> str | None:
@@ -79,15 +100,22 @@ def save(
     agent_name: str, cwd: str, session_id: str, name: str = DEFAULT_SESSION_NAME
 ) -> None:
     data = _read()
-    key = _make_key(agent_name, cwd, name)
-    existing = data.get(key)
+    target_cwd = cwd
+    existing: Any = None
+    for candidate_cwd in _candidate_cwds(cwd):
+        candidate_entry = data.get(_make_key(agent_name, candidate_cwd, name))
+        if isinstance(candidate_entry, dict):
+            target_cwd = candidate_cwd
+            existing = candidate_entry
+            break
+    key = _make_key(agent_name, target_cwd, name)
     if not isinstance(existing, dict):
         existing = {}
     now_iso = datetime.now(UTC).isoformat()
     created_at = existing.get("created_at", now_iso)
     data[key] = {
         "agent_name": agent_name,
-        "cwd": cwd,
+        "cwd": target_cwd,
         "name": name,
         "session_id": session_id,
         "created_at": created_at,
@@ -98,43 +126,57 @@ def save(
 
 def remove(agent_name: str, cwd: str, name: str = DEFAULT_SESSION_NAME) -> bool:
     data = _read()
-    key = _make_key(agent_name, cwd, name)
-    if key in data:
-        del data[key]
-        _write(data)
-        return True
+    for candidate_cwd in _candidate_cwds(cwd):
+        key = _make_key(agent_name, candidate_cwd, name)
+        if key in data:
+            del data[key]
+            _write(data)
+            return True
     return False
 
 
 def get_latest(agent_name: str, cwd: str) -> dict[str, Any] | None:
     data = _read()
-    matching = [
-        e
-        for e in data.values()
-        if isinstance(e, dict)
-        and isinstance(e.get("session_id"), str)
-        and e["session_id"]
-        and e.get("agent_name") == agent_name
-        and e.get("cwd") == cwd
-    ]
-    if not matching:
-        return None
-    matching.sort(
-        key=lambda e: str(e.get("last_used_at") or e.get("created_at", "")),
-        reverse=True,
-    )
-    return matching[0]
+    for candidate_cwd in _candidate_cwds(cwd):
+        matching = [
+            e
+            for e in data.values()
+            if isinstance(e, dict)
+            and isinstance(e.get("session_id"), str)
+            and e["session_id"]
+            and e.get("agent_name") == agent_name
+            and e.get("cwd") == candidate_cwd
+        ]
+        if not matching:
+            continue
+        matching.sort(
+            key=lambda e: str(e.get("last_used_at") or e.get("created_at", "")),
+            reverse=True,
+        )
+        return matching[0]
+    return None
 
 
 def list_sessions(
     agent_name: str | None = None, cwd: str | None = None
 ) -> list[dict[str, Any]]:
     data = _read()
-    result = [e for e in data.values() if isinstance(e, dict)]
+    entries = [e for e in data.values() if isinstance(e, dict)]
     if agent_name:
-        result = [e for e in result if e.get("agent_name") == agent_name]
-    if cwd:
-        result = [e for e in result if e.get("cwd") == cwd]
+        entries = [e for e in entries if e.get("agent_name") == agent_name]
+    if cwd is None:
+        return entries
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[Any, Any]] = set()
+    for candidate_cwd in _candidate_cwds(cwd):
+        for entry in entries:
+            if entry.get("cwd") != candidate_cwd:
+                continue
+            identity = (entry.get("agent_name"), entry.get("name"))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            result.append(entry)
     return result
 
 

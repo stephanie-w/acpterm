@@ -974,6 +974,9 @@ async def _set_config_option_on_agent(
     session_id = entry.get("session_id")
     if not session_id:
         return None
+    entry_cwd = entry.get("cwd")
+    if not isinstance(entry_cwd, str) or not entry_cwd:
+        entry_cwd = cwd
 
     agent_obj = ACPAgent(
         project_root=Path(cwd),
@@ -986,7 +989,9 @@ async def _set_config_option_on_agent(
     try:
         await agent_obj.start(target=session_id, load_existing=True)
         if agent_obj.session_id and agent_obj.session_id != session_id:
-            session_store.save(agent_binary, cwd, agent_obj.session_id, session_name)
+            session_store.save(
+                agent_binary, entry_cwd, agent_obj.session_id, session_name
+            )
         coerced = validate_config_option_value(
             agent_binary,
             key,
@@ -1165,6 +1170,9 @@ async def _set_model_on_agent(
     session_id = entry.get("session_id")
     if not session_id:
         return None
+    entry_cwd = entry.get("cwd")
+    if not isinstance(entry_cwd, str) or not entry_cwd:
+        entry_cwd = cwd
 
     agent_obj = ACPAgent(
         project_root=Path(cwd),
@@ -1177,7 +1185,9 @@ async def _set_model_on_agent(
     try:
         await agent_obj.start(target=session_id, load_existing=True)
         if agent_obj.session_id and agent_obj.session_id != session_id:
-            session_store.save(agent_binary, cwd, agent_obj.session_id, session_name)
+            session_store.save(
+                agent_binary, entry_cwd, agent_obj.session_id, session_name
+            )
         await agent_obj.set_model(model_id)
         # Update cache to keep track of current model selection
         agent_cache.update_model(agent_binary, model_id)
@@ -1338,6 +1348,9 @@ async def _set_mode_on_agent(
     session_id = entry.get("session_id")
     if not session_id:
         return None
+    entry_cwd = entry.get("cwd")
+    if not isinstance(entry_cwd, str) or not entry_cwd:
+        entry_cwd = cwd
 
     agent_obj = ACPAgent(
         project_root=Path(cwd),
@@ -1350,7 +1363,9 @@ async def _set_mode_on_agent(
     try:
         await agent_obj.start(target=session_id, load_existing=True)
         if agent_obj.session_id and agent_obj.session_id != session_id:
-            session_store.save(agent_binary, cwd, agent_obj.session_id, session_name)
+            session_store.save(
+                agent_binary, entry_cwd, agent_obj.session_id, session_name
+            )
         result_mode = await agent_obj.set_mode(mode_id)
         if result_mode:
             agent_cache.update_mode(agent_binary, result_mode)
@@ -1820,6 +1835,9 @@ async def _close_session_on_agent(
     if not entry:
         return "missing"
     session_id = entry.get("session_id")
+    entry_cwd = entry.get("cwd")
+    if not isinstance(entry_cwd, str) or not entry_cwd:
+        entry_cwd = cwd
     restored_on_agent = False
     closed_on_agent = False
     deleted_on_agent = False
@@ -1850,7 +1868,7 @@ async def _close_session_on_agent(
                 deleted_on_agent = await agent_obj.delete_session(session_id)
         finally:
             await agent_obj.stop()
-    session_store.remove(agent_binary, cwd, session_name)
+    session_store.remove(agent_binary, entry_cwd, session_name)
     if deleted_on_agent:
         return "deleted"
     if closed_on_agent:
