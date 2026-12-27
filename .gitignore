@@ -227,7 +227,10 @@ screenshots/
 .gemini/
 .opencode/
 .agents/
-.worktrees/
-.factory/
 demos/.eval_workspace/
 demos/.hooks_workspace/
+
+# Factory
+.worktrees/
+.factory/
+.hypothesis/
