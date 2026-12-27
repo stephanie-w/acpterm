@@ -66,7 +66,7 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 | `--deny-all` | Deny all permission requests without prompting |
 | `--read-only` | Run the agent in read-only mode (disables file modifications); cannot be combined with permission mode flags |
 | `--no-fs` | Disable client filesystem capabilities (`fs/read_text_file` and `fs/write_text_file`) |
-| `--format <text\|quiet\|json>` | Output format for `prompt`, `doctor`, and management list/show commands (`sessions list`, `sessions show`, `models list`, `modes list`, `options list`, `commands list`) (default: `text`; falls back to `format` in config) |
+| `--format <text\|quiet\|json>` | Output format for `prompt`, `doctor`, and management list/show commands (`sessions list`, `sessions show`, `sessions prune`, `models list`, `modes list`, `options list`, `commands list`) (default: `text`; falls back to `format` in config) |
 | `--json-strict` | Suppress non-error informational stderr output in `json` mode (requires effective format `json`; exits with code `2` otherwise) |
 | `--suppress-reads / --no-suppress-reads` | Suppress file contents from read-like tool output in `text` mode and read-like tool-call/`fs/read_text_file` payloads in `json` NDJSON logs, rendering a compact line-count and size summary instead (overrides `suppress_reads` in config) |
 
@@ -692,6 +692,22 @@ When the agent does not support `session/list`, the command prints a notice and
 falls back to local `~/.acpterm/sessions.json` records for the current agent and
 working directory. Pass `--local` to skip starting the agent and list only local
 saved sessions; `--local` cannot be combined with `--filter-cwd` or `--cursor`.
+
+Use `acpterm sessions prune` to remove stale local entries for the current agent and
+working directory without starting the agent. Choose exactly one filter:
+`--older-than <days>` (entries last used more than that many days ago, `0` allowed)
+or `--before <YYYY-MM-DD|ISO-8601>` (entries last used strictly before a date or
+timestamp; naive values are interpreted as UTC). Matching uses `last_used_at` and
+falls back to `created_at`; entries without a parseable timestamp are preserved.
+Pass `--dry-run` to preview matching entries without modifying `sessions.json`.
+`--format` supports `text`, `quiet` (`<name>\t<session_id>`), and `json`; missing,
+conflicting, or invalid filters (including invalid dates and negative or
+non-integer `--older-than`) exit with code `2` before any entries are removed.
+
+```bash
+acpterm -a opencode sessions prune --older-than 30 --dry-run
+acpterm -a opencode sessions prune --before 2026-01-01
+```
 
 ## Rejected / Questionable Features
 
