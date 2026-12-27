@@ -22,9 +22,10 @@ default:
 
 # Quick branch diff review (piped git diff + reviewer persona)
 [arg('base', long='base', short='b', help='Base git ref to diff against')]
+[arg('target', long='target', short='t', help='Target git ref to review (defaults to HEAD)')]
 [arg('agent', long='agent', short='a', help='Override ACP agent (defaults to config default_agent)')]
 [arg('out', long='out', short='o', help='Write quiet Markdown output to file instead of terminal')]
-review base="main" agent=default_agent out="":
+review base="main" target="HEAD" agent=default_agent out="":
     #!/usr/bin/env bash
     set -euo pipefail
     args=()
@@ -33,7 +34,7 @@ review base="main" agent=default_agent out="":
       args+=(-y)
       prompt_args+=(-p "\"{{factory_py}}\" -W ignore::RuntimeWarning -m acp_factory.runner.guardrails --deny-writes --no-nudges --resources-dir \"{{ai_resources}}\"")
     else
-      args+=(--approve-reads)
+      args+=(--approve-reads --non-interactive-permissions fail)
       [[ -f "{{explore_hook}}" ]] && prompt_args+=(-p "python3 \"{{explore_hook}}\"")
     fi
     [[ -n "{{agent}}" ]] && args+=(-a "{{agent}}")
@@ -41,10 +42,10 @@ review base="main" agent=default_agent out="":
     cmd=(acpterm "${args[@]}" prompt "${prompt_args[@]}"
       "Review this branch diff for bugs, edge cases, missing tests, and regressions. Cite file:line and group by severity. {{no_subagents}}")
     if [[ -n "{{out}}" ]]; then
-      git diff "{{base}}...HEAD" | "${cmd[@]}" > "{{out}}"
+      git diff "{{base}}...{{target}}" | "${cmd[@]}" > "{{out}}"
       echo "Review written to {{out}}" >&2
     else
-      git diff "{{base}}...HEAD" | "${cmd[@]}"
+      git diff "{{base}}...{{target}}" | "${cmd[@]}"
     fi
 
 # Warm up a reusable repo-map session with code-indexer for subsequent --fork passes
@@ -126,7 +127,7 @@ pr-body base="main" out="/tmp/pr-body.md" agent=default_agent:
       args+=(-y)
       prompt_args+=(-p "\"{{factory_py}}\" -W ignore::RuntimeWarning -m acp_factory.runner.guardrails --deny-writes --no-nudges --resources-dir \"{{ai_resources}}\"")
     else
-      args+=(--approve-reads)
+      args+=(--approve-reads --non-interactive-permissions fail)
       [[ -f "{{explore_hook}}" ]] && prompt_args+=(-p "python3 \"{{explore_hook}}\"")
     fi
     [[ -n "{{agent}}" ]] && args+=(-a "{{agent}}")
@@ -153,7 +154,7 @@ triage issue agent=default_agent:
       args+=(-y)
       prompt_args+=(-p "\"{{factory_py}}\" -W ignore::RuntimeWarning -m acp_factory.runner.guardrails --deny-writes --no-nudges --resources-dir \"{{ai_resources}}\"")
     else
-      args+=(--approve-reads)
+      args+=(--approve-reads --non-interactive-permissions fail)
       [[ -f "{{explore_hook}}" ]] && prompt_args+=(-p "python3 \"{{explore_hook}}\"")
     fi
     [[ -n "{{agent}}" ]] && args+=(-a "{{agent}}")
