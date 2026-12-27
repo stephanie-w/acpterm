@@ -17,8 +17,10 @@ import typer
 from typer.testing import CliRunner
 
 from acpterm import agent_cache, output, session_store
+from acpterm.acp_agent import PermissionPromptUnavailableError, PermissionStats
 from acpterm.cli import (
     _fetch_and_cache_agent_info,
+    _resolve_non_interactive_permissions,
     _resolve_output_format,
     _resolve_permission_mode,
     _resolve_prompt_text,
@@ -5468,3 +5470,367 @@ def test_doctor_help_documents_read_only_initialize_probe(cli_env: Path) -> None
     assert "doctor" in plain
     assert "initialize" in plain
     assert "read-only" in plain
+
+
+@pytest.mark.parametrize(
+    ("cli_policy", "config_default", "expected"),
+    [
+        (None, "deny", "deny"),
+        (None, "fail", "fail"),
+        ("deny", "fail", "deny"),
+        ("fail", "deny", "fail"),
+    ],
+    ids=["config-deny", "config-fail", "cli-deny-over-fail", "cli-fail-over-deny"],
+)
+def test_resolve_non_interactive_permissions_precedence(
+    cli_policy: Any, config_default: Any, expected: Any
+) -> None:
+    assert (
+        _resolve_non_interactive_permissions(cli_policy, config_default=config_default)
+        == expected
+    )
+
+
+@pytest.mark.parametrize("bad_value", ["allow", "prompt", "", "DENY"])
+def test_non_interactive_permissions_invalid_cli_value_exits_2(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_value: str,
+) -> None:
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "--non-interactive-permissions",
+            bad_value,
+            "prompt",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == 2
+    run_prompt.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("config_value", "cli_args", "expected"),
+    [
+        (None, [], "deny"),
+        ("fail", [], "fail"),
+        ("fail", ["--non-interactive-permissions", "deny"], "deny"),
+        ("deny", ["--non-interactive-permissions", "fail"], "fail"),
+    ],
+    ids=["default-deny", "config-fail", "cli-overrides-config", "cli-fail"],
+)
+def test_non_interactive_permissions_cli_precedence_forwarded(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config_value: str | None,
+    cli_args: list[str],
+    expected: str,
+) -> None:
+    if config_value is not None:
+        (cli_env / "config.json").write_text(
+            json.dumps({"non_interactive_permissions": config_value}),
+            encoding="utf-8",
+        )
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(["-a", "fake-agent", *cli_args, "prompt", "hello"])
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["non_interactive_permissions"] == expected
+
+
+@pytest.mark.parametrize(
+    "permission_flag",
+    ["--approve-all", "--approve-reads", "--deny-all", "--read-only"],
+)
+def test_non_interactive_permissions_orthogonal_to_permission_flags(
+    cli_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    permission_flag: str,
+) -> None:
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            permission_flag,
+            "--non-interactive-permissions",
+            "fail",
+            "prompt",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["non_interactive_permissions"] == "fail"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("config_value", "arg_value", "expected"),
+    [
+        (None, None, "deny"),
+        ("fail", None, "fail"),
+        ("deny", "fail", "fail"),
+        ("fail", "deny", "deny"),
+    ],
+    ids=["default", "config-fail", "arg-fail", "arg-deny"],
+)
+async def test_run_prompt_non_interactive_permissions_passes_to_agent(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config_value: str | None,
+    arg_value: Any,
+    expected: str,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    if config_value is not None:
+        (cli_env / "config.json").write_text(
+            json.dumps({"non_interactive_permissions": config_value}),
+            encoding="utf-8",
+        )
+    captured: list[dict[str, Any]] = []
+
+    class _CapturingAgent(_FakeForkAgent):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            captured.append(kwargs)
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _CapturingAgent)
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        persist=False,
+        project_root=target,
+        non_interactive_permissions=arg_value,
+    )
+
+    assert captured[0]["non_interactive_permissions"] == expected
+
+
+class _PermissionErrorAgent:
+    def __init__(self, **_kwargs: object) -> None:
+        self.session_id: str | None = "sid-perm"
+        self.calls = 0
+
+    async def start(self, **_kwargs: object) -> None:
+        pass
+
+    async def send_prompt(self, _prompt_text: str, **_kwargs: object) -> None:
+        self.calls += 1
+        if self.calls > 1:
+            raise PermissionPromptUnavailableError(
+                "PERMISSION_PROMPT_UNAVAILABLE: chained prompt requires TTY"
+            )
+        raise PermissionPromptUnavailableError(
+            "PERMISSION_PROMPT_UNAVAILABLE: permission prompt requires a TTY"
+        )
+
+    async def cancel(self) -> None:
+        pass
+
+    async def delete_session(self, _session_id: str | None = None) -> bool:
+        return True
+
+    async def stop(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_non_interactive_fail_exits_5_with_error(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _PermissionErrorAgent)
+
+    with pytest.raises(typer.Exit) as exit_info:
+        await _run_prompt(
+            "fake-agent",
+            "hello",
+            persist=False,
+            project_root=target,
+            non_interactive_permissions="fail",
+        )
+
+    assert exit_info.value.exit_code == ExitCode.PERMISSION_DENIED
+    assert "PERMISSION_PROMPT_UNAVAILABLE" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_non_interactive_fail_chained_exits_5(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+
+    class _ChainedPermissionErrorAgent(_PermissionErrorAgent):
+        async def send_prompt(self, _prompt_text: str, **_kwargs: object) -> None:
+            self.calls += 1
+            if self.calls == 1:
+                return
+            raise PermissionPromptUnavailableError(
+                "PERMISSION_PROMPT_UNAVAILABLE: chained prompt requires a TTY"
+            )
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _ChainedPermissionErrorAgent)
+
+    with pytest.raises(typer.Exit) as exit_info:
+        await _run_prompt(
+            "fake-agent",
+            "hello",
+            persist=False,
+            project_root=target,
+            chain_prompt="follow up",
+            non_interactive_permissions="fail",
+        )
+
+    assert exit_info.value.exit_code == ExitCode.PERMISSION_DENIED
+
+
+class _StatsAgent:
+    stats = PermissionStats()
+    stats_sequence: list[PermissionStats] = []
+
+    def __init__(self, **_kwargs: object) -> None:
+        self.session_id: str | None = "sid-stats"
+        self.permission_stats = PermissionStats()
+        self._index = 0
+
+    async def start(self, **_kwargs: object) -> None:
+        pass
+
+    async def send_prompt(self, _prompt_text: str, **_kwargs: object) -> None:
+        if self.stats_sequence:
+            self.permission_stats = self.stats_sequence[
+                min(self._index, len(self.stats_sequence) - 1)
+            ]
+            self._index += 1
+        else:
+            self.permission_stats = self.stats
+
+    async def cancel(self) -> None:
+        pass
+
+    async def delete_session(self, _session_id: str | None = None) -> bool:
+        return True
+
+    async def stop(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stats", "expected_exit"),
+    [
+        (PermissionStats(), None),
+        (PermissionStats(approved=1, denied=1), None),
+        (PermissionStats(approved=0, denied=2), 5),
+    ],
+    ids=["no-permissions", "mixed-approved-denied", "all-denied"],
+)
+async def test_run_prompt_permission_stats_exit_codes(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stats: PermissionStats,
+    expected_exit: int | None,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    monkeypatch.setattr(_StatsAgent, "stats", stats)
+    monkeypatch.setattr(_StatsAgent, "stats_sequence", [])
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _StatsAgent)
+
+    if expected_exit is None:
+        await _run_prompt("fake-agent", "hello", persist=False, project_root=target)
+    else:
+        with pytest.raises(typer.Exit) as exit_info:
+            await _run_prompt("fake-agent", "hello", persist=False, project_root=target)
+        assert exit_info.value.exit_code == expected_exit
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_permission_stats_accumulates_across_chained_turns(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    monkeypatch.setattr(
+        _StatsAgent,
+        "stats_sequence",
+        [PermissionStats(denied=1), PermissionStats(approved=1)],
+    )
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _StatsAgent)
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        persist=False,
+        project_root=target,
+        chain_prompt="follow up",
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_permission_stats_aggregate_all_denied_across_chained_turns(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    monkeypatch.setattr(
+        _StatsAgent,
+        "stats_sequence",
+        [PermissionStats(denied=1), PermissionStats(denied=1)],
+    )
+    monkeypatch.setattr("acpterm.cli.ACPAgent", _StatsAgent)
+
+    with pytest.raises(typer.Exit) as exit_info:
+        await _run_prompt(
+            "fake-agent",
+            "hello",
+            persist=False,
+            project_root=target,
+            chain_prompt="follow up",
+        )
+
+    assert exit_info.value.exit_code == ExitCode.PERMISSION_DENIED
+
+
+def test_help_lists_non_interactive_permissions_option(cli_env: Path) -> None:
+    result = _invoke(["--help"])
+
+    assert result.exit_code == 0
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "--non-interactive-permissions" in plain
+
+
+def test_readme_documents_non_interactive_permissions(cli_env: Path) -> None:
+    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+
+    assert "--non-interactive-permissions" in readme
+    assert "non_interactive_permissions" in readme
+    assert "reserved for upcoming permission tracking" not in readme
