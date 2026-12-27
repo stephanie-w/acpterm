@@ -57,6 +57,48 @@ def test_default_permissions_load_falls_back_on_invalid(
     assert config._load_failed is True
 
 
+def test_non_interactive_permissions_defaults_to_deny() -> None:
+    assert Config().non_interactive_permissions == "deny"
+    assert Config.model_validate_json("{}").non_interactive_permissions == "deny"
+
+
+@pytest.mark.parametrize("policy", ["deny", "fail"])
+def test_non_interactive_permissions_accepts_valid_values(policy: str) -> None:
+    config = Config.model_validate_json(
+        f'{{"non_interactive_permissions": "{policy}"}}'
+    )
+    assert config.non_interactive_permissions == policy
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["", "allow", "prompt", "DENY", 1, True, None],
+    ids=["empty", "allow", "prompt", "uppercase", "int", "bool", "null"],
+)
+def test_non_interactive_permissions_rejects_invalid_values(invalid: object) -> None:
+    import json
+
+    payload = json.dumps({"non_interactive_permissions": invalid})
+    with pytest.raises(ValidationError):
+        Config.model_validate_json(payload)
+
+
+def test_non_interactive_permissions_load_falls_back_on_invalid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_file = tmp_path / "config.json"
+    config_file.write_text('{"non_interactive_permissions": "allow"}', encoding="utf-8")
+    monkeypatch.setattr("acpterm.config.CONFIG_FILE", config_file)
+
+    config = Config.load()
+
+    assert config.non_interactive_permissions == "deny"
+    assert config._load_failed is True
+    assert "Warning" in capsys.readouterr().err
+
+
 def test_default_agent_parsed_from_json() -> None:
     config = Config.model_validate_json('{"default_agent": "kiro"}')
     assert config.default_agent == "kiro"

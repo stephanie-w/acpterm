@@ -135,7 +135,7 @@ acpterm -a agy prompt --config thought_level=high --config auto_approve=true "pl
 | `2` | `USAGE_ERROR` | CLI usage error (bad/conflicting flags, missing agent) |
 | `3` | `TIMEOUT` | Prompt timeout exceeded (reserved for upcoming timeout handling) |
 | `4` | `SESSION_NOT_FOUND` | Requested session not found |
-| `5` | `PERMISSION_DENIED` | Every permission request denied/cancelled, none approved (reserved for upcoming permission tracking) |
+| `5` | `PERMISSION_DENIED` | Every permission request denied/cancelled, none approved; also used when `--non-interactive-permissions fail` aborts a turn because prompting is unavailable |
 | `130` | `INTERRUPTED` | Interrupted (`SIGINT` / `SIGTERM`) |
 
 ## Supported Agents
@@ -450,6 +450,25 @@ Only one of `--approve-all` (`-y`/`--yes`), `--approve-reads`, `--deny-all`, and
 `--approve-reads` (and the omitted-`kind` heuristic described under [Read-Only Mode](#read-only-mode)) trusts agent-supplied `kind`, `title`, and `name` fields when classifying a request as a read or search. Unlike `--read-only`, it does not enable write-blocking interception or advertise write-disabled client capabilities, so a non-compliant agent that misclassifies a mutating tool call can still execute it. Use `--read-only` when you need a hard filesystem boundary.
 
 When no permission mode is selected, interactive permission prompts use `y/N` (`default=False`): pressing Enter fails closed and denies the request. Closed stdin (`EOFError`) and `Ctrl-C` also deny.
+
+### Non-Interactive Permissions
+
+Use `--non-interactive-permissions` (`deny` or `fail`, default `deny`) to control what happens when a permission request reaches the interactive prompt but stdin or stderr is not a TTY (for example in CI or piped `prompt` runs):
+
+- `deny`: deny the request and print a notice to stderr explaining that interactive prompting is unavailable. If every permission request in the turn is denied, `acpterm` exits with code `5` (`PERMISSION_DENIED`).
+- `fail`: abort the turn immediately with a `PERMISSION_PROMPT_UNAVAILABLE` error and exit with code `5` (`PERMISSION_DENIED`), cancelling the agent without waiting for further tool calls.
+
+This option is orthogonal to `--approve-all`, `--approve-reads`, `--deny-all`, and `--read-only` and does not conflict with them. For example, `--approve-reads --non-interactive-permissions fail` auto-approves reads and fails if a write or execute request would require prompting. Turns with zero permission requests, or turns with at least one approved request, exit with code `0` even if other requests were denied.
+
+Set the default in `~/.acpterm/config.json` with `non_interactive_permissions`:
+
+```json
+{
+  "non_interactive_permissions": "fail"
+}
+```
+
+CLI `--non-interactive-permissions` always overrides `config.non_interactive_permissions`. Invalid values fail validation with exit code `2` (CLI) or fall back to the default configuration with a warning on stderr (config file).
 
 ### Config Default
 

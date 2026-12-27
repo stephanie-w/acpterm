@@ -11,6 +11,7 @@ import json
 import logging
 from pathlib import Path
 import stat
+import sys
 from typing import Any
 
 import acp
@@ -24,7 +25,12 @@ from rich.console import Console
 from rich.markup import escape
 from rich.prompt import Confirm
 
-from .config import OutputFormat, PermissionMode, resolve_agent_spawn
+from .config import (
+    NonInteractivePermissions,
+    OutputFormat,
+    PermissionMode,
+    resolve_agent_spawn,
+)
 from .hooks import HookDefinition, PermissionHookResult
 from .output import (
     _tag,
@@ -60,6 +66,44 @@ PROTOCOL_VERSION = 1
 _console = Console(highlight=False)
 _err_console = Console(stderr=True, highlight=False)
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class PermissionStats:
+    """Approved and denied permission request counts for a prompt turn."""
+
+    approved: int = 0
+    denied: int = 0
+
+    @property
+    def total(self) -> int:
+        """Return the total number of permission requests recorded."""
+        return self.approved + self.denied
+
+    @property
+    def all_denied(self) -> bool:
+        """Return True when at least one request was made and none were approved."""
+        return self.total > 0 and self.approved == 0
+
+
+class PermissionPromptUnavailableError(RuntimeError):
+    """Raised when non-interactive permission policy is ``fail`` but prompting is needed."""
+
+
+def _can_prompt_interactively() -> bool:
+    """Return True only when both stdin and stderr are interactive TTYs."""
+    stdin = getattr(sys, "stdin", None)
+    stderr = getattr(sys, "stderr", None)
+    try:
+        return bool(
+            stdin is not None
+            and stderr is not None
+            and stdin.isatty() is True
+            and stderr.isatty() is True
+        )
+    except (AttributeError, ValueError):
+        return False
+
 
 # Permission kinds that are safe to auto-approve in read-only mode.
 # Only non-mutating reads and searches qualify; writes, deletes, executes, etc. remain blocked.
@@ -755,12 +799,14 @@ class AgentClient:
         read_only_delegate_execute: bool = False,
         enable_elicitation: bool = True,
         permission_mode: PermissionMode | None = None,
+        non_interactive_permissions: NonInteractivePermissions = "deny",
         enable_fs: bool = True,
         output_format: OutputFormat = "text",
         json_strict: bool = False,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._permission_mode = permission_mode
+        self._non_interactive_permissions = non_interactive_permissions
         self._output_format = output_format
         self._json_strict = json_strict
         if permission_mode is None and auto_approve and not read_only:
@@ -772,6 +818,10 @@ class AgentClient:
         self._enable_elicitation = enable_elicitation
         self._enable_fs = enable_fs
         self._permission_prompt_lock = asyncio.Lock()
+        self._permission_approved = 0
+        self._permission_denied = 0
+        self._permission_prompt_error: PermissionPromptUnavailableError | None = None
+        self._permission_abort_event = asyncio.Event()
         self._recorder = recorder
         self._agent_binary = agent_binary
         self._permission_hooks = permission_hooks or []
@@ -797,6 +847,31 @@ class AgentClient:
     def _show_chrome(self) -> bool:
         return not self._silent and self._output_format == "text"
 
+    @property
+    def permission_stats(self) -> PermissionStats:
+        """Return read-only permission counts for the current prompt turn."""
+        return PermissionStats(
+            approved=self._permission_approved,
+            denied=self._permission_denied,
+        )
+
+    @property
+    def permission_prompt_error(self) -> PermissionPromptUnavailableError | None:
+        """Return the first non-interactive prompt failure recorded this turn."""
+        return self._permission_prompt_error
+
+    @property
+    def permission_abort_event(self) -> asyncio.Event:
+        """Return the event signaled when non-interactive ``fail`` aborts a turn."""
+        return self._permission_abort_event
+
+    def reset_turn_permissions(self) -> None:
+        """Reset per-turn permission counters and abort state."""
+        self._permission_approved = 0
+        self._permission_denied = 0
+        self._permission_prompt_error = None
+        self._permission_abort_event.clear()
+
     def _print_warning(self, message: str) -> None:
         if self._silent:
             return
@@ -807,6 +882,18 @@ class AgentClient:
         else:
             console = _err_console if self._output_format == "quiet" else _console
         console.print(f"[yellow]Warning: {message}[/yellow]")
+
+    def _emit_non_interactive_denial_notice(self, title: str, kind_str: str) -> None:
+        """Emit a stderr notice explaining why prompting was skipped."""
+        if self._silent or (self._output_format == "json" and self._json_strict):
+            return
+        safe_title = escape(_sanitize_terminal_text(title))
+        safe_kind = escape(_sanitize_terminal_text(kind_str))
+        _err_console.print(
+            f"[yellow][perm][/yellow] Denied {safe_title} ({safe_kind}): "
+            "interactive permission prompting is unavailable "
+            "(stdin/stderr is not a TTY)"
+        )
 
     def on_connect(self, conn: acp.Agent) -> None:
         pass
@@ -976,6 +1063,7 @@ class AgentClient:
             return self._deny_response(
                 title, kind_str, options, source="no allow option"
             )
+        self._permission_approved += 1
         if self._recorder:
             self._recorder.add_permission(title, kind_str, "approved")
         return acp_schema.RequestPermissionResponse(
@@ -993,6 +1081,7 @@ class AgentClient:
         *,
         source: str | None = None,
         reason: str | None = None,
+        force_cancel: bool = False,
     ) -> acp_schema.RequestPermissionResponse:
         """Record a denial and decline via the agent's reject option if offered.
 
@@ -1000,11 +1089,12 @@ class AgentClient:
         reject selection is preferred whenever the agent offers one. Only when
         no reject option exists do we fall back to the schema-valid cancellation.
         """
+        self._permission_denied += 1
         if self._recorder:
             self._recorder.add_permission(
                 title, kind_str, "denied", source=source, reason=reason
             )
-        reject_option_id = _select_reject_option_id(options)
+        reject_option_id = None if force_cancel else _select_reject_option_id(options)
         if reject_option_id is None:
             return acp_schema.RequestPermissionResponse(
                 outcome=acp_schema.DeniedOutcome(outcome="cancelled")
@@ -1210,8 +1300,38 @@ class AgentClient:
                     _console.print("[dim]  Auto-approved (--yes)[/dim]")
                 return self._permission_response(title, kind_str, options)
 
-            # A non-TTY stdin makes Confirm.ask raise EOFError; Ctrl-C raises
-            # KeyboardInterrupt. Both must fail closed inside the RPC handler.
+            if not _can_prompt_interactively():
+                non_interactive_reason = "stdin/stderr is not a TTY"
+                if self._non_interactive_permissions == "fail":
+                    response = self._deny_response(
+                        title,
+                        kind_str,
+                        options,
+                        source="non-interactive",
+                        reason=non_interactive_reason,
+                        force_cancel=True,
+                    )
+                    if self._permission_prompt_error is None:
+                        self._permission_prompt_error = (
+                            PermissionPromptUnavailableError(
+                                "PERMISSION_PROMPT_UNAVAILABLE: interactive permission "
+                                f"prompt required for '{title}' ({kind_str}) but "
+                                "stdin/stderr is not a TTY"
+                            )
+                        )
+                    self._permission_abort_event.set()
+                    return response
+                self._emit_non_interactive_denial_notice(title, kind_str)
+                return self._deny_response(
+                    title,
+                    kind_str,
+                    options,
+                    source="non-interactive",
+                    reason=non_interactive_reason,
+                )
+
+            # On a TTY stdin, Confirm.ask can still fail with EOFError when the
+            # stream closes; Ctrl-C raises KeyboardInterrupt. Both fail closed.
             try:
                 approved = Confirm.ask("  Allow?", default=False)
             except (EOFError, KeyboardInterrupt):
@@ -1532,6 +1652,7 @@ class ACPAgent:
         read_only_delegate_execute: bool = False,
         enable_elicitation: bool = True,
         permission_mode: PermissionMode | None = None,
+        non_interactive_permissions: NonInteractivePermissions = "deny",
         enable_fs: bool = True,
         output_format: OutputFormat = "text",
         json_strict: bool = False,
@@ -1539,6 +1660,7 @@ class ACPAgent:
         stream_observer: Callable[[StreamEvent], None] | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
+        self._non_interactive_permissions = non_interactive_permissions
         self._output_format = output_format
         self._json_strict = json_strict
         self._suppress_reads = suppress_reads
@@ -1582,6 +1704,13 @@ class ACPAgent:
     @property
     def _show_chrome(self) -> bool:
         return not self._silent and self._output_format == "text"
+
+    @property
+    def permission_stats(self) -> PermissionStats:
+        """Return permission counts for the most recent prompt turn."""
+        if self._client is None:
+            return PermissionStats()
+        return self._client.permission_stats
 
     def _print_warning(self, message: str) -> None:
         if self._silent:
@@ -1665,6 +1794,7 @@ class ACPAgent:
         client = AgentClient(
             auto_approve=self._auto_approve,
             permission_mode=self._permission_mode,
+            non_interactive_permissions=self._non_interactive_permissions,
             read_only=self._read_only,
             silent=self._silent,
             recorder=self._transcript_recorder,
@@ -2050,11 +2180,60 @@ class ACPAgent:
                         f"Failed to set config option '{config_id}' to '{coerced}': {e}"
                     ) from e
 
+    async def _prompt_with_permission_abort(
+        self,
+        conn: ClientSideConnection,
+        session_id: str,
+        blocks: list[Any],
+    ) -> acp_schema.PromptResponse:
+        """Run the ACP prompt while racing against non-interactive fail aborts."""
+        client = self._client
+        prompt_task = asyncio.create_task(conn.prompt(session_id, blocks))
+        if client is None:
+            return await prompt_task
+        abort_task = asyncio.create_task(client.permission_abort_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {prompt_task, abort_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if prompt_task in done:
+                error = client.permission_prompt_error
+                if error is not None:
+                    with contextlib.suppress(BaseException):
+                        prompt_task.result()
+                    raise error
+                return prompt_task.result()
+            with contextlib.suppress(Exception):
+                await self.cancel()
+            prompt_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await prompt_task
+            error = client.permission_prompt_error
+            if error is None:
+                msg = (
+                    "PERMISSION_PROMPT_UNAVAILABLE: permission prompt aborted "
+                    "without a recorded failure"
+                )
+                raise RuntimeError(msg)
+            raise error
+        finally:
+            if not abort_task.done():
+                abort_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await abort_task
+            if not prompt_task.done():
+                prompt_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await prompt_task
+
     async def send_prompt(
         self, prompt: str, resources: list[Path] | None = None
     ) -> str | None:
         if self._conn is None or self._session_id is None:
             raise RuntimeError("Agent not started")
+        if self._client is not None:
+            self._client.reset_turn_permissions()
 
         from acp.schema import (
             AudioContentBlock,
@@ -2082,9 +2261,10 @@ class ACPAgent:
                 )
 
         try:
-            resp = await self._conn.prompt(
+            resp = await self._prompt_with_permission_abort(
+                self._conn,
                 self._session_id,
-                blocks,
+                list(blocks),
             )
             stop_reason = str(resp.stop_reason)
             usage = _extract_usage_tokens(resp.usage)

@@ -48,6 +48,8 @@ from acpterm.acp_agent import (
     _verbose_stream_observer,
     ACPAgent,
     AgentClient,
+    PermissionPromptUnavailableError,
+    PermissionStats,
     validate_config_option_value,
 )
 from acpterm.cli import _fetch_and_cache_agent_info
@@ -101,6 +103,20 @@ def _make_option(
 _APPROVAL_PATHS = ("read_only", "hook", "auto_approve", "interactive")
 
 
+def _force_interactive_tty(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("acpterm.acp_agent._can_prompt_interactively", lambda: True)
+
+
+def _install_tty_streams(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stdin_tty: bool = True,
+    stderr_tty: bool = True,
+) -> None:
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: stdin_tty))
+    monkeypatch.setattr("sys.stderr", SimpleNamespace(isatty=lambda: stderr_tty))
+
+
 def _error_data(exc: BaseException) -> dict[str, Any]:
     """Return the structured data payload of a RequestError."""
     assert isinstance(exc, RequestError)
@@ -142,6 +158,7 @@ def _approval_client(
         )
         return client, _make_tool_call("edit")
     if path == "interactive":
+        _force_interactive_tty(monkeypatch)
         monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", lambda *_a, **_kw: True)
         client = AgentClient(silent=False, recorder=recorder, project_root=tmp_path)
         return client, _make_tool_call("edit")
@@ -1812,6 +1829,7 @@ async def test_interactive_decline_selects_reject_option(
     client = AgentClient(
         read_only=False, silent=False, recorder=recorder, project_root=tmp_path
     )
+    _force_interactive_tty(monkeypatch)
     monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", lambda *_a, **_kw: False)
 
     resp = await client.request_permission(
@@ -1986,6 +2004,7 @@ async def test_interactive_confirmation_still_allows_mutating_kind_without_read_
     client = AgentClient(read_only=False, silent=False, project_root=tmp_path)
     tool_call = _make_tool_call("edit", title="Edit File src/foo.py")
 
+    _force_interactive_tty(monkeypatch)
     monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", lambda *_a, **_kw: True)
 
     resp = await client.request_permission(
@@ -2015,6 +2034,7 @@ async def test_interactive_prompt_failure_denies_and_records(
     def fail_prompt(*_args: object, **_kwargs: object) -> bool:
         raise prompt_exception
 
+    _force_interactive_tty(monkeypatch)
     monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fail_prompt)
 
     resp = await client.request_permission(
@@ -2030,6 +2050,349 @@ async def test_interactive_prompt_failure_denies_and_records(
             "source": "user",
         }
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stdin_tty", "stderr_tty"),
+    [(False, True), (True, False), (False, False)],
+    ids=["stdin-not-tty", "stderr-not-tty", "both-not-tty"],
+)
+async def test_non_interactive_deny_skips_prompt_records_metadata_and_notice(
+    stdin_tty: bool,
+    stderr_tty: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_tty_streams(monkeypatch, stdin_tty=stdin_tty, stderr_tty=stderr_tty)
+    err_stream = StringIO()
+    monkeypatch.setattr(
+        "acpterm.acp_agent._err_console",
+        Console(
+            file=err_stream,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+
+    def fail_prompt(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("non-interactive deny must not call Confirm.ask")
+
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fail_prompt)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        read_only=False, silent=False, recorder=recorder, project_root=tmp_path
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="Edit File src/foo.py"),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "cancelled"
+    assert recorder.permissions == [
+        {
+            "title": "Edit File src/foo.py",
+            "kind": "edit",
+            "outcome": "denied",
+            "source": "non-interactive",
+            "reason": "stdin/stderr is not a TTY",
+        }
+    ]
+    assert client.permission_stats == PermissionStats(approved=0, denied=1)
+    notice = err_stream.getvalue()
+    assert "Denied" in notice
+    assert "not a TTY" in notice
+
+
+@pytest.mark.asyncio
+async def test_non_interactive_deny_notice_suppressed_in_json_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_tty_streams(monkeypatch, stdin_tty=False, stderr_tty=False)
+    err_stream = StringIO()
+    monkeypatch.setattr(
+        "acpterm.acp_agent._err_console",
+        Console(
+            file=err_stream,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+    monkeypatch.setattr(
+        "acpterm.acp_agent.Confirm.ask",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not prompt")),
+    )
+    client = AgentClient(
+        silent=False,
+        output_format="json",
+        json_strict=True,
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="Edit File src/foo.py"),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "cancelled"
+    assert err_stream.getvalue() == ""
+
+
+def test_can_prompt_interactively_requires_both_tty_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from acpterm.acp_agent import _can_prompt_interactively
+
+    _install_tty_streams(monkeypatch, stdin_tty=True, stderr_tty=True)
+    assert _can_prompt_interactively() is True
+
+    _install_tty_streams(monkeypatch, stdin_tty=True, stderr_tty=False)
+    assert _can_prompt_interactively() is False
+
+    monkeypatch.setattr("sys.stdin", None)
+    assert _can_prompt_interactively() is False
+
+    def closed_stream() -> object:
+        raise ValueError("I/O operation on closed file")
+
+    _install_tty_streams(monkeypatch, stdin_tty=True, stderr_tty=True)
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=closed_stream))
+    assert _can_prompt_interactively() is False
+
+
+@pytest.mark.asyncio
+async def test_non_interactive_fail_denies_with_cancelled_and_records_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_tty_streams(monkeypatch, stdin_tty=False, stderr_tty=True)
+    monkeypatch.setattr(
+        "acpterm.acp_agent.Confirm.ask",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not prompt")),
+    )
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        silent=False,
+        recorder=recorder,
+        non_interactive_permissions="fail",
+        project_root=tmp_path,
+    )
+    options = [
+        _make_option("allow-once", kind="allow_once"),
+        _make_option("reject-once", kind="reject_once"),
+    ]
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="Edit File src/foo.py"),
+        options=options,
+    )
+
+    assert isinstance(resp.outcome, acp_schema.DeniedOutcome)
+    assert resp.outcome.outcome == "cancelled"
+    assert recorder.permissions == [
+        {
+            "title": "Edit File src/foo.py",
+            "kind": "edit",
+            "outcome": "denied",
+            "source": "non-interactive",
+            "reason": "stdin/stderr is not a TTY",
+        }
+    ]
+    assert client.permission_stats == PermissionStats(approved=0, denied=1)
+    error = client.permission_prompt_error
+    assert isinstance(error, PermissionPromptUnavailableError)
+    message = str(error)
+    assert message.startswith("PERMISSION_PROMPT_UNAVAILABLE:")
+    assert "Edit File src/foo.py" in message
+    assert "edit" in message
+    assert client.permission_abort_event.is_set()
+
+
+@pytest.mark.asyncio
+async def test_non_interactive_fail_preserves_first_error_on_parallel_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_tty_streams(monkeypatch, stdin_tty=False, stderr_tty=False)
+    client = AgentClient(
+        silent=False,
+        non_interactive_permissions="fail",
+        project_root=tmp_path,
+    )
+
+    await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="First request"),
+        options=[_make_option("allow")],
+    )
+    await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("execute", title="Second request"),
+        options=[_make_option("allow")],
+    )
+
+    error = client.permission_prompt_error
+    assert error is not None
+    assert "First request" in str(error)
+    assert "edit" in str(error)
+    assert "Second request" not in str(error)
+    assert client.permission_stats == PermissionStats(approved=0, denied=2)
+
+
+@pytest.mark.asyncio
+async def test_non_interactive_fail_send_prompt_aborts_and_cancels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_tty_streams(monkeypatch, stdin_tty=False, stderr_tty=True)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        silent=False,
+        recorder=recorder,
+        non_interactive_permissions="fail",
+        project_root=tmp_path,
+    )
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+    conn = _FakeConnection()
+    agent._conn = cast(Any, conn)
+    agent._session_id = "session-1"
+    agent._client = client
+
+    async def prompt_during_turn(*_args: object, **_kwargs: object) -> Any:
+        await client.request_permission(
+            session_id="s1",
+            tool_call=_make_tool_call("execute", title="Run tests"),
+            options=[_make_option("allow")],
+        )
+        await asyncio.sleep(10)
+        return _prompt_response()
+
+    conn.prompt = AsyncMock(side_effect=prompt_during_turn)
+
+    with pytest.raises(
+        PermissionPromptUnavailableError, match="PERMISSION_PROMPT_UNAVAILABLE"
+    ) as exc_info:
+        await asyncio.wait_for(agent.send_prompt("prompt"), timeout=1)
+
+    assert "Run tests" in str(exc_info.value)
+    conn.cancel.assert_awaited_once_with(session_id="session-1")
+    assert recorder.permissions == [
+        {
+            "title": "Run tests",
+            "kind": "execute",
+            "outcome": "denied",
+            "source": "non-interactive",
+            "reason": "stdin/stderr is not a TTY",
+        }
+    ]
+    assert agent.permission_stats == PermissionStats(approved=0, denied=1)
+
+
+@pytest.mark.asyncio
+async def test_non_interactive_fail_precedes_secondary_request_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_tty_streams(monkeypatch, stdin_tty=False, stderr_tty=False)
+    client = AgentClient(
+        silent=False,
+        non_interactive_permissions="fail",
+        project_root=tmp_path,
+    )
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+    conn = _FakeConnection()
+    agent._conn = cast(Any, conn)
+    agent._session_id = "session-1"
+    agent._client = client
+
+    async def prompt_then_error(*_args: object, **_kwargs: object) -> Any:
+        await client.request_permission(
+            session_id="s1",
+            tool_call=_make_tool_call("edit", title="Edit file"),
+            options=[_make_option("allow")],
+        )
+        raise RequestError(-32000, "secondary prompt failure")
+
+    conn.prompt = AsyncMock(side_effect=prompt_then_error)
+
+    with pytest.raises(PermissionPromptUnavailableError) as exc_info:
+        await agent.send_prompt("prompt")
+
+    assert "PERMISSION_PROMPT_UNAVAILABLE" in str(exc_info.value)
+    assert "Edit file" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_permission_stats_tracks_mixed_counts_and_resets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force_interactive_tty(monkeypatch)
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", lambda *_a, **_kw: False)
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        silent=False,
+        permission_mode="approve-reads",
+        recorder=recorder,
+        project_root=tmp_path,
+    )
+
+    await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("read", title="Read file"),
+        options=[_make_option("allow")],
+    )
+    await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("edit", title="Edit file"),
+        options=[_make_option("allow")],
+    )
+
+    stats = client.permission_stats
+    assert stats == PermissionStats(approved=1, denied=1)
+    assert stats.total == 2
+    assert stats.all_denied is False
+    assert PermissionStats().all_denied is False
+    assert PermissionStats(approved=0, denied=1).all_denied is True
+
+    client.reset_turn_permissions()
+    assert client.permission_stats == PermissionStats()
+    assert client.permission_stats.total == 0
+
+
+@pytest.mark.asyncio
+async def test_permission_stats_reset_at_start_of_each_send_prompt_turn(
+    tmp_path: Path,
+) -> None:
+    client = AgentClient(auto_approve=True, silent=False, project_root=tmp_path)
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+    conn = _FakeConnection()
+    agent._conn = cast(Any, conn)
+    agent._session_id = "session-1"
+    agent._client = client
+    calls = 0
+
+    async def prompt_side_effect(*_args: object, **_kwargs: object) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await client.request_permission(
+                session_id="s1",
+                tool_call=_make_tool_call("edit", title="Edit file"),
+                options=[_make_option("allow")],
+            )
+        return _prompt_response()
+
+    conn.prompt = AsyncMock(side_effect=prompt_side_effect)
+
+    await agent.send_prompt("first")
+    assert agent.permission_stats == PermissionStats(approved=1, denied=0)
+
+    await agent.send_prompt("second")
+    assert agent.permission_stats == PermissionStats(approved=0, denied=0)
 
 
 @pytest.mark.asyncio
@@ -2297,6 +2660,7 @@ class _FakeConnection:
         self.fork_session = AsyncMock()
         self.new_session = AsyncMock()
         self.prompt = AsyncMock()
+        self.cancel = AsyncMock()
         self.set_config_option = AsyncMock()
         self.set_session_mode = AsyncMock()
         self.delete_session = AsyncMock()
@@ -7626,6 +7990,7 @@ async def test_fail_closed_prompt_defaults_to_false_and_denies(
         calls.append((prompt, kwargs))
         return False
 
+    _force_interactive_tty(monkeypatch)
     monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", decline)
     recorder = TranscriptRecorder("prompt")
     client = AgentClient(silent=False, recorder=recorder, project_root=tmp_path)
@@ -7734,6 +8099,7 @@ async def test_permission_mode_approve_reads_prompts_for_non_read(
         calls.append(kwargs)
         return approved
 
+    _force_interactive_tty(monkeypatch)
     monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", answer)
     client = AgentClient(
         permission_mode="approve-reads",
@@ -8119,6 +8485,7 @@ async def test_request_permission_lock_serializes_concurrent_prompts(
 
     monkeypatch.setattr("acpterm.acp_agent._console", _RecordingConsole())
     monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", yielding_hook)
+    _force_interactive_tty(monkeypatch)
     monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", fake_confirm)
     client = AgentClient(
         silent=False,

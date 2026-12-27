@@ -31,9 +31,11 @@ from .acp_agent import (
     _supports_session_title,
     ACPAgent,
     AgentClient,
+    PermissionPromptUnavailableError,
+    PermissionStats,
     validate_config_option_value,
 )
-from .config import OutputFormat, PermissionMode
+from .config import NonInteractivePermissions, OutputFormat, PermissionMode
 from .output import SessionUpdate
 from .transcript import TranscriptRecorder
 
@@ -50,7 +52,11 @@ class ExitCode(IntEnum):
     INTERRUPTED = 130
 
 
-app = typer.Typer(name="acpterm", no_args_is_help=True)
+app = typer.Typer(
+    name="acpterm",
+    no_args_is_help=True,
+    epilog="Permission policy option: --non-interactive-permissions (deny|fail).",
+)
 _console = Console(highlight=False)
 _err_console = Console(stderr=True, highlight=False, soft_wrap=True)
 
@@ -150,6 +156,17 @@ def _resolve_permission_mode(
         return None
     if cli_mode is not None:
         return cli_mode
+    return config_default
+
+
+def _resolve_non_interactive_permissions(
+    cli_policy: NonInteractivePermissions | None,
+    *,
+    config_default: NonInteractivePermissions,
+) -> NonInteractivePermissions:
+    """Resolve the non-interactive permission policy (CLI overrides config)."""
+    if cli_policy is not None:
+        return cli_policy
     return config_default
 
 
@@ -380,6 +397,13 @@ def callback(
             help="Suppress read-like tool output and fs/read_text_file payloads in text and json modes",
         ),
     ] = None,
+    non_interactive_permissions: Annotated[
+        Literal["deny", "fail"] | None,
+        typer.Option(
+            "--non-interactive-permissions",
+            help="Policy when interactive permission prompting is unavailable (deny or fail)",
+        ),
+    ] = None,
 ) -> None:
     selected_permission_flags = [
         label
@@ -407,8 +431,13 @@ def callback(
 
     from .config import Config
 
+    config = Config.load()
     effective_format = _resolve_output_format(
-        output_format, config_default=Config.load().format
+        output_format, config_default=config.format
+    )
+    effective_non_interactive_permissions = _resolve_non_interactive_permissions(
+        non_interactive_permissions,
+        config_default=config.non_interactive_permissions,
     )
     if json_strict and effective_format != "json":
         raise typer.BadParameter(
@@ -450,6 +479,7 @@ def callback(
     ctx.obj["format"] = output_format
     ctx.obj["json_strict"] = json_strict
     ctx.obj["suppress_reads"] = suppress_reads
+    ctx.obj["non_interactive_permissions"] = effective_non_interactive_permissions
 
 
 def _export_transcript(
@@ -471,6 +501,20 @@ def _export_transcript(
     except Exception as e:
         _emit_error(f"Failed to export transcript: {e}", quiet=quiet)
         return False
+
+
+def _accumulate_permission_stats(
+    total: PermissionStats,
+    agent: object,
+) -> PermissionStats:
+    """Add an agent's per-turn permission stats to the invocation total."""
+    stats = getattr(agent, "permission_stats", None)
+    if not isinstance(stats, PermissionStats):
+        return total
+    return PermissionStats(
+        approved=total.approved + stats.approved,
+        denied=total.denied + stats.denied,
+    )
 
 
 async def _run_prompt(
@@ -498,6 +542,7 @@ async def _run_prompt(
     output_format: OutputFormat | None = None,
     json_strict: bool = False,
     suppress_reads: bool | None = None,
+    non_interactive_permissions: NonInteractivePermissions | None = None,
 ) -> None:
     from .config import Config
     from .hooks import HookDefinition, HookEvent, run_hooks
@@ -512,6 +557,10 @@ async def _run_prompt(
     )
     effective_suppress_reads = _resolve_suppress_reads(
         suppress_reads, config_default=config.suppress_reads
+    )
+    effective_non_interactive_permissions = _resolve_non_interactive_permissions(
+        non_interactive_permissions,
+        config_default=config.non_interactive_permissions,
     )
     quiet = effective_format != "text"
     hooks = list(config.hooks)
@@ -543,6 +592,7 @@ async def _run_prompt(
         session_name=session_name,
         auto_approve=effective_permission_mode == "approve-all",
         permission_mode=effective_permission_mode,
+        non_interactive_permissions=effective_non_interactive_permissions,
         verbose=verbose,
         read_only=read_only,
         transcript_recorder=recorder,
@@ -599,12 +649,17 @@ async def _run_prompt(
 
         import time
 
+        permission_stats = PermissionStats()
         start_time = time.monotonic()
         try:
             stop_reason = await agent.send_prompt(prompt_text, resources=resources)
+        except PermissionPromptUnavailableError as e:
+            _emit_error(e, quiet=quiet)
+            raise typer.Exit(code=ExitCode.PERMISSION_DENIED) from None
         except (ValueError, RuntimeError, RequestError, OSError) as e:
             _emit_error(e, quiet=quiet)
             raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from None
+        permission_stats = _accumulate_permission_stats(permission_stats, agent)
         duration_seconds = time.monotonic() - start_time
         if recorder:
             recorder.set_duration(duration_seconds)
@@ -636,9 +691,13 @@ async def _run_prompt(
                     )
                 try:
                     await agent.send_prompt(next_prompt)
+                except PermissionPromptUnavailableError as e:
+                    _emit_error(e, quiet=quiet)
+                    raise typer.Exit(code=ExitCode.PERMISSION_DENIED) from None
                 except (ValueError, RuntimeError, RequestError, OSError) as e:
                     _emit_error(e, quiet=quiet)
                     raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from None
+                permission_stats = _accumulate_permission_stats(permission_stats, agent)
                 if recorder:
                     recorder.set_duration(time.monotonic() - start_time)
                     if export:
@@ -654,6 +713,9 @@ async def _run_prompt(
                     )
             elif not hooks:
                 _export_transcript(export, recorder, announce=True, quiet=quiet)
+
+        if permission_stats.all_denied:
+            raise typer.Exit(code=ExitCode.PERMISSION_DENIED)
     except (KeyboardInterrupt, asyncio.CancelledError):
         if not quiet:
             _console.print(
@@ -2272,6 +2334,7 @@ def prompt(
             output_format=cli_format,
             json_strict=ctx.obj.get("json_strict", False),
             suppress_reads=ctx.obj.get("suppress_reads"),
+            non_interactive_permissions=ctx.obj.get("non_interactive_permissions"),
         )
     )
 
