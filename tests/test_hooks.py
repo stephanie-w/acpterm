@@ -181,6 +181,82 @@ async def test_approval_log_only_when_verbose(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("verbose", "expect_chatter"),
+    [
+        pytest.param(False, False, id="non-verbose"),
+        pytest.param(True, True, id="verbose"),
+    ],
+)
+async def test_permission_hook_evaluation_logs_only_when_verbose(
+    verbose: bool,
+    expect_chatter: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skipped, evaluating, and fallback chatter follows the verbose flag."""
+    stream = _capture_console(monkeypatch)
+    hooks = [
+        HookDefinition(
+            name="skipped",
+            on="permission",
+            condition="kind == 'never'",
+            run="exit 0",
+        ),
+        *_permission_hooks("printf 'not whitelisted' >&2; exit 2"),
+    ]
+
+    result = await evaluate_permission_hook(
+        _permission_event(tmp_path), hooks, verbose=verbose
+    )
+
+    assert result == PermissionHookResult(
+        code=2, hook_label="hook-0", reason="not whitelisted"
+    )
+    output = stream.getvalue()
+    if expect_chatter:
+        assert "Skipped 'skipped'" in output
+        assert "Evaluating permission hook 'hook-0'" in output
+        assert "Fallback requested by hook 'hook-0': not whitelisted" in output
+    else:
+        assert output == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "expected_reason_fragment"),
+    [
+        (
+            "printf '[blue]not whitelisted[/blue]' >&2; exit 2",
+            ": [blue]not whitelisted[/blue]",
+        ),
+        ("exit 2", None),
+    ],
+    ids=["with-reason", "without-reason"],
+)
+async def test_fallback_verbose_log_appends_reason_only_when_present(
+    command: str,
+    expected_reason_fragment: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verbose fallback logs escape and surface stderr only when non-empty."""
+    stream = _capture_console(monkeypatch)
+
+    result = await run_permission_hook(
+        _permission_event(tmp_path), _permission_hooks(command), verbose=True
+    )
+
+    assert result == 2
+    output = stream.getvalue()
+    assert "Fallback requested by hook 'hook-0'" in output
+    if expected_reason_fragment is None:
+        assert "Fallback requested by hook 'hook-0':" not in output
+    else:
+        assert expected_reason_fragment in output
+
+
+@pytest.mark.asyncio
 async def test_denial_log_stays_visible_when_silent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -203,7 +279,13 @@ async def test_denial_log_stays_visible_when_silent(
         ("exit 1", 1, None),
         ("printf 'blocked rm' >&2; exit 1", 1, "blocked rm"),
         ("exit 2", 2, None),
-        ("printf 'ignored' >&2; exit 2", 2, None),
+        ("printf 'not in allowlist' >&2; exit 2", 2, "not in allowlist"),
+        (
+            "printf '\\033[31mline1\\033[0m\\nline2\\t\\007' >&2; exit 2",
+            2,
+            "line1 line2",
+        ),
+        ("printf ' \\n\\t ' >&2; exit 2", 2, None),
         ("exit 42", 1, "exited with unexpected code 42"),
         (
             "printf 'bad policy' >&2; exit 42",
@@ -217,7 +299,9 @@ async def test_denial_log_stays_visible_when_silent(
         "deny-without-stderr",
         "deny-with-stderr",
         "fallback",
-        "fallback-ignores-stderr",
+        "fallback-with-stderr",
+        "fallback-sanitizes-stderr",
+        "fallback-blank-stderr",
         "unexpected-without-stderr",
         "unexpected-with-stderr",
         "blank-stderr",

@@ -8459,6 +8459,247 @@ async def test_request_permission_sanitizes_control_chars(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("verbose", "silent", "expected_verbose"),
+    [
+        pytest.param(False, False, False, id="default"),
+        pytest.param(True, False, True, id="verbose"),
+        pytest.param(True, True, False, id="silent-overrides-verbose"),
+    ],
+)
+async def test_run_permission_hooks_forwards_verbose_only_when_enabled(
+    verbose: bool,
+    silent: bool,
+    expected_verbose: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, bool] = {}
+
+    async def capture(_event: Any, _hooks: Any, *, verbose: bool = False) -> None:
+        captured["verbose"] = verbose
+
+    monkeypatch.setattr("acpterm.hooks.evaluate_permission_hook", capture)
+    client = AgentClient(
+        verbose=verbose,
+        silent=silent,
+        auto_approve=True,
+        permission_hooks=[HookDefinition(name="capture", on="permission")],
+        project_root=tmp_path,
+    )
+
+    await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call("execute", title="Run tool"),
+        options=[_make_option("allow")],
+    )
+
+    assert captured["verbose"] is expected_verbose
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("verbose", "expect_chatter"),
+    [
+        pytest.param(False, False, id="default"),
+        pytest.param(True, True, id="verbose"),
+    ],
+)
+async def test_interactive_permission_prompt_gates_hook_logs_by_verbose(
+    verbose: bool,
+    expect_chatter: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, _err = _capture_agent_consoles(monkeypatch)
+    hook_stream = StringIO()
+    monkeypatch.setattr(
+        "acpterm.hooks._console",
+        Console(
+            file=hook_stream,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+    _force_interactive_tty(monkeypatch)
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", lambda *_a, **_kw: False)
+    client = AgentClient(
+        verbose=verbose,
+        silent=False,
+        permission_hooks=[
+            HookDefinition(
+                name="fallback-hook",
+                on="permission",
+                run="printf 'needs review' >&2; exit 2",
+            )
+        ],
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call(
+            "execute",
+            title="Run shell",
+            name="bash",
+            raw_input={"command": "cat pyproject.toml"},
+        ),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "cancelled"
+    hooks_output = hook_stream.getvalue()
+    prompt_output = out.getvalue()
+    assert "── [perm] ──" in prompt_output
+    assert "Hook (fallback-hook): needs review" in prompt_output
+    if expect_chatter:
+        assert "Evaluating permission hook 'fallback-hook'" in hooks_output
+        assert (
+            "Fallback requested by hook 'fallback-hook': needs review" in hooks_output
+        )
+    else:
+        assert hooks_output == ""
+
+
+@pytest.mark.asyncio
+async def test_interactive_prompt_sanitizes_untrusted_fields_and_fallback_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream = StringIO()
+    monkeypatch.setattr(
+        "acpterm.acp_agent._console",
+        Console(
+            file=stream,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+    hook_stream = StringIO()
+    monkeypatch.setattr(
+        "acpterm.hooks._console",
+        Console(
+            file=hook_stream,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+    _force_interactive_tty(monkeypatch)
+    at_prompt: list[str] = []
+
+    def confirm(_prompt: str, **_kwargs: object) -> bool:
+        at_prompt.append(stream.getvalue())
+        return False
+
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", confirm)
+    client = AgentClient(
+        silent=False,
+        permission_hooks=[
+            HookDefinition(
+                name="safe\x1b[31m[red]hook",
+                on="permission",
+                run="printf '\\033[31m[blue]blocked\\033[0m\\nneeds review' >&2; exit 2",
+            )
+        ],
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call(
+            "exec\x07ute",
+            title="Run [red]shell[/red]\x1b",
+            name="ba\x1bsh",
+            raw_input={
+                "command": "cat [bold]pyproject.toml[/bold]\x1b",
+                "path": "src/[red]app.py[/red]\x1b",
+            },
+        ),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "cancelled"
+    text = stream.getvalue()
+    assert at_prompt == [text]
+    assert "── [perm] ──" in text
+    assert "Run [red]shell[/red]\\x1b" in text
+    assert "[ba\\x1bsh]" in text
+    assert "(exec\\x07ute)" in text
+    assert "Command: cat [bold]pyproject.toml[/bold]\\x1b" in text
+    assert "Path:    src/[red]app.py[/red]\\x1b" in text
+    assert "Hook (safe\\x1b[31m[red]hook):" in text
+    assert "[blue]blocked needs review" in text
+    assert "\x1b" not in text
+    assert "\x07" not in text
+    assert hook_stream.getvalue() == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("silent", "output_format"),
+    [
+        pytest.param(True, "text", id="silent"),
+        pytest.param(False, "json", id="json"),
+        pytest.param(False, "quiet", id="quiet"),
+    ],
+)
+async def test_silent_and_non_text_output_suppress_permission_chrome(
+    silent: bool,
+    output_format: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out, err = _capture_agent_consoles(monkeypatch)
+    hook_stream = StringIO()
+    monkeypatch.setattr(
+        "acpterm.hooks._console",
+        Console(
+            file=hook_stream,
+            width=200,
+            force_terminal=False,
+            color_system=None,
+            highlight=False,
+        ),
+    )
+    _force_interactive_tty(monkeypatch)
+    monkeypatch.setattr("acpterm.acp_agent.Confirm.ask", lambda *_a, **_kw: False)
+    client = AgentClient(
+        silent=silent,
+        output_format=output_format,
+        auto_approve=True,
+        permission_hooks=[
+            HookDefinition(
+                name="fallback-hook",
+                on="permission",
+                run="printf 'needs review' >&2; exit 2",
+            )
+        ],
+        project_root=tmp_path,
+    )
+
+    resp = await client.request_permission(
+        session_id="s1",
+        tool_call=_make_tool_call(
+            "execute",
+            title="Run shell",
+            name="bash",
+            raw_input={"command": "cat pyproject.toml"},
+        ),
+        options=[_make_option("allow")],
+    )
+
+    assert resp.outcome.outcome == "selected"
+    assert out.getvalue() == ""
+    assert err.getvalue() == ""
+    assert hook_stream.getvalue() == ""
+
+
+@pytest.mark.asyncio
 async def test_request_permission_lock_serializes_concurrent_prompts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -8511,13 +8752,13 @@ async def test_request_permission_lock_serializes_concurrent_prompts(
         "cancelled",
     ]
     assert events == [
-        "print:first",
         "hook-start:first",
         "hook-end:first",
+        "print:first",
         "ask",
-        "print:second",
         "hook-start:second",
         "hook-end:second",
+        "print:second",
         "ask",
     ]
 

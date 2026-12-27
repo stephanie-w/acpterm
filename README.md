@@ -560,8 +560,10 @@ acpterm -a opencode prompt -E "refactor code" -p "python3 scripts/permission_pol
 
 * **Exit Code 0**: Auto-Approve (Allowed)
 * **Exit Code 1**: Auto-Deny (Cancelled)
-* **Exit Code 2**: Fallback (Interactive terminal prompt)
+* **Exit Code 2**: Fallback (Interactive terminal prompt). Any sanitized `stderr` written by the hook is displayed as fallback context above the interactive prompt, and the prompt frames the exact tool, kind, command, and target path being approved.
 * **Any Other Exit Code or Execution Error**: Fail-closed (Auto-Deny) — a hook that crashes, cannot be launched, or exits unexpectedly never falls through to `--yes`, silent auto-approval, or an interactive prompt.
+
+Permission hook evaluation and fallback trace logs (such as `Evaluating permission hook ...` and `Fallback requested by hook ...`) are gated behind `--verbose`; denials, unexpected exit warnings, and launch errors remain visible without it.
 
 Tool Call Hooks (`"on": "tool_call"`):
 

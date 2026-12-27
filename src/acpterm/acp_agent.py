@@ -1106,6 +1106,72 @@ class AgentClient:
             )
         )
 
+    def _permission_display_parts(
+        self, title: str, name: str | None, kind_str: str
+    ) -> tuple[str, str, str]:
+        """Sanitize and escape permission fields for terminal chrome."""
+        safe_title = escape(_sanitize_terminal_text(title))
+        name_suffix = f" {_tag(_sanitize_terminal_text(name))}" if name else ""
+        safe_kind = escape(_sanitize_terminal_text(kind_str))
+        return safe_title, name_suffix, safe_kind
+
+    def _print_permission_header(
+        self, title: str, name: str | None, kind_str: str
+    ) -> None:
+        """Print the compact permission header used outside interactive prompts."""
+        if not self._show_chrome:
+            return
+        safe_title, name_suffix, safe_kind = self._permission_display_parts(
+            title, name, kind_str
+        )
+        _console.print(
+            f"\n{_tag('perm', 'yellow')} {safe_title}{name_suffix} "
+            f"[dim]({safe_kind})[/dim]"
+        )
+
+    def _print_permission_request(
+        self, title: str, name: str | None, kind_str: str
+    ) -> None:
+        """Identify a hook-denied request without duplicating the ``[perm]`` tag."""
+        if not self._show_chrome:
+            return
+        safe_title, name_suffix, safe_kind = self._permission_display_parts(
+            title, name, kind_str
+        )
+        _console.print(f"[dim]  Request: {safe_title}{name_suffix} ({safe_kind})[/dim]")
+
+    def _print_interactive_permission_prompt(
+        self,
+        *,
+        title: str,
+        name: str | None,
+        kind_str: str,
+        command: str,
+        target_path: str,
+        hook_result: PermissionHookResult | None,
+    ) -> None:
+        """Print the framed permission block immediately before confirmation."""
+        if not self._show_chrome:
+            return
+        safe_title, name_suffix, safe_kind = self._permission_display_parts(
+            title, name, kind_str
+        )
+        lines = [
+            f"\n[yellow]── \\[perm] ──[/yellow] [bold]{safe_title}[/bold]"
+            f"{name_suffix} [dim]({safe_kind})[/dim]"
+        ]
+        if command:
+            safe_command = escape(_sanitize_terminal_text(command))
+            lines.append(f"  [bold]Command:[/bold] {safe_command}")
+        if target_path:
+            safe_path = escape(_sanitize_terminal_text(target_path))
+            lines.append(f"  [bold]Path:[/bold]    {safe_path}")
+        if hook_result is not None and hook_result.code == 2 and hook_result.reason:
+            safe_hook_label = escape(_sanitize_terminal_text(hook_result.hook_label))
+            safe_reason = escape(hook_result.reason)
+            lines.append(f"  [dim]Hook ({safe_hook_label}):[/dim] {safe_reason}")
+        _console.print("\n".join(lines))
+
     async def _run_permission_hooks(
         self,
         session_id: str,
@@ -1136,7 +1202,9 @@ class AgentClient:
             },
         )
         return await evaluate_permission_hook(
-            event, self._permission_hooks, verbose=not self._silent
+            event,
+            self._permission_hooks,
+            verbose=self._verbose and not self._silent,
         )
 
     async def request_permission(
@@ -1173,17 +1241,11 @@ class AgentClient:
             if tool_call.content is not None
             else (cached.content if cached else None)
         )
+        command = _permission_command(raw_input)
         target_path = _permission_path(tool_call, raw_input, locations=locations)
 
         async with self._permission_prompt_lock:
-            if self._show_chrome:
-                safe_title = escape(_sanitize_terminal_text(title))
-                name_suffix = f" {_tag(_sanitize_terminal_text(name))}" if name else ""
-                safe_kind = escape(_sanitize_terminal_text(kind_str))
-                _console.print(
-                    f"\n[yellow][perm][/yellow] {safe_title}{name_suffix} "
-                    f"[dim]({safe_kind})[/dim]"
-                )
+            hook_result: PermissionHookResult | None = None
 
             # In read-only mode, auto-approve non-mutating reads without prompting.
             # Registered permission hooks still get the first say so policies such as
@@ -1201,8 +1263,10 @@ class AgentClient:
                     )
                     if hook_result is not None:
                         if hook_result.code == 0:
+                            self._print_permission_header(title, name, kind_str)
                             return self._permission_response(title, kind_str, options)
                         if hook_result.code not in (0, 2):
+                            self._print_permission_request(title, name, kind_str)
                             return self._deny_response(
                                 title,
                                 kind_str,
@@ -1210,6 +1274,7 @@ class AgentClient:
                                 source=hook_result.hook_label,
                                 reason=hook_result.reason,
                             )
+                self._print_permission_header(title, name, kind_str)
                 if self._show_chrome:
                     _console.print("[dim]  Auto-approved (read-only safe)[/dim]")
                 return self._permission_response(title, kind_str, options)
@@ -1221,7 +1286,6 @@ class AgentClient:
             # auto-approval, and the interactive prompt must never approve anything
             # else.
             if self._read_only:
-                hook_result = None
                 if (
                     self._read_only_delegate_execute
                     and kind_str == "execute"
@@ -1237,16 +1301,26 @@ class AgentClient:
                         content=content,
                     )
                     if hook_result is not None and hook_result.code == 0:
+                        self._print_permission_header(title, name, kind_str)
                         return self._permission_response(title, kind_str, options)
+                hook_denied = (
+                    hook_result
+                    if hook_result is not None and hook_result.code not in (0, 2)
+                    else None
+                )
+                if hook_denied is not None:
+                    self._print_permission_request(title, name, kind_str)
+                else:
+                    self._print_permission_header(title, name, kind_str)
                 if self._show_chrome:
                     _console.print("[dim]  Denied (read-only)[/dim]")
-                if hook_result is not None and hook_result.code not in (0, 2):
+                if hook_denied is not None:
                     return self._deny_response(
                         title,
                         kind_str,
                         options,
-                        source=hook_result.hook_label,
-                        reason=hook_result.reason,
+                        source=hook_denied.hook_label,
+                        reason=hook_denied.reason,
                     )
                 return self._deny_response(title, kind_str, options, source="read_only")
 
@@ -1263,10 +1337,12 @@ class AgentClient:
                 )
                 if hook_result is not None:
                     if hook_result.code == 0:
+                        self._print_permission_header(title, name, kind_str)
                         return self._permission_response(title, kind_str, options)
                     # A broken hook now returns 1 too, so anything but an explicit
                     # fallback must deny rather than silently reach --yes or the prompt.
                     if hook_result.code not in (0, 2):
+                        self._print_permission_request(title, name, kind_str)
                         return self._deny_response(
                             title,
                             kind_str,
@@ -1276,6 +1352,7 @@ class AgentClient:
                         )
 
             if self._permission_mode == "deny-all":
+                self._print_permission_header(title, name, kind_str)
                 if self._show_chrome:
                     _console.print("[dim]  Denied (--deny-all)[/dim]")
                 return self._deny_response(
@@ -1284,6 +1361,7 @@ class AgentClient:
 
             if self._permission_mode == "approve-reads":
                 if is_read_safe:
+                    self._print_permission_header(title, name, kind_str)
                     if self._show_chrome:
                         _console.print("[dim]  Auto-approved (--approve-reads)[/dim]")
                     return self._permission_response(title, kind_str, options)
@@ -1296,6 +1374,7 @@ class AgentClient:
                 or self._auto_approve
                 or self._silent
             ):
+                self._print_permission_header(title, name, kind_str)
                 if self._show_chrome:
                     _console.print("[dim]  Auto-approved (--yes)[/dim]")
                 return self._permission_response(title, kind_str, options)
@@ -1329,6 +1408,17 @@ class AgentClient:
                     source="non-interactive",
                     reason=non_interactive_reason,
                 )
+
+            # Print the framed request after hooks finish so no await can
+            # interleave tool-progress updates between the request and prompt.
+            self._print_interactive_permission_prompt(
+                title=title,
+                name=name,
+                kind_str=kind_str,
+                command=command,
+                target_path=target_path,
+                hook_result=hook_result,
+            )
 
             # On a TTY stdin, Confirm.ask can still fail with EOFError when the
             # stream closes; Ctrl-C raises KeyboardInterrupt. Both fail closed.

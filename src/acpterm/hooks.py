@@ -348,7 +348,7 @@ async def evaluate_permission_hook(
 
     Returns:
         PermissionHookResult | None: The first matching hook's decision
-        (0 = allow, 1 = deny, 2 = fallback) with its label and sanitized denial
+        (0 = allow, 1 = deny, 2 = fallback) with its label and sanitized stderr
         reason, or None if no matching hook produced one. Any other exit code,
         or a failure to launch/communicate with the hook, is treated as a deny
         (1) so a broken policy fails closed.
@@ -443,11 +443,16 @@ async def evaluate_permission_hook(
                         code=1, hook_label=hook_label, reason=reason
                     )
                 if proc.returncode == 2:
+                    reason = _sanitize_hook_reason(_stderr)
                     if verbose:
+                        reason_suffix = f": {escape(reason)}" if reason else ""
                         _console.print(
-                            f"[dim][perm:fallback][/dim] Fallback requested by hook '{safe_label}'"
+                            f"[dim][perm:fallback][/dim] Fallback requested by hook "
+                            f"'{safe_label}'{reason_suffix}"
                         )
-                    return PermissionHookResult(code=2, hook_label=hook_label)
+                    return PermissionHookResult(
+                        code=2, hook_label=hook_label, reason=reason
+                    )
 
                 stderr_reason = _sanitize_hook_reason(_stderr)
                 reason_text = f"exited with unexpected code {proc.returncode}"
