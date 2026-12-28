@@ -42,6 +42,7 @@ review base="main" target="HEAD" agent=default_agent out="":
     cmd=(acpterm "${args[@]}" prompt "${prompt_args[@]}"
       "Review this branch diff for bugs, edge cases, missing tests, and regressions. Cite file:line and group by severity. {{no_subagents}}")
     if [[ -n "{{out}}" ]]; then
+      echo "Reviewing {{base}}...{{target}} -> {{out}}..." >&2
       git diff "{{base}}...{{target}}" | "${cmd[@]}" > "{{out}}"
       echo "Review written to {{out}}" >&2
     else
@@ -118,7 +119,8 @@ fork-with from persona task agent=default_agent:
 [arg('base', long='base', short='b', help='Base git ref to diff against')]
 [arg('out', long='out', short='o', help='Output Markdown file path')]
 [arg('agent', long='agent', short='a', help='Override ACP agent (defaults to config default_agent)')]
-pr-body base="main" out="/tmp/pr-body.md" agent=default_agent:
+[arg('quiet', long='quiet', short='q', value='true', help='Write only to file without echoing to terminal')]
+pr-body base="main" out="/tmp/pr-body.md" agent=default_agent quiet="":
     #!/usr/bin/env bash
     set -euo pipefail
     args=(--format quiet)
@@ -131,16 +133,22 @@ pr-body base="main" out="/tmp/pr-body.md" agent=default_agent:
       [[ -f "{{explore_hook}}" ]] && prompt_args+=(-p "python3 \"{{explore_hook}}\"")
     fi
     [[ -n "{{agent}}" ]] && args+=(-a "{{agent}}")
-    {
+    [[ -z "{{quiet}}" ]] && echo "Drafting PR body ({{base}}..HEAD) -> {{out}}..." >&2
+    payload() {
       git log "{{base}}..HEAD" --oneline
       echo "---"
       git diff --stat "{{base}}...HEAD"
       echo "---"
       git diff "{{base}}...HEAD"
-    } | acpterm "${args[@]}" prompt "${prompt_args[@]}" \
-      "Write a concise PR description in Markdown (Summary, Key Changes, Verification) based on this branch. Output only the Markdown body. {{no_subagents}}" \
-      > "{{out}}"
-    echo "PR body written to {{out}}" >&2
+    }
+    cmd=(acpterm "${args[@]}" prompt "${prompt_args[@]}"
+      "Write a concise PR description in Markdown (Summary, Key Changes, Verification) based on this branch. Output only the Markdown body. {{no_subagents}}")
+    if [[ -n "{{quiet}}" ]]; then
+      payload | "${cmd[@]}" > "{{out}}"
+    else
+      payload | "${cmd[@]}" | tee "{{out}}"
+      echo "PR body written to {{out}}" >&2
+    fi
 
 # Triage a GitHub issue against the current repository
 [arg('issue', pattern='^\d+$', help='GitHub issue number')]
