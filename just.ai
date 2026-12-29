@@ -142,7 +142,7 @@ pr-body base="main" out="/tmp/pr-body.md" agent=default_agent quiet="":
       git diff "{{base}}...HEAD"
     }
     cmd=(acpterm "${args[@]}" prompt "${prompt_args[@]}"
-      "Write a concise PR description in Markdown (Summary, Key Changes, Verification) based on this branch. Output only the Markdown body. {{no_subagents}}")
+      "Write a concise PR description in Markdown (Summary, Key Changes, Verification) using only the piped git log and diff on stdin; do not run shell or git commands. Output only the Markdown body. {{no_subagents}}")
     if [[ -n "{{quiet}}" ]]; then
       payload | "${cmd[@]}" > "{{out}}"
     else
