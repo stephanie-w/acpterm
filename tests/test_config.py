@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from acp import schema as acp_schema
 from pydantic import ValidationError
 import pytest
 from typer.testing import CliRunner
@@ -102,6 +103,64 @@ def test_non_interactive_permissions_load_falls_back_on_invalid(
 def test_default_agent_parsed_from_json() -> None:
     config = Config.model_validate_json('{"default_agent": "kiro"}')
     assert config.default_agent == "kiro"
+
+
+def test_mcp_servers_defaults_to_empty_list() -> None:
+    assert Config().mcp_servers == []
+    assert Config.model_validate_json("{}").mcp_servers == []
+
+
+def test_mcp_servers_parses_stdio_entry_from_json() -> None:
+    config = Config.model_validate_json(
+        '{"mcp_servers": [{"type": "stdio", "name": "x", "command": "/bin/x", '
+        '"args": [], "env": [{"name": "DEBUG", "value": "1"}]}]}'
+    )
+
+    assert len(config.mcp_servers) == 1
+    server = config.mcp_servers[0]
+    assert isinstance(server, acp_schema.McpServerStdio)
+    assert server.name == "x"
+    assert server.command == "/bin/x"
+    assert server.env == [acp_schema.EnvVariable(name="DEBUG", value="1")]
+
+
+def test_mcp_servers_round_trips_http_headers_literally() -> None:
+    config = Config.model_validate_json(
+        '{"mcp_servers": [{"type": "http", "name": "remote", '
+        '"url": "https://example.com/mcp", '
+        '"headers": [{"name": "Authorization", "value": "Bearer literal"}]}]}'
+    )
+
+    assert isinstance(config.mcp_servers[0], acp_schema.HttpMcpServer)
+    reloaded = Config.model_validate_json(config.model_dump_json())
+    assert reloaded.mcp_servers == config.mcp_servers
+    server = reloaded.mcp_servers[0]
+    assert isinstance(server, acp_schema.HttpMcpServer)
+    assert server.headers == [
+        acp_schema.HttpHeader(name="Authorization", value="Bearer literal")
+    ]
+
+
+def test_mcp_servers_skips_unknown_type_entries() -> None:
+    config = Config.model_validate_json(
+        '{"mcp_servers": ['
+        '{"type": "unknown", "name": "skip", "command": "/bin/skip", '
+        '"args": [], "env": []}, '
+        '{"type": "stdio", "name": "keep", "command": "/bin/keep", '
+        '"args": [], "env": []}'
+        "]}"
+    )
+
+    assert [server.name for server in config.mcp_servers] == ["keep"]
+    assert isinstance(config.mcp_servers[0], acp_schema.McpServerStdio)
+
+
+@pytest.mark.parametrize("value", [None, "stdio", 1, {"name": "x"}])
+def test_mcp_servers_rejects_non_list_values(value: object) -> None:
+    import json
+
+    with pytest.raises(ValidationError):
+        Config.model_validate_json(json.dumps({"mcp_servers": value}))
 
 
 def test_format_defaults_to_text() -> None:
