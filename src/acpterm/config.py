@@ -7,6 +7,7 @@ import shlex
 import shutil
 from typing import Literal
 
+from acp import schema as acp_schema
 from pydantic import BaseModel, ConfigDict, Field, field_validator, PrivateAttr
 
 from .hooks import HookDefinition
@@ -17,6 +18,38 @@ CONFIG_FILE = Path.home() / ".acpterm" / "config.json"
 type PermissionMode = Literal["approve-all", "approve-reads", "deny-all"]
 type NonInteractivePermissions = Literal["deny", "fail"]
 type OutputFormat = Literal["text", "quiet", "json"]
+type McpServer = (
+    acp_schema.McpServerStdio
+    | acp_schema.HttpMcpServer
+    | acp_schema.SseMcpServer
+    | acp_schema.AcpMcpServer
+)
+
+_MCP_SERVER_TYPES: frozenset[str] = frozenset({"stdio", "http", "sse", "acp"})
+
+
+def parse_mcp_servers(raw: object) -> list[McpServer]:
+    """Parse raw ACP MCP server entries, skipping unknown server types.
+
+    Raises:
+        ValueError: If ``raw`` is not valid for ``NewSessionRequest.mcp_servers``.
+    """
+    if isinstance(raw, list):
+        filtered: list[object] = []
+        for item in raw:
+            if isinstance(item, Mapping) and "type" in item:
+                server_type = item["type"]
+                if (
+                    not isinstance(server_type, str)
+                    or server_type not in _MCP_SERVER_TYPES
+                ):
+                    continue
+            filtered.append(item)
+        raw = filtered
+    return acp_schema.NewSessionRequest.model_validate(
+        {"cwd": "/", "mcpServers": raw}
+    ).mcp_servers
+
 
 ESSENTIAL_ENV_VARS: frozenset[str] = frozenset(
     {
@@ -126,7 +159,15 @@ class Config(BaseModel):
     default_modes: dict[str, str] = Field(default_factory=dict)
     max_prompt_chars: int = Field(default=100000)
     hooks: list[HookDefinition] = Field(default_factory=list)
+    mcp_servers: list[McpServer] = Field(default_factory=list)
     _load_failed: bool = PrivateAttr(default=False)
+
+    @field_validator("mcp_servers", mode="before")
+    @classmethod
+    def _validate_mcp_servers(cls, value: object) -> object:
+        if isinstance(value, list):
+            return parse_mcp_servers(value)
+        return value
 
     def get_agent_command(self, agent_name: str) -> list[str]:
         """Validate and resolve the full spawn command for an agent.

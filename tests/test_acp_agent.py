@@ -6875,7 +6875,102 @@ async def test_start_forwards_additional_directories_to_restored_session(
     restore.assert_awaited_once_with(
         session_id="saved-session",
         cwd=str(tmp_path.absolute()),
+        mcp_servers=None,
         additional_directories=[str(docs.resolve())],
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_forwards_mcp_servers_to_new_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    server = acp_schema.McpServerStdio(
+        name="my-tools",
+        command="/usr/local/bin/mcp-server",
+        args=["--port", "0"],
+        env=[acp_schema.EnvVariable(name="DEBUG", value="1")],
+    )
+
+    agent = ACPAgent(project_root=tmp_path, silent=True, mcp_servers=[server])
+    await agent.start(load_existing=False)
+
+    conn.new_session.assert_awaited_once_with(
+        cwd=str(tmp_path.absolute()),
+        mcp_servers=[server],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("restore_method", "capability_kwargs"),
+    [
+        pytest.param(
+            "resume_session",
+            {"resume": acp_schema.SessionResumeCapabilities()},
+            id="resume",
+        ),
+        pytest.param("load_session", {"load_session": True}, id="load"),
+    ],
+)
+async def test_start_passes_none_mcp_servers_to_restored_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restore_method: str,
+    capability_kwargs: dict[str, Any],
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(**capability_kwargs)
+    restore = getattr(conn, restore_method)
+    restore.return_value = _session_response("saved-session")
+    _install_start_harness(monkeypatch, conn)
+
+    agent = ACPAgent(project_root=tmp_path, silent=True)
+    await agent.start(target="saved-session")
+
+    assert restore.await_args is not None
+    assert restore.await_args.kwargs["mcp_servers"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("restore_method", "capability_kwargs"),
+    [
+        pytest.param(
+            "resume_session",
+            {"resume": acp_schema.SessionResumeCapabilities()},
+            id="resume",
+        ),
+        pytest.param("load_session", {"load_session": True}, id="load"),
+    ],
+)
+async def test_start_forwards_mcp_servers_to_resumed_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    restore_method: str,
+    capability_kwargs: dict[str, Any],
+) -> None:
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response(**capability_kwargs)
+    restore = getattr(conn, restore_method)
+    restore.return_value = _session_response("saved-session")
+    _install_start_harness(monkeypatch, conn)
+    server = acp_schema.HttpMcpServer(
+        name="remote-tools",
+        url="https://example.com/mcp",
+        headers=[acp_schema.HttpHeader(name="Authorization", value="Bearer literal")],
+    )
+
+    agent = ACPAgent(project_root=tmp_path, silent=True, mcp_servers=[server])
+    await agent.start(target="saved-session")
+
+    restore.assert_awaited_once_with(
+        session_id="saved-session",
+        cwd=str(tmp_path.absolute()),
+        mcp_servers=[server],
     )
 
 

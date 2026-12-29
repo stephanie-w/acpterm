@@ -56,6 +56,7 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 | `-a, --agent <name>` | ACP agent binary to spawn (falls back to `default_agent` in config) |
 | `-C, --cwd <path>` | Working directory for the agent and session lookup (default: current directory) |
 | `--add-dir <path>` | Additional workspace directory the agent may read; repeat the flag for multiple roots |
+| `--mcp-config <path>` | Path to a JSON file containing an array of MCP server definitions (relative paths resolve against `--cwd`; overrides `mcp_servers` from config) |
 | `-s, --session <name>` | Session name for `prompt` (default: `default`) |
 | `-r, --resume` | Resume the most recently used session for this project |
 | `-m, --model <id>` | Override or set the active model for the session |
@@ -76,6 +77,46 @@ writes stay confined to `--cwd`:
 
 ```bash
 acpterm -a opencode -C . --add-dir ../shared-specs --add-dir docs prompt "list the specs"
+```
+
+### MCP Servers
+
+Configure MCP servers for every session in `~/.acpterm/config.json` under
+`mcp_servers` using the ACP MCP server schema (`stdio`, `http`, `sse`, or
+`acp`; literal `env` and `headers` values are preserved):
+
+```json
+{
+  "mcp_servers": [
+    {
+      "type": "stdio",
+      "name": "my-tools",
+      "command": "/usr/local/bin/mcp-server",
+      "args": ["--port", "0"],
+      "env": [{"name": "DEBUG", "value": "1"}]
+    }
+  ]
+}
+```
+
+Pass `--mcp-config <path>` to supply a JSON array of MCP server definitions for
+one invocation. The flag replaces `mcp_servers` from config (no merging), and a
+relative path is resolved against the effective `--cwd`. The file must contain at
+least one valid MCP server entry:
+
+```json
+[
+  {
+    "type": "http",
+    "name": "remote-tools",
+    "url": "https://example.com/mcp",
+    "headers": []
+  }
+]
+```
+
+```bash
+acpterm -a opencode -C . --mcp-config ./mcp.json prompt "list available tools"
 ```
 
 ### Commands

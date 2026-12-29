@@ -1316,6 +1316,7 @@ def test_models_set_forwards_cwd(
         "gpt-test",
         False,
         additional_directories=None,
+        mcp_servers=[],
     )
 
 
@@ -1337,6 +1338,7 @@ def test_modes_set_forwards_cwd(
         "code",
         False,
         additional_directories=None,
+        mcp_servers=[],
     )
 
 
@@ -1768,6 +1770,7 @@ def test_options_set_forwards_cwd_and_add_dir(
         "high",
         False,
         additional_directories=[docs.resolve()],
+        mcp_servers=[],
     )
 
 
@@ -3374,7 +3377,7 @@ def test_add_dir_forwarded_to_model_and_mode_commands(
         *expected_args[2:],
     )
     forwarded.assert_awaited_once_with(
-        *resolved_args, additional_directories=[docs.resolve()]
+        *resolved_args, additional_directories=[docs.resolve()], mcp_servers=[]
     )
 
 
@@ -3441,6 +3444,448 @@ async def test_run_prompt_forwards_additional_directories_to_agent(
 def test_readme_documents_add_dir_option(cli_env: Path) -> None:
     readme = Path(__file__).parent.parent / "README.md"
     assert "--add-dir <path>" in readme.read_text(encoding="utf-8")
+
+
+def test_mcp_config_help_lists_option(cli_env: Path) -> None:
+    result = _invoke(["--help"])
+
+    assert result.exit_code == 0
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    collapsed = " ".join(plain_output.replace("│", " ").split())
+    assert "--mcp-config" in plain_output
+    assert "MCP server" in collapsed
+
+
+def _assert_output_contains_path(output: str, path: Path) -> None:
+    normalized = re.sub(r"[\s│]+", "", output)
+    assert re.sub(r"\s+", "", str(path)) in normalized
+
+
+def test_mcp_config_relative_path_resolves_against_effective_cwd(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    caller = tmp_path / "caller"
+    target.mkdir()
+    caller.mkdir()
+    (target / "mcp.json").write_text(
+        json.dumps(
+            [
+                {
+                    "type": "http",
+                    "name": "remote-tools",
+                    "url": "https://example.com/mcp",
+                    "headers": [],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(caller)
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--mcp-config",
+            "./mcp.json",
+            "prompt",
+            "hi",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["mcp_servers"] == [
+        acp_schema.HttpMcpServer(
+            name="remote-tools",
+            url="https://example.com/mcp",
+            headers=[],
+        )
+    ]
+
+
+def test_mcp_config_does_not_resolve_relative_path_against_process_cwd(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    caller = tmp_path / "caller"
+    target.mkdir()
+    caller.mkdir()
+    (caller / "mcp.json").write_text("[]", encoding="utf-8")
+    monkeypatch.chdir(caller)
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--mcp-config",
+            "./mcp.json",
+            "prompt",
+            "hi",
+        ]
+    )
+
+    assert result.exit_code != 0
+    _assert_output_contains_path(result.output, target / "mcp.json")
+    run_prompt.assert_not_awaited()
+
+
+@pytest.mark.parametrize("missing_kind", ["absolute", "relative"])
+def test_mcp_config_missing_file_exits_2(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing_kind: str,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    missing = (
+        tmp_path / "missing.json"
+        if missing_kind == "absolute"
+        else Path("./missing.json")
+    )
+    expected = missing if missing.is_absolute() else target / missing
+    monkeypatch.chdir(target)
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--mcp-config",
+            str(missing),
+            "prompt",
+            "hi",
+        ]
+    )
+
+    assert result.exit_code == 2
+    _assert_output_contains_path(result.output, expected)
+    assert "does not exist" in result.output
+    run_prompt.assert_not_awaited()
+
+
+def test_mcp_config_invalid_json_exits_2(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    config_path = target / "bad.json"
+    config_path.write_text("not json", encoding="utf-8")
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--mcp-config",
+            str(config_path),
+            "prompt",
+            "hi",
+        ]
+    )
+
+    assert result.exit_code == 2
+    _assert_output_contains_path(result.output, config_path)
+    assert "Invalid JSON" in result.output
+    run_prompt.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("content", "label"),
+    [
+        ("{}", "object"),
+        ("[]", "empty"),
+        ('[{"type": "unknown", "name": "skip"}]', "unknown-only"),
+        ('[{"type": "http", "name": "missing-fields"}]', "malformed-entry"),
+        ("[NaN]", "nan"),
+    ],
+    ids=["object", "empty", "unknown-only", "malformed-entry", "nan"],
+)
+def test_mcp_config_invalid_contents_exit_2(
+    cli_env: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    content: str,
+    label: str,
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    config_path = target / f"{label}.json"
+    config_path.write_text(content, encoding="utf-8")
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--mcp-config",
+            str(config_path),
+            "prompt",
+            "hi",
+        ]
+    )
+
+    assert result.exit_code == 2
+    _assert_output_contains_path(result.output, config_path)
+    run_prompt.assert_not_awaited()
+
+
+def test_mcp_config_invalid_utf8_exits_2(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    config_path = target / "bad-encoding.json"
+    config_path.write_bytes(b"\xff\xfe\x00")
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--mcp-config",
+            str(config_path),
+            "prompt",
+            "hi",
+        ]
+    )
+
+    assert result.exit_code == 2
+    _assert_output_contains_path(result.output, config_path)
+    run_prompt.assert_not_awaited()
+
+
+def test_mcp_config_path_is_directory_exits_2(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    directory = target / "mcp-dir"
+    directory.mkdir()
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--mcp-config",
+            str(directory),
+            "prompt",
+            "hi",
+        ]
+    )
+
+    assert result.exit_code == 2
+    _assert_output_contains_path(result.output, directory)
+    collapsed = " ".join(result.output.replace("│", " ").split())
+    assert "is a directory" in collapsed
+    run_prompt.assert_not_awaited()
+
+
+def test_mcp_config_overrides_config_mcp_servers(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    (cli_env / "config.json").write_text(
+        json.dumps(
+            {
+                "mcp_servers": [
+                    {
+                        "type": "stdio",
+                        "name": "config-tools",
+                        "command": "/bin/config-tools",
+                        "args": [],
+                        "env": [],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    flag_path = target / "mcp.json"
+    flag_path.write_text(
+        json.dumps(
+            [
+                {
+                    "type": "http",
+                    "name": "flag-tools",
+                    "url": "https://example.com/mcp",
+                    "headers": [],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--mcp-config",
+            str(flag_path),
+            "prompt",
+            "hi",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["mcp_servers"] == [
+        acp_schema.HttpMcpServer(
+            name="flag-tools",
+            url="https://example.com/mcp",
+            headers=[],
+        )
+    ]
+
+
+def test_mcp_config_uses_config_servers_without_flag(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    (cli_env / "config.json").write_text(
+        json.dumps(
+            {
+                "mcp_servers": [
+                    {
+                        "type": "stdio",
+                        "name": "config-tools",
+                        "command": "/bin/config-tools",
+                        "args": ["--port", "0"],
+                        "env": [{"name": "DEBUG", "value": "1"}],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    run_prompt = AsyncMock()
+    monkeypatch.setattr("acpterm.cli._run_prompt", run_prompt)
+
+    result = _invoke(["-a", "fake-agent", "-C", str(target), "prompt", "hi"])
+
+    assert result.exit_code == 0
+    assert run_prompt.await_args is not None
+    assert run_prompt.await_args.kwargs["mcp_servers"] == [
+        acp_schema.McpServerStdio(
+            name="config-tools",
+            command="/bin/config-tools",
+            args=["--port", "0"],
+            env=[acp_schema.EnvVariable(name="DEBUG", value="1")],
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_forwards_mcp_servers_to_agent(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    created: list[dict[str, object]] = []
+
+    def factory(**kwargs: object) -> _FakePromptAgent:
+        created.append(kwargs)
+        return _FakePromptAgent()
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+    server = acp_schema.HttpMcpServer(
+        name="remote-tools",
+        url="https://example.com/mcp",
+        headers=[],
+    )
+
+    await _run_prompt(
+        "fake-agent",
+        "hello",
+        project_root=target,
+        mcp_servers=[server],
+    )
+
+    assert created[0]["mcp_servers"] == [server]
+
+
+def test_mcp_config_forwarded_to_sessions_close(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    _save_session("fake-agent", target, "target-session", "sid-target")
+    config_path = target / "mcp.json"
+    config_path.write_text(
+        json.dumps(
+            [
+                {
+                    "type": "sse",
+                    "name": "sse-tools",
+                    "url": "https://example.com/sse",
+                    "headers": [],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    created: list[dict[str, object]] = []
+
+    def factory(**kwargs: object) -> _FakeAgent:
+        created.append(kwargs)
+        return _FakeAgent()
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--mcp-config",
+            str(config_path),
+            "sessions",
+            "close",
+            "target-session",
+        ]
+    )
+
+    assert result.exit_code == 0
+    assert created[0]["mcp_servers"] == [
+        acp_schema.SseMcpServer(
+            name="sse-tools",
+            url="https://example.com/sse",
+            headers=[],
+        )
+    ]
 
 
 @pytest.mark.parametrize(
@@ -4574,7 +5019,7 @@ async def test_fetch_and_cache_no_fs_disables_capabilities(
         "acp.transports.spawn_stdio_transport", lambda *_a, **_k: _FakeTransport()
     )
     monkeypatch.setattr(
-        "acpterm.config.resolve_agent_command", lambda _name: ["fake-agent"]
+        "acpterm.config.resolve_agent_spawn", lambda _name: (["fake-agent"], {})
     )
     monkeypatch.setattr("acpterm.cli.agent_cache.store", lambda *_a, **_k: None)
     monkeypatch.setattr("acpterm.cli.asyncio.sleep", AsyncMock())

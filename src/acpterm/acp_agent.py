@@ -27,6 +27,7 @@ from rich.markup import escape
 from rich.prompt import Confirm
 
 from .config import (
+    McpServer,
     NonInteractivePermissions,
     OutputFormat,
     PermissionMode,
@@ -1759,6 +1760,7 @@ class ACPAgent:
         permission_hooks: list[HookDefinition] | None = None,
         max_read_lines: int | None = 2000,
         additional_directories: Sequence[Path] | None = None,
+        mcp_servers: Sequence[McpServer] | None = None,
         tool_call_hooks: list[HookDefinition] | None = None,
         enable_compaction: bool = True,
         on_compaction: Callable[[CompactionEvent], None] | None = None,
@@ -1798,6 +1800,7 @@ class ACPAgent:
                 directory.resolve() for directory in (additional_directories or ())
             )
         )
+        self._mcp_servers = tuple(mcp_servers or ())
         self._enable_compaction = enable_compaction
         self._on_compaction = on_compaction
         self._compaction_events: list[CompactionEvent] = []
@@ -2041,6 +2044,7 @@ class ACPAgent:
                 logger.warning(message)
                 self._print_warning(message)
 
+        mcp_list = list(self._mcp_servers)
         session_resp = None
         if fork_from is not None:
             if not _supports_fork(init_resp):
@@ -2094,11 +2098,17 @@ class ACPAgent:
                     try:
                         if restore == "resume":
                             session_resp = await self._conn.resume_session(
-                                session_id=target, cwd=cwd, **additional_kwargs
+                                session_id=target,
+                                cwd=cwd,
+                                mcp_servers=mcp_list or None,
+                                **additional_kwargs,
                             )
                         else:
                             session_resp = await self._conn.load_session(
-                                cwd=cwd, session_id=target, **additional_kwargs
+                                cwd=cwd,
+                                session_id=target,
+                                mcp_servers=mcp_list or None,
+                                **additional_kwargs,
                             )
                         self._session_id = target
                     except RequestError as e:
@@ -2129,7 +2139,7 @@ class ACPAgent:
                     self._session_id = None
                     return
                 session_resp = await self._conn.new_session(
-                    cwd=cwd, mcp_servers=[], **additional_kwargs
+                    cwd=cwd, mcp_servers=mcp_list, **additional_kwargs
                 )
                 self._session_id = session_resp.session_id if session_resp else None
                 if stale_session:

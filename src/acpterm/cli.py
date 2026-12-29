@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import signal
 import sys
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NoReturn
 import warnings
 
 from acp import schema as acp_schema
@@ -37,7 +37,13 @@ from .acp_agent import (
     PermissionStats,
     validate_config_option_value,
 )
-from .config import NonInteractivePermissions, OutputFormat, PermissionMode
+from .config import (
+    McpServer,
+    NonInteractivePermissions,
+    OutputFormat,
+    parse_mcp_servers,
+    PermissionMode,
+)
 from .output import SessionUpdate
 from .transcript import TranscriptRecorder
 
@@ -217,6 +223,51 @@ def _require_agent(ctx: typer.Context) -> str:
     return agent_binary
 
 
+def _reject_json_constant(value: str) -> NoReturn:
+    msg = f"invalid JSON constant {value!r}"
+    raise ValueError(msg)
+
+
+def _load_mcp_config(
+    path: Path | None,
+    base_dir: Path,
+) -> list[McpServer] | None:
+    """Parse a JSON MCP config file, resolving relative paths against base_dir.
+
+    Raises:
+        ValueError: If the path does not name a readable file, the JSON is
+            invalid, or the file contains no valid MCP server definitions.
+    """
+    if path is None:
+        return None
+    resolved = path if path.is_absolute() else base_dir / path
+    if not resolved.exists():
+        msg = f"Path '{resolved}' does not exist."
+        raise ValueError(msg)
+    if not resolved.is_file():
+        msg = f"Path '{resolved}' is not a file."
+        raise ValueError(msg)
+    try:
+        text = resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        msg = f"Could not read MCP config file '{resolved}': {exc}"
+        raise ValueError(msg) from exc
+    try:
+        raw = json.loads(text, parse_constant=_reject_json_constant)
+    except ValueError as exc:
+        msg = f"Invalid JSON in MCP config file '{resolved}': {exc}"
+        raise ValueError(msg) from exc
+    try:
+        servers = parse_mcp_servers(raw)
+    except ValueError as exc:
+        msg = f"Invalid MCP config file '{resolved}': {exc}"
+        raise ValueError(msg) from exc
+    if not servers:
+        msg = f"MCP config file '{resolved}' contains no valid MCP server entries."
+        raise ValueError(msg)
+    return servers
+
+
 def complete_agent(incomplete: str) -> list[str]:
     from .config import Config
 
@@ -348,6 +399,16 @@ def callback(
             resolve_path=True,
         ),
     ] = None,
+    mcp_config: Annotated[
+        Path | None,
+        typer.Option(
+            "--mcp-config",
+            help="Path to a JSON file containing an array of MCP server definitions",
+            file_okay=True,
+            dir_okay=False,
+            resolve_path=False,
+        ),
+    ] = None,
     read_only: Annotated[
         bool,
         typer.Option(
@@ -451,6 +512,11 @@ def callback(
     additional_directories = (
         list(dict.fromkeys(add_dir)) if add_dir is not None else None
     )
+    try:
+        cli_mcp_servers = _load_mcp_config(mcp_config, base_dir=project_root)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="'--mcp-config'") from exc
+    mcp_servers = cli_mcp_servers if cli_mcp_servers is not None else config.mcp_servers
     resolved_agent = _resolve_agent(agent)
     resolved_session = session
     if resume and resolved_agent:
@@ -470,6 +536,7 @@ def callback(
     ctx.obj["resume"] = resume
     ctx.obj["cwd"] = project_root
     ctx.obj["additional_directories"] = additional_directories
+    ctx.obj["mcp_servers"] = mcp_servers
     ctx.obj["auto_yes"] = auto_yes
     ctx.obj["approve_reads"] = approve_reads
     ctx.obj["deny_all"] = deny_all
@@ -540,6 +607,7 @@ async def _run_prompt(
     on_permission: str | None = None,
     project_root: Path | None = None,
     additional_directories: list[Path] | None = None,
+    mcp_servers: list[McpServer] | None = None,
     config_overrides: dict[str, str] | None = None,
     enable_fs: bool = True,
     output_format: OutputFormat | None = None,
@@ -601,6 +669,7 @@ async def _run_prompt(
         transcript_recorder=recorder,
         permission_hooks=permission_hooks,
         additional_directories=additional_directories,
+        mcp_servers=mcp_servers,
         tool_call_hooks=tool_call_hooks,
         enable_fs=enable_fs,
         output_format=effective_format,
@@ -967,6 +1036,7 @@ async def _set_config_option_on_agent(
     value: str,
     verbose: bool = False,
     additional_directories: list[Path] | None = None,
+    mcp_servers: list[McpServer] | None = None,
 ) -> _SetConfigOptionResult | None:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
@@ -985,6 +1055,7 @@ async def _set_config_option_on_agent(
         verbose=verbose,
         silent=True,
         additional_directories=additional_directories,
+        mcp_servers=mcp_servers,
     )
     try:
         await agent_obj.start(target=session_id, load_existing=True)
@@ -1047,6 +1118,7 @@ def set_option(
             value,
             verbose,
             additional_directories=ctx.obj.get("additional_directories"),
+            mcp_servers=ctx.obj.get("mcp_servers"),
         )
 
     _run_async(run())
@@ -1163,6 +1235,7 @@ async def _set_model_on_agent(
     model_id: str,
     verbose: bool = False,
     additional_directories: list[Path] | None = None,
+    mcp_servers: list[McpServer] | None = None,
 ) -> bool | None:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
@@ -1181,6 +1254,7 @@ async def _set_model_on_agent(
         verbose=verbose,
         silent=True,
         additional_directories=additional_directories,
+        mcp_servers=mcp_servers,
     )
     try:
         await agent_obj.start(target=session_id, load_existing=True)
@@ -1227,6 +1301,7 @@ def set_model(
             model_id,
             verbose,
             additional_directories=ctx.obj.get("additional_directories"),
+            mcp_servers=ctx.obj.get("mcp_servers"),
         )
 
     _run_async(run())
@@ -1341,6 +1416,7 @@ async def _set_mode_on_agent(
     mode_id: str,
     verbose: bool = False,
     additional_directories: list[Path] | None = None,
+    mcp_servers: list[McpServer] | None = None,
 ) -> bool | None:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
@@ -1359,6 +1435,7 @@ async def _set_mode_on_agent(
         verbose=verbose,
         silent=True,
         additional_directories=additional_directories,
+        mcp_servers=mcp_servers,
     )
     try:
         await agent_obj.start(target=session_id, load_existing=True)
@@ -1405,6 +1482,7 @@ def set_mode(
             mode_id,
             verbose,
             additional_directories=ctx.obj.get("additional_directories"),
+            mcp_servers=ctx.obj.get("mcp_servers"),
         )
 
     _run_async(run())
@@ -1829,6 +1907,7 @@ async def _close_session_on_agent(
     session_name: str,
     verbose: bool = False,
     additional_directories: list[Path] | None = None,
+    mcp_servers: list[McpServer] | None = None,
     delete: bool = False,
 ) -> Literal["deleted", "closed", "local_only", "stale", "missing"]:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
@@ -1849,6 +1928,7 @@ async def _close_session_on_agent(
             verbose=verbose,
             silent=True,
             additional_directories=additional_directories,
+            mcp_servers=mcp_servers,
         )
         try:
             with contextlib.suppress(Exception):
@@ -1908,6 +1988,7 @@ def close_session(
             session_name,
             verbose,
             additional_directories=ctx.obj.get("additional_directories"),
+            mcp_servers=ctx.obj.get("mcp_servers"),
             delete=delete,
         )
 
@@ -2498,6 +2579,7 @@ def prompt(
             on_permission=on_permission,
             project_root=ctx.obj["cwd"],
             additional_directories=ctx.obj.get("additional_directories"),
+            mcp_servers=ctx.obj.get("mcp_servers"),
             config_overrides=config_overrides,
             enable_fs=not ctx.obj.get("no_fs", False),
             output_format=cli_format,
