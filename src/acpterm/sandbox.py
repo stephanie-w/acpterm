@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -27,6 +28,10 @@ STANDARD_SYSTEM_RO_DIRS: tuple[Path, ...] = (
 )
 
 RESOLV_CONF_PATH = Path("/etc/resolv.conf")
+PODMAN_TLS_CERT_DIRS: tuple[Path, ...] = (
+    Path("/etc/pki/tls/certs"),
+    Path("/etc/ssl/certs"),
+)
 _TMP_ROOT = Path("/tmp")  # noqa: S108 - fixed host mount point inside sandbox
 
 _CA_BUNDLE_ENV_VARS: tuple[str, ...] = (
@@ -566,6 +571,169 @@ def _masked_path(path: Path) -> Path | None:
     return None
 
 
+def _resolve_masked_paths(
+    config: SandboxConfig,
+    workspace: Path,
+    home: Path,
+    effective_env: Mapping[str, str],
+) -> list[Path]:
+    """Return existing non-directory paths whose contents must be masked."""
+    masked: list[Path] = []
+    if config.mask_env_file:
+        env_file = _masked_path(workspace / ".env")
+        if env_file is not None:
+            masked.append(env_file)
+    for raw in config.masked_paths:
+        expanded = _expand_path(raw, home, effective_env)
+        if expanded is None:
+            continue
+        candidate = expanded if expanded.is_absolute() else workspace / expanded
+        mask_path = _masked_path(candidate)
+        if mask_path is not None and mask_path not in masked:
+            masked.append(mask_path)
+    return masked
+
+
+def _write_podman_env_file(env: Mapping[str, str]) -> Path:
+    """Write environment entries to a mode-0600 temporary file for Podman."""
+    path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="acpterm-podman-env-",
+            suffix=".env",
+            delete=False,
+        ) as handle:
+            path = Path(handle.name)
+            os.chmod(path, 0o600)
+            for key in sorted(env):
+                value = env[key]
+                if not key or "\x00" in key or "\n" in key or "\r" in key:
+                    continue
+                if "\n" in value or "\r" in value:
+                    continue
+                handle.write(f"{key}={value}\n")
+        return path
+    except BaseException:
+        if path is not None:
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _collect_home_tmpfs_dirs(
+    home: Path,
+    mounted_dirs: Sequence[Path],
+    bind_targets: Sequence[Path],
+) -> list[Path]:
+    """Return ``$HOME`` and unmounted intermediate parents needing tmpfs."""
+
+    def _covered(path: Path) -> bool:
+        return any(path == d or path.is_relative_to(d) for d in mounted_dirs)
+
+    tmpfs_dirs: set[Path] = set()
+    if not _covered(home):
+        tmpfs_dirs.add(home)
+    for target in bind_targets:
+        if target == home or not target.is_relative_to(home):
+            continue
+        for ancestor in target.parents:
+            if ancestor == home or not ancestor.is_relative_to(home):
+                break
+            if not _covered(ancestor):
+                tmpfs_dirs.add(ancestor)
+    return sorted(tmpfs_dirs, key=lambda p: (len(p.parts), str(p)))
+
+
+def _wrap_podman(
+    command: Sequence[str],
+    config: SandboxConfig,
+    context: SandboxContext,
+) -> WrappedCommand:
+    """Wrap ``command`` with the rootless Podman backend."""
+    if config.image is None or not config.image.strip():
+        msg = "sandbox.image is required and must be non-blank when backend='podman'"
+        raise ValueError(msg)
+    image = config.image.strip()
+
+    home = _resolve_home(context.home_dir)
+    workspace = context.workspace.resolve()
+    effective_env: Mapping[str, str] = (
+        os.environ if context.env is None else context.env
+    )
+    ro_mounts, rw_mounts = plan_mounts(command, config, context)
+    env_file_path = _write_podman_env_file(effective_env)
+
+    try:
+        emitted_ro: set[Path] = set()
+        ro_paths: list[Path] = []
+        rw_set = set(rw_mounts)
+        for path in (*PODMAN_TLS_CERT_DIRS, *ro_mounts):
+            if (not path.exists()) or path in emitted_ro or path in rw_set:
+                continue
+            emitted_ro.add(path)
+            ro_paths.append(path)
+
+        rw_paths: list[Path] = []
+        for path in rw_mounts:
+            if not path.exists() or path in rw_paths:
+                continue
+            rw_paths.append(path)
+
+        ws_mode = "ro" if context.read_only_workspace else "rw"
+        git_common_dir = detect_linked_git_common_dir(workspace, context.git_common_dir)
+        if git_common_dir is not None and not git_common_dir.exists():
+            git_common_dir = None
+        masked_paths = _resolve_masked_paths(config, workspace, home, effective_env)
+
+        bind_targets = [
+            *ro_paths,
+            *rw_paths,
+            workspace,
+            *([git_common_dir] if git_common_dir is not None else []),
+            *masked_paths,
+        ]
+        mounted_dirs: list[Path] = []
+        for path in (
+            *ro_paths,
+            *rw_paths,
+            workspace,
+            *([git_common_dir] if git_common_dir is not None else []),
+        ):
+            if path.is_dir() and path not in mounted_dirs:
+                mounted_dirs.append(path)
+        tmpfs_dirs = _collect_home_tmpfs_dirs(home, mounted_dirs, bind_targets)
+
+        argv: list[str] = [
+            config.podman_binary,
+            "run",
+            "--rm",
+            "-i",
+            "--userns=keep-id",
+            f"--network={config.network}",
+            "--tmpfs",
+            str(_TMP_ROOT),
+            "--env-file",
+            str(env_file_path),
+        ]
+        for dir_path in tmpfs_dirs:
+            argv.extend(["--tmpfs", f"{dir_path}:U"])
+        for path in ro_paths:
+            argv.extend(["-v", f"{path}:{path}:ro"])
+        for path in rw_paths:
+            argv.extend(["-v", f"{path}:{path}:rw"])
+        argv.extend(["-v", f"{workspace}:{workspace}:{ws_mode}"])
+        if git_common_dir is not None:
+            argv.extend(["-v", f"{git_common_dir}:{git_common_dir}:{ws_mode}"])
+        for mask_path in masked_paths:
+            argv.extend(["-v", f"/dev/null:{mask_path}:ro"])
+        argv.extend(["-w", str(workspace), image, *command])
+        return WrappedCommand(command=argv, cleanup_paths=(env_file_path,))
+    except BaseException:
+        env_file_path.unlink(missing_ok=True)
+        raise
+
+
 def wrap_command(
     command: Sequence[str],
     config: SandboxConfig,
@@ -578,8 +746,7 @@ def wrap_command(
     if config.backend == "none":
         return WrappedCommand(command=list(command))
     if config.backend == "podman":
-        msg = "Sandbox backend 'podman' is not implemented yet"
-        raise NotImplementedError(msg)
+        return _wrap_podman(command, config, context)
     if config.backend != "bwrap":
         msg = f"Unsupported sandbox backend: {config.backend!r}"
         raise ValueError(msg)
@@ -632,27 +799,104 @@ def wrap_command(
     if git_common_dir is not None and git_common_dir.exists():
         argv.extend([ws_flag, str(git_common_dir), str(git_common_dir)])
 
-    masked: set[Path] = set()
-    if config.mask_env_file:
-        env_file = _masked_path(workspace / ".env")
-        if env_file is not None:
-            masked.add(env_file)
-            argv.extend(["--ro-bind", "/dev/null", str(env_file)])
     effective_env: Mapping[str, str] = (
         os.environ if context.env is None else context.env
     )
-    for raw in config.masked_paths:
-        expanded = _expand_path(raw, home, effective_env)
-        if expanded is None:
-            continue
-        candidate = expanded if expanded.is_absolute() else workspace / expanded
-        mask_path = _masked_path(candidate)
-        if mask_path is not None and mask_path not in masked:
-            masked.add(mask_path)
-            argv.extend(["--ro-bind", "/dev/null", str(mask_path)])
+    for mask_path in _resolve_masked_paths(config, workspace, home, effective_env):
+        argv.extend(["--ro-bind", "/dev/null", str(mask_path)])
 
     argv.extend(["--chdir", str(workspace), "--", *command])
     return WrappedCommand(command=argv)
+
+
+def _probe_podman(
+    config: SandboxConfig,
+    *,
+    timeout: float,
+) -> SandboxProbeResult:
+    """Verify the Podman binary and local image availability."""
+    if config.image is None or not config.image.strip():
+        return SandboxProbeResult(
+            backend="podman",
+            ok=False,
+            detail=(
+                "sandbox.image is required and must be non-blank for the "
+                "podman backend."
+            ),
+            remediation=(
+                "Set sandbox.image to a local Podman image reference (for "
+                "example 'localhost/agent:latest') and build or pull it."
+            ),
+        )
+    image = config.image.strip()
+    binary = shutil.which(config.podman_binary)
+    if binary is None:
+        return SandboxProbeResult(
+            backend="podman",
+            ok=False,
+            detail=f"Podman binary {config.podman_binary!r} not found on PATH.",
+            remediation=(
+                "Install Podman (for example 'sudo dnf install podman' or "
+                "'sudo apt install podman') or set sandbox.podman_binary to "
+                "the podman executable path."
+            ),
+        )
+
+    probe_command = [binary, "image", "exists", image]
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            probe_command,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return SandboxProbeResult(
+            backend="podman",
+            ok=False,
+            detail=f"podman image exists probe timed out after {timeout}s.",
+            remediation=(
+                "Check for a hung Podman daemon or storage lock, verify "
+                f"'podman image exists {image}' completes manually, or "
+                "switch sandbox.backend to 'bwrap' or 'none'."
+            ),
+        )
+    except OSError as exc:
+        return SandboxProbeResult(
+            backend="podman",
+            ok=False,
+            detail=f"podman image exists probe failed to execute: {exc}",
+            remediation=(
+                "Verify the podman binary is executable and runnable by the "
+                "current user, or set sandbox.podman_binary to a valid path."
+            ),
+        )
+
+    if proc.returncode != 0:
+        output = (proc.stderr or proc.stdout or "").strip()
+        detail = (
+            f"podman image exists failed (exit code {proc.returncode}): {output}"
+            if output
+            else (
+                f"podman local image {image!r} is missing "
+                f"(exit code {proc.returncode})."
+            )
+        )
+        return SandboxProbeResult(
+            backend="podman",
+            ok=False,
+            detail=detail,
+            remediation=(
+                f"Pull or build the image (for example 'podman pull {image}') "
+                "or update sandbox.image / sandbox.backend."
+            ),
+        )
+    return SandboxProbeResult(
+        backend="podman",
+        ok=True,
+        detail=f"podman operational ({binary}, image {image!r})",
+    )
 
 
 def probe_sandbox(
@@ -668,15 +912,7 @@ def probe_sandbox(
             detail="OS sandbox disabled (backend = 'none')",
         )
     if config.backend == "podman":
-        return SandboxProbeResult(
-            backend="podman",
-            ok=False,
-            detail="podman sandbox backend is not yet implemented",
-            remediation=(
-                "Use sandbox.backend = 'bwrap' or 'none' until podman support "
-                "is implemented."
-            ),
-        )
+        return _probe_podman(config, timeout=timeout)
     if config.backend != "bwrap":
         return SandboxProbeResult(
             backend=config.backend,
