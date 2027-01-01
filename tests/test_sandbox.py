@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 from types import SimpleNamespace
 
 from pydantic import ValidationError
@@ -20,6 +22,17 @@ def _make_tree(root: Path, *relative: str) -> list[Path]:
         path.mkdir(parents=True, exist_ok=True)
         paths.append(path)
     return paths
+
+
+def _isolate_tempdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    temp_dir = tmp_path / "tmpdir"
+    temp_dir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_dir))
+    return temp_dir
+
+
+def _mount_values(argv: list[str], flag: str) -> list[str]:
+    return [argv[index + 1] for index, token in enumerate(argv) if token == flag]
 
 
 def test_config_defaults() -> None:
@@ -524,12 +537,351 @@ def test_wrap_command_rejects_empty_command(backend: str) -> None:
         sb.wrap_command([], config, sb.SandboxContext(workspace=Path("/workspace")))
 
 
-def test_wrap_command_podman_not_implemented() -> None:
+@pytest.mark.parametrize("image", [None, "", "   \t\n"])
+def test_wrap_command_podman_rejects_mutated_invalid_image_without_env_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    image: str | None,
+) -> None:
+    temp_dir = _isolate_tempdir(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
     config = sb.SandboxConfig(backend="podman", image="localhost/agent:latest")
-    with pytest.raises(NotImplementedError):
-        sb.wrap_command(
-            ["agent"], config, sb.SandboxContext(workspace=Path("/workspace"))
-        )
+    config.image = image
+    context = sb.SandboxContext(workspace=workspace, home_dir=home, env={"PATH": ""})
+
+    with pytest.raises(ValueError, match=r"sandbox\.image"):
+        sb.wrap_command(["agent"], config, context)
+
+    assert list(temp_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("image", [None, "   "])
+def test_wrap_command_podman_rejects_model_constructed_invalid_image(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    image: str | None,
+) -> None:
+    temp_dir = _isolate_tempdir(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    config = sb.SandboxConfig.model_construct(backend="podman", image=image)
+    context = sb.SandboxContext(workspace=workspace, home_dir=home, env={"PATH": ""})
+
+    with pytest.raises(ValueError, match=r"sandbox\.image"):
+        sb.wrap_command(["agent"], config, context)
+
+    assert list(temp_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("network", ["host", "none"])
+def test_wrap_command_podman_emits_base_flags_and_volume_mirrors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    network: sb.SandboxNetwork,
+) -> None:
+    _isolate_tempdir(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    ro_dir = tmp_path / "ro"
+    ro_dir.mkdir()
+    rw_dir = tmp_path / "rw"
+    rw_dir.mkdir()
+    tls_present = tmp_path / "tls-present"
+    tls_present.mkdir()
+    tls_missing = tmp_path / "tls-missing"
+    monkeypatch.setattr(sb, "PODMAN_TLS_CERT_DIRS", (tls_present, tls_missing))
+    monkeypatch.setattr(sb, "RESOLV_CONF_PATH", tmp_path / "no-resolv")
+    config = sb.SandboxConfig(
+        backend="podman",
+        image="  localhost/agent:latest  ",
+        network=network,
+        extra_ro_paths=[str(ro_dir)],
+        extra_rw_paths=[str(rw_dir)],
+        mask_env_file=False,
+    )
+    context = sb.SandboxContext(workspace=workspace, home_dir=home, env={"PATH": ""})
+
+    result = sb.wrap_command(["agent", "--acp"], config, context)
+
+    argv = result.command
+    ws = str(workspace.resolve())
+    env_path = Path(argv[argv.index("--env-file") + 1])
+    assert argv[:10] == [
+        "podman",
+        "run",
+        "--rm",
+        "-i",
+        "--userns=keep-id",
+        f"--network={network}",
+        "--tmpfs",
+        "/tmp",
+        "--env-file",
+        str(env_path),
+    ]
+    assert argv[-5:] == [
+        "-w",
+        ws,
+        "localhost/agent:latest",
+        "agent",
+        "--acp",
+    ]
+    values = _mount_values(argv, "-v")
+    assert f"{tls_present}:{tls_present}:ro" in values
+    assert not any(str(tls_missing) in value for value in values)
+    assert f"{ro_dir.resolve()}:{ro_dir.resolve()}:ro" in values
+    assert f"{rw_dir.resolve()}:{rw_dir.resolve()}:rw" in values
+    assert f"{ws}:{ws}:rw" in values
+    assert result.cleanup_paths == (env_path,)
+    assert env_path.exists()
+
+
+def test_wrap_command_podman_read_only_workspace_and_linked_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_tempdir(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir()
+    main = tmp_path / "main"
+    git_dir = main / ".git"
+    worktree_git = git_dir / "worktrees" / "issue"
+    worktree_git.mkdir(parents=True)
+    (worktree_git / "commondir").write_text("../..\n", encoding="utf-8")
+    workspace = tmp_path / "worktree"
+    workspace.mkdir()
+    (workspace / ".git").write_text(f"gitdir: {worktree_git}\n", encoding="utf-8")
+    monkeypatch.setattr(sb, "PODMAN_TLS_CERT_DIRS", ())
+    monkeypatch.setattr(sb, "RESOLV_CONF_PATH", tmp_path / "no-resolv")
+    context = sb.SandboxContext(
+        workspace=workspace,
+        read_only_workspace=True,
+        home_dir=home,
+        env={"PATH": ""},
+    )
+
+    result = sb.wrap_command(
+        ["agent"],
+        sb.SandboxConfig(backend="podman", image="img", mask_env_file=False),
+        context,
+    )
+
+    argv = result.command
+    ws = str(workspace.resolve())
+    common = str(git_dir.resolve())
+    values = _mount_values(argv, "-v")
+    assert f"{ws}:{ws}:ro" in values
+    assert f"{common}:{common}:ro" in values
+    assert values.index(f"{ws}:{ws}:ro") < values.index(f"{common}:{common}:ro")
+    assert not any(value.endswith(":rw") for value in values)
+    assert f"{main.resolve()}" not in argv
+
+
+def test_wrap_command_podman_tmpfs_mounts_unmounted_home_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_tempdir(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    agent_data = home / ".local" / "share" / "opencode"
+    agent_data.mkdir(parents=True)
+    monkeypatch.setattr(sb, "PODMAN_TLS_CERT_DIRS", ())
+    monkeypatch.setattr(sb, "RESOLV_CONF_PATH", tmp_path / "no-resolv")
+    config = sb.SandboxConfig(
+        backend="podman",
+        image="img",
+        extra_rw_paths=[str(agent_data)],
+        mask_env_file=False,
+    )
+    context = sb.SandboxContext(workspace=workspace, home_dir=home, env={"PATH": ""})
+
+    argv = sb.wrap_command(["agent"], config, context).command
+
+    home_resolved = home.resolve()
+    tmpfs_values = [
+        value.removesuffix(":U")
+        for value in _mount_values(argv, "--tmpfs")
+        if value.endswith(":U")
+    ]
+    assert tmpfs_values == [
+        str(home_resolved),
+        str(home_resolved / ".local"),
+        str(home_resolved / ".local" / "share"),
+    ]
+    tmpfs_positions = [index for index, token in enumerate(argv) if token == "--tmpfs"]
+    assert max(tmpfs_positions) < argv.index("-v")
+
+
+def test_wrap_command_podman_tmpfs_skips_ancestors_covered_by_bind_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_tempdir(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = home / "project"
+    workspace.mkdir()
+    nested = workspace / "sub"
+    nested.mkdir()
+    nested_env = nested / ".env"
+    nested_env.write_text("SECRET=1\n", encoding="utf-8")
+    monkeypatch.setattr(sb, "PODMAN_TLS_CERT_DIRS", ())
+    monkeypatch.setattr(sb, "RESOLV_CONF_PATH", tmp_path / "no-resolv")
+    config = sb.SandboxConfig(
+        backend="podman",
+        image="img",
+        mask_env_file=False,
+        masked_paths=["sub/.env"],
+    )
+    context = sb.SandboxContext(workspace=workspace, home_dir=home, env={"PATH": ""})
+
+    argv = sb.wrap_command(["agent"], config, context).command
+
+    home_resolved = home.resolve()
+    tmpfs_values = [
+        value.removesuffix(":U")
+        for value in _mount_values(argv, "--tmpfs")
+        if value.endswith(":U")
+    ]
+    assert tmpfs_values == [str(home_resolved)]
+    assert f"{workspace.resolve()}:{workspace.resolve()}:rw" in _mount_values(
+        argv, "-v"
+    )
+    assert f"/dev/null:{nested_env}:ro" in _mount_values(argv, "-v")
+
+
+def test_wrap_command_podman_masks_env_file_and_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_tempdir(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    env_file = workspace / ".env"
+    env_file.write_text("SECRET=1\n", encoding="utf-8")
+    masked_relative = workspace / "secret.txt"
+    masked_relative.write_text("secret", encoding="utf-8")
+    masked_abs = tmp_path / "private.key"
+    masked_abs.write_text("key", encoding="utf-8")
+    masked_dir = workspace / "secrets-dir"
+    masked_dir.mkdir()
+    monkeypatch.setattr(sb, "PODMAN_TLS_CERT_DIRS", ())
+    monkeypatch.setattr(sb, "RESOLV_CONF_PATH", tmp_path / "no-resolv")
+    config = sb.SandboxConfig(
+        backend="podman",
+        image="img",
+        masked_paths=[
+            "secret.txt",
+            str(masked_abs),
+            "missing.txt",
+            "secrets-dir",
+        ],
+    )
+    context = sb.SandboxContext(workspace=workspace, home_dir=home, env={"PATH": ""})
+
+    argv = sb.wrap_command(["agent"], config, context).command
+
+    ws = str(workspace.resolve())
+    values = _mount_values(argv, "-v")
+    assert f"{ws}:{ws}:rw" in values
+    expected_masks = [
+        f"/dev/null:{env_file}:ro",
+        f"/dev/null:{masked_relative}:ro",
+        f"/dev/null:{masked_abs}:ro",
+    ]
+    for expected in expected_masks:
+        assert expected in values
+    assert not any("missing.txt" in value for value in values)
+    assert not any("secrets-dir" in value for value in values)
+    assert values.index(f"{ws}:{ws}:rw") < values.index(expected_masks[0])
+    assert values.index(expected_masks[0]) < values.index(expected_masks[1])
+    assert values.index(expected_masks[1]) < values.index(expected_masks[2])
+
+
+def test_wrap_command_podman_env_file_mode_and_filtering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_tempdir(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(sb, "PODMAN_TLS_CERT_DIRS", ())
+    monkeypatch.setattr(sb, "RESOLV_CONF_PATH", tmp_path / "no-resolv")
+    config = sb.SandboxConfig(backend="podman", image="img", mask_env_file=False)
+    context = sb.SandboxContext(
+        workspace=workspace,
+        home_dir=home,
+        env={
+            "ZED": "last",
+            "ALPHA": "first",
+            "PATH": "",
+            "BAD_NEWLINE": "one\ntwo",
+            "BAD_CR": "one\rtwo",
+            "BAD\nKEY": "x",
+            "BAD\rKEY": "y",
+            "": "empty",
+            "NUL\x00KEY": "x",
+        },
+    )
+
+    result = sb.wrap_command(["agent"], config, context)
+
+    env_path = result.cleanup_paths[0]
+    assert result.command[result.command.index("--env-file") + 1] == str(env_path)
+    assert env_path.stat().st_mode & 0o777 == 0o600
+    assert env_path.read_text(encoding="utf-8") == ("ALPHA=first\nPATH=\nZED=last\n")
+
+
+def test_wrap_command_podman_env_file_defaults_to_process_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_tempdir(tmp_path, monkeypatch)
+    monkeypatch.setattr(os, "environ", {"PODMAN_ONLY_VAR": "from-os"})
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(sb, "PODMAN_TLS_CERT_DIRS", ())
+    monkeypatch.setattr(sb, "RESOLV_CONF_PATH", tmp_path / "no-resolv")
+    config = sb.SandboxConfig(backend="podman", image="img", mask_env_file=False)
+    context = sb.SandboxContext(workspace=workspace, home_dir=home, env=None)
+
+    result = sb.wrap_command(["definitely-missing-agent-cmd"], config, context)
+
+    env_path = result.cleanup_paths[0]
+    assert env_path.read_text(encoding="utf-8") == "PODMAN_ONLY_VAR=from-os\n"
+
+
+def test_wrap_command_podman_cleans_env_file_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp_dir = _isolate_tempdir(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(sb, "PODMAN_TLS_CERT_DIRS", ())
+    monkeypatch.setattr(sb, "RESOLV_CONF_PATH", tmp_path / "no-resolv")
+
+    def _boom(*_args: object, **_kwargs: object) -> Path | None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(sb, "detect_linked_git_common_dir", _boom)
+    config = sb.SandboxConfig(backend="podman", image="img", mask_env_file=False)
+    context = sb.SandboxContext(workspace=workspace, home_dir=home, env={"PATH": ""})
+
+    with pytest.raises(RuntimeError, match="boom"):
+        sb.wrap_command(["agent"], config, context)
+
+    assert list(temp_dir.iterdir()) == []
 
 
 def test_wrap_command_bwrap_emits_exact_flag_sequence(
@@ -781,13 +1133,162 @@ def test_probe_sandbox_none_ok() -> None:
     assert result.detail
 
 
-def test_probe_sandbox_podman_not_implemented() -> None:
+def test_probe_sandbox_podman_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"/resolved/{name}")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    result = sb.probe_sandbox(
+        sb.SandboxConfig(backend="podman", image="  localhost/agent:latest  "),
+        timeout=1.5,
+    )
+
+    assert result.backend == "podman"
+    assert result.ok is True
+    assert result.remediation is None
+    assert "podman operational" in result.detail
+    assert captured["cmd"] == [
+        "/resolved/podman",
+        "image",
+        "exists",
+        "localhost/agent:latest",
+    ]
+    kwargs = captured["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert kwargs["capture_output"] is True
+    assert kwargs["text"] is True
+    assert kwargs["check"] is False
+    assert kwargs["timeout"] == 1.5
+
+
+def test_probe_sandbox_podman_missing_binary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queried: list[str] = []
+
+    def fake_which(name: str) -> str | None:
+        queried.append(name)
+        return None
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+    result = sb.probe_sandbox(
+        sb.SandboxConfig(
+            backend="podman",
+            image="localhost/agent:latest",
+            podman_binary="podman-custom",
+        )
+    )
+
+    assert queried == ["podman-custom"]
+    assert result.backend == "podman"
+    assert result.ok is False
+    assert "podman-custom" in result.detail
+    assert result.remediation
+    assert "podman_binary" in result.remediation
+
+
+def test_probe_sandbox_podman_invalid_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called = False
+
+    def fake_which(_name: str) -> str | None:
+        nonlocal called
+        called = True
+        return "/resolved/podman"
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+    result = sb.probe_sandbox(
+        sb.SandboxConfig.model_construct(backend="podman", image="   ")
+    )
+
+    assert called is False
+    assert result.backend == "podman"
+    assert result.ok is False
+    assert "sandbox.image" in result.detail
+    assert result.remediation
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr"),
+    [
+        ("", "Error: image not known\n"),
+        ("", ""),
+    ],
+    ids=["stderr", "silent"],
+)
+def test_probe_sandbox_podman_nonzero_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: str,
+    stderr: str,
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: f"/resolved/{name}")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kwargs: subprocess.CompletedProcess(cmd, 125, stdout, stderr),
+    )
+
     result = sb.probe_sandbox(
         sb.SandboxConfig(backend="podman", image="localhost/agent:latest")
     )
+
     assert result.backend == "podman"
     assert result.ok is False
-    assert "not" in result.detail.lower()
+    assert "125" in result.detail
+    if stderr.strip():
+        assert "image not known" in result.detail
+    else:
+        assert "localhost/agent:latest" in result.detail
+    assert result.remediation
+    assert "podman pull localhost/agent:latest" in result.remediation
+
+
+def test_probe_sandbox_podman_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: f"/resolved/{name}")
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> object:
+        raise subprocess.TimeoutExpired(cmd, 5)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    result = sb.probe_sandbox(
+        sb.SandboxConfig(backend="podman", image="localhost/agent:latest")
+    )
+
+    assert result.backend == "podman"
+    assert result.ok is False
+    assert "timed out" in result.detail.lower()
+    assert result.remediation
+
+
+def test_probe_sandbox_podman_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(shutil, "which", lambda name: f"/resolved/{name}")
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> object:
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    result = sb.probe_sandbox(
+        sb.SandboxConfig(backend="podman", image="localhost/agent:latest")
+    )
+
+    assert result.backend == "podman"
+    assert result.ok is False
+    assert "permission denied" in result.detail
     assert result.remediation
 
 
