@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 import contextlib
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 import difflib
 from functools import partial
+import inspect
 import json
 import logging
 from pathlib import Path
+import shutil
 import stat
 import sys
 from typing import Any
@@ -836,6 +838,7 @@ class AgentClient:
         enable_fs: bool = True,
         output_format: OutputFormat = "text",
         json_strict: bool = False,
+        masked_paths: Sequence[Path] | None = None,
     ) -> None:
         _validate_max_read_lines(max_read_lines)
         self._permission_mode = permission_mode
@@ -863,6 +866,12 @@ class AgentClient:
         self._project_root = project_root or Path.cwd()
         self._max_read_lines = max_read_lines
         self._additional_directories = tuple(additional_directories or ())
+        self._masked_paths = tuple(
+            dict.fromkeys(
+                (self._project_root / masked).resolve()
+                for masked in (masked_paths or ())
+            )
+        )
         self._tool_call_cache: dict[str, dict[str, _CachedToolCall]] = {}
 
         if observers is None:
@@ -1480,6 +1489,10 @@ class AgentClient:
             raise RequestError.invalid_params(
                 {"path": path, "reason": "Path escapes workspace root"}
             )
+        if any(resolved.is_relative_to(masked) for masked in self._masked_paths):
+            raise RequestError.invalid_params(
+                {"path": path, "reason": "Path is masked"}
+            )
         return resolved
 
     async def write_text_file(
@@ -1773,7 +1786,14 @@ class ACPAgent:
         json_strict: bool = False,
         suppress_reads: bool = False,
         stream_observer: Callable[[StreamEvent], None] | None = None,
+        command: Sequence[str] | None = None,
+        env: Mapping[str, str] | None = None,
+        cleanup_callbacks: Sequence[Callable[[], Awaitable[None] | None]] | None = None,
+        cleanup_paths: Sequence[Path] | None = None,
+        masked_paths: Sequence[Path] | None = None,
     ) -> None:
+        if command is not None and len(command) == 0:
+            raise ValueError("command must not be empty")
         _validate_max_read_lines(max_read_lines)
         self._non_interactive_permissions = non_interactive_permissions
         self._output_format = output_format
@@ -1804,6 +1824,15 @@ class ACPAgent:
         self._enable_compaction = enable_compaction
         self._on_compaction = on_compaction
         self._compaction_events: list[CompactionEvent] = []
+        self._command = tuple(command) if command is not None else None
+        self._env = dict(env) if env is not None else None
+        self._cleanup_callbacks = tuple(cleanup_callbacks or ())
+        self._cleanup_paths = tuple(cleanup_paths or ())
+        self._masked_paths = tuple(
+            dict.fromkeys(
+                (project_root / masked).resolve() for masked in (masked_paths or ())
+            )
+        )
 
         self._conn: ClientSideConnection | None = None
         self._client: AgentClient | None = None
@@ -1869,79 +1898,85 @@ class ACPAgent:
         mode_override: str | None = None,
         config_overrides: Mapping[str, str | bool] | None = None,
     ) -> None:
-        if fork_from is not None:
-            if target is not None:
-                raise ValueError("Cannot specify both 'target' and 'fork_from'.")
-            if not fork_from.strip():
-                raise ValueError("fork_from must be a non-empty session ID.")
-        if not self._silent:
-            reset_state(
-                output_format=self._output_format,
-                json_strict=self._json_strict,
-                suppress_reads=self._suppress_reads,
-            )
-        self._compaction_events = []
-        capabilities = acp_schema.ClientCapabilities(
-            fs=acp_schema.FileSystemCapabilities(
-                read_text_file=self._enable_fs,
-                write_text_file=self._enable_fs and not self._read_only,
-            ),
-            elicitation=(
-                acp_schema.ElicitationCapabilities(
-                    form=acp_schema.ElicitationFormCapabilities(),
+        try:
+            if fork_from is not None:
+                if target is not None:
+                    raise ValueError("Cannot specify both 'target' and 'fork_from'.")
+                if not fork_from.strip():
+                    raise ValueError("fork_from must be a non-empty session ID.")
+            if not self._silent:
+                reset_state(
+                    output_format=self._output_format,
+                    json_strict=self._json_strict,
+                    suppress_reads=self._suppress_reads,
                 )
-                if self._enable_elicitation
-                else None
-            ),
-            session=acp_schema.ClientSessionCapabilities(
-                config_options=acp_schema.SessionConfigOptionsCapabilities(
-                    boolean=acp_schema.BooleanConfigOptionCapabilities()
+            self._compaction_events = []
+            capabilities = acp_schema.ClientCapabilities(
+                fs=acp_schema.FileSystemCapabilities(
+                    read_text_file=self._enable_fs,
+                    write_text_file=self._enable_fs and not self._read_only,
                 ),
-                compaction=(
-                    acp_schema.CompactionCapabilities()
-                    if self._enable_compaction
+                elicitation=(
+                    acp_schema.ElicitationCapabilities(
+                        form=acp_schema.ElicitationFormCapabilities(),
+                    )
+                    if self._enable_elicitation
                     else None
                 ),
-            ),
-            terminal=False,
-            plan=acp_schema.PlanCapabilities(),
-            field_meta={},
-        )
+                session=acp_schema.ClientSessionCapabilities(
+                    config_options=acp_schema.SessionConfigOptionsCapabilities(
+                        boolean=acp_schema.BooleanConfigOptionCapabilities()
+                    ),
+                    compaction=(
+                        acp_schema.CompactionCapabilities()
+                        if self._enable_compaction
+                        else None
+                    ),
+                ),
+                terminal=False,
+                plan=acp_schema.PlanCapabilities(),
+                field_meta={},
+            )
 
-        client = AgentClient(
-            auto_approve=self._auto_approve,
-            permission_mode=self._permission_mode,
-            non_interactive_permissions=self._non_interactive_permissions,
-            read_only=self._read_only,
-            silent=self._silent,
-            recorder=self._transcript_recorder,
-            agent_binary=self.agent_binary,
-            permission_hooks=self._permission_hooks,
-            project_root=self.project_root_path,
-            max_read_lines=self._max_read_lines,
-            additional_directories=self._additional_directories,
-            tool_call_hooks=self._tool_call_hooks,
-            verbose=self._verbose,
-            extra_observers=(self._handle_compaction_event,),
-            read_only_delegate_execute=self._read_only_delegate_execute,
-            enable_elicitation=self._enable_elicitation,
-            enable_fs=self._enable_fs,
-            output_format=self._output_format,
-            json_strict=self._json_strict,
-        )
-        self._client = client
+            client = AgentClient(
+                auto_approve=self._auto_approve,
+                permission_mode=self._permission_mode,
+                non_interactive_permissions=self._non_interactive_permissions,
+                read_only=self._read_only,
+                silent=self._silent,
+                recorder=self._transcript_recorder,
+                agent_binary=self.agent_binary,
+                permission_hooks=self._permission_hooks,
+                project_root=self.project_root_path,
+                max_read_lines=self._max_read_lines,
+                additional_directories=self._additional_directories,
+                tool_call_hooks=self._tool_call_hooks,
+                verbose=self._verbose,
+                extra_observers=(self._handle_compaction_event,),
+                read_only_delegate_execute=self._read_only_delegate_execute,
+                enable_elicitation=self._enable_elicitation,
+                enable_fs=self._enable_fs,
+                output_format=self._output_format,
+                json_strict=self._json_strict,
+                masked_paths=self._masked_paths,
+            )
+            self._client = client
 
-        cmd, env = resolve_agent_spawn(self.agent_binary)
-        self._transport_ctx = spawn_stdio_transport(
-            cmd[0],
-            *cmd[1:],
-            env=env,
-            cwd=str(self.project_root_path.absolute()),
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        reader, writer, self._process = await self._transport_ctx.__aenter__()  # type: ignore[func-returns-value]
+            if self._command is not None:
+                cmd = list(self._command)
+                env = dict(self._env) if self._env is not None else None
+            else:
+                cmd, resolved_env = resolve_agent_spawn(self.agent_binary)
+                env = dict(self._env) if self._env is not None else resolved_env
+            self._transport_ctx = spawn_stdio_transport(
+                cmd[0],
+                *cmd[1:],
+                env=env,
+                cwd=str(self.project_root_path.absolute()),
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            reader, writer, self._process = await self._transport_ctx.__aenter__()  # type: ignore[func-returns-value]
 
-        try:
             await self._initialize_session(
                 client,
                 reader,
@@ -2675,3 +2710,28 @@ class ACPAgent:
         if self._client is not None:
             self._client.clear_tool_call_cache()
             self._client = None
+        await self._run_cleanup()
+
+    async def _run_cleanup(self) -> None:
+        """Run cleanup callbacks and path removals once, in registration order."""
+        callbacks = self._cleanup_callbacks
+        paths = self._cleanup_paths
+        self._cleanup_callbacks = ()
+        self._cleanup_paths = ()
+        for callback in callbacks:
+            try:
+                result = callback()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as exc:
+                logger.warning("Cleanup callback failed: %s", exc)
+        for path in paths:
+            try:
+                if path.is_symlink() or not path.is_dir():
+                    path.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                logger.warning("Cleanup path removal failed for %s: %s", path, exc)
