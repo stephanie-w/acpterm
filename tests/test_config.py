@@ -8,7 +8,14 @@ import pytest
 from typer.testing import CliRunner
 
 from acpterm.cli import _pick_agent, _resolve_agent, app
-from acpterm.config import AgentDefinition, Config, resolve_agent_spawn
+from acpterm.config import (
+    AgentDefinition,
+    Config,
+    resolve_agent_sandbox,
+    resolve_agent_spawn,
+    resolve_sandbox_config,
+)
+from acpterm.sandbox import SandboxConfig, SandboxOverride
 
 
 def test_default_agent_field_defaults_to_none() -> None:
@@ -698,3 +705,325 @@ def test_validation_errors_and_load_warning_do_not_leak_secret(
     captured = capsys.readouterr()
     assert "super-secret-value" not in captured.err
     assert "super-secret-value" not in captured.out
+
+
+def test_sandbox_defaults_to_none_backend() -> None:
+    assert Config().sandbox.backend == "none"
+    assert Config.model_validate_json("{}").sandbox.backend == "none"
+
+
+def test_agent_definition_sandbox_defaults() -> None:
+    agent = AgentDefinition(argv=["agent"])
+
+    assert agent.sandbox is None
+    assert agent.sandbox_rw_paths == []
+
+
+def test_config_parses_sandbox_and_agent_overrides() -> None:
+    config = Config.model_validate(
+        {
+            "sandbox": {
+                "backend": "bwrap",
+                "network": "none",
+                "extra_ro_paths": ["/opt/shared"],
+            },
+            "agents": {
+                "kiro": {
+                    "argv": ["kiro-cli", "acp"],
+                    "sandbox_rw_paths": ["~/.kiro-extra"],
+                    "sandbox": {"network": "host"},
+                },
+                "native": {
+                    "argv": ["claude", "--sandbox"],
+                    "sandbox": {"backend": "none"},
+                },
+            },
+        }
+    )
+
+    assert config.sandbox.backend == "bwrap"
+    assert config.sandbox.network == "none"
+    kiro = config.agents["kiro"]
+    assert isinstance(kiro, AgentDefinition)
+    assert kiro.sandbox is not None
+    assert kiro.sandbox.network == "host"
+    assert kiro.sandbox_rw_paths == ["~/.kiro-extra"]
+    native = config.agents["native"]
+    assert isinstance(native, AgentDefinition)
+    assert native.sandbox is not None
+    assert native.sandbox.backend == "none"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"sandbox": {"backnd": "bwrap"}},
+        {"sandbox": {"backend": "docker"}},
+        {"sandbox": {"network": "bridge"}},
+        {"sandbox": {"bwrap_binary": "  "}},
+        {"sandbox": {"podman_binary": "podman\x00"}},
+        {"sandbox": {"backend": "podman"}},
+        {"sandbox": {"backend": "podman", "image": "   "}},
+        {"agents": {"a": {"argv": ["a"], "sandbox": {"backnd": "none"}}}},
+        {"agents": {"a": {"argv": ["a"], "sandbox": {"backend": "docker"}}}},
+        {"agents": {"a": {"argv": ["a"], "sandbox": {"backend": "podman"}}}},
+        {
+            "sandbox": {"backend": "bwrap"},
+            "agents": {"a": {"argv": ["a"], "sandbox": {"backend": "podman"}}},
+        },
+        {
+            "sandbox": {"backend": "podman", "image": "img"},
+            "agents": {
+                "a": {
+                    "argv": ["a"],
+                    "sandbox": {"backend": "podman", "image": None},
+                }
+            },
+        },
+    ],
+    ids=[
+        "top_unknown_key",
+        "top_unknown_backend",
+        "top_unknown_network",
+        "top_blank_bwrap_binary",
+        "top_nul_podman_binary",
+        "top_podman_missing_image",
+        "top_podman_blank_image",
+        "agent_unknown_key",
+        "agent_unknown_backend",
+        "agent_podman_missing_image",
+        "agent_podman_missing_image_over_bwrap_top",
+        "agent_podman_clears_inherited_image",
+    ],
+)
+def test_config_rejects_invalid_sandbox(payload: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        Config.model_validate(payload)
+
+
+def test_config_allows_agent_sandbox_none_over_top_level_sandbox() -> None:
+    config = Config.model_validate(
+        {
+            "sandbox": {"backend": "podman", "image": "localhost/agent:latest"},
+            "agents": {
+                "native": {
+                    "argv": ["claude", "--sandbox"],
+                    "sandbox": {"backend": "none"},
+                }
+            },
+        }
+    )
+
+    assert resolve_sandbox_config(config, "native").backend == "none"
+
+
+def test_config_allows_agent_podman_inheriting_top_level_image() -> None:
+    config = Config.model_validate(
+        {
+            "sandbox": {"backend": "bwrap", "image": "localhost/agent:latest"},
+            "agents": {"a": {"argv": ["a"], "sandbox": {"backend": "podman"}}},
+        }
+    )
+
+    resolved = resolve_sandbox_config(config, "a")
+    assert resolved.backend == "podman"
+    assert resolved.image == "localhost/agent:latest"
+
+
+def test_resolve_sandbox_scalar_precedence() -> None:
+    config = Config.model_validate(
+        {
+            "sandbox": {
+                "backend": "bwrap",
+                "network": "host",
+                "mask_env_file": False,
+                "bwrap_binary": "/usr/bin/bwrap",
+            },
+            "agents": {
+                "a": {
+                    "argv": ["a"],
+                    "sandbox": {
+                        "network": "none",
+                        "mask_env_file": True,
+                        "bwrap_binary": "/agent/bwrap",
+                    },
+                }
+            },
+        }
+    )
+
+    agent = resolve_sandbox_config(config, "a")
+    assert agent.backend == "bwrap"
+    assert agent.network == "none"
+    assert agent.mask_env_file is True
+    assert agent.bwrap_binary == "/agent/bwrap"
+
+    partial = resolve_sandbox_config(
+        config,
+        "a",
+        SandboxOverride(network="host", mask_env_file=False),
+    )
+    assert partial.network == "host"
+    assert partial.mask_env_file is False
+    assert partial.bwrap_binary == "/agent/bwrap"
+
+    explicit = resolve_sandbox_config(
+        config,
+        "a",
+        SandboxConfig(
+            backend="none",
+            network="host",
+            mask_env_file=True,
+            bwrap_binary="/cli/bwrap",
+        ),
+    )
+    assert explicit.backend == "none"
+    assert explicit.bwrap_binary == "/cli/bwrap"
+
+
+def test_resolve_sandbox_override_ignores_none_for_non_nullable_fields() -> None:
+    config = Config.model_validate(
+        {
+            "sandbox": {"backend": "bwrap"},
+            "agents": {"a": {"argv": ["a"], "sandbox": {"network": "none"}}},
+        }
+    )
+
+    resolved = resolve_sandbox_config(
+        config,
+        "a",
+        SandboxOverride(network=None, backend=None),
+    )
+
+    assert resolved.backend == "bwrap"
+    assert resolved.network == "none"
+
+
+def test_resolve_sandbox_override_can_clear_inherited_image() -> None:
+    config = Config.model_validate(
+        {
+            "sandbox": {"backend": "bwrap", "image": "old-image"},
+            "agents": {"a": {"argv": ["a"], "sandbox": {"image": None}}},
+        }
+    )
+
+    assert resolve_sandbox_config(config, "a").image is None
+    assert (
+        resolve_sandbox_config(config, "a", SandboxOverride(image=None)).image is None
+    )
+
+
+def test_resolve_sandbox_merges_and_dedupes_list_fields() -> None:
+    config = Config.model_validate(
+        {
+            "sandbox": {
+                "backend": "bwrap",
+                "masked_paths": ["top.txt", "shared.txt"],
+                "agent_rw_paths": ["top-rw"],
+                "extra_ro_paths": ["/opt/top", "/opt/shared"],
+                "extra_rw_paths": ["/var/top-rw"],
+            },
+            "agents": {
+                "a": {
+                    "argv": ["a"],
+                    "sandbox_rw_paths": ["agent-rw", "top-rw"],
+                    "sandbox": {
+                        "masked_paths": ["shared.txt", "agent.txt"],
+                        "agent_rw_paths": ["agent-sandbox-rw"],
+                        "extra_ro_paths": ["/opt/shared", "/opt/agent"],
+                        "extra_rw_paths": ["/var/agent-rw"],
+                    },
+                }
+            },
+        }
+    )
+
+    resolved = resolve_sandbox_config(
+        config,
+        "a",
+        SandboxOverride(
+            masked_paths=["override.txt", "top.txt"],
+            agent_rw_paths=["override-rw"],
+            extra_ro_paths=["/opt/override"],
+            extra_rw_paths=["/var/override-rw"],
+        ),
+    )
+
+    assert resolved.masked_paths == [
+        "top.txt",
+        "shared.txt",
+        "agent.txt",
+        "override.txt",
+    ]
+    assert resolved.agent_rw_paths == [
+        "top-rw",
+        "agent-sandbox-rw",
+        "agent-rw",
+        "override-rw",
+    ]
+    assert resolved.extra_ro_paths == [
+        "/opt/top",
+        "/opt/shared",
+        "/opt/agent",
+        "/opt/override",
+    ]
+    assert resolved.extra_rw_paths == [
+        "/var/top-rw",
+        "/var/agent-rw",
+        "/var/override-rw",
+    ]
+
+
+def test_resolve_sandbox_unknown_and_legacy_agent_use_top_level() -> None:
+    config = Config.model_validate(
+        {
+            "sandbox": {"backend": "bwrap"},
+            "agents": {"legacy": "legacy-bin --acp"},
+        }
+    )
+
+    assert resolve_sandbox_config(config, "missing").backend == "bwrap"
+    assert resolve_sandbox_config(config, "legacy").backend == "bwrap"
+
+
+def test_resolve_agent_sandbox_loads_config_and_applies_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    config_file = tmp_path / "config.json"
+    config_file.write_text(
+        json.dumps(
+            {
+                "sandbox": {"backend": "bwrap", "network": "host"},
+                "agents": {
+                    "a": {
+                        "argv": ["a"],
+                        "sandbox_rw_paths": ["~/extra"],
+                        "sandbox": {"network": "none"},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("acpterm.config.CONFIG_FILE", config_file)
+
+    resolved = resolve_agent_sandbox("a", SandboxOverride(network="host"))
+    assert resolved.backend == "bwrap"
+    assert resolved.network == "host"
+    assert resolved.agent_rw_paths == ["~/extra"]
+
+
+def test_resolve_agent_sandbox_fails_closed_on_corrupt_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config_file = tmp_path / "config.json"
+    config_file.write_text('{"sandbox": {"backend": "docker"}}', encoding="utf-8")
+    monkeypatch.setattr("acpterm.config.CONFIG_FILE", config_file)
+
+    with pytest.raises(RuntimeError, match="could not be parsed"):
+        resolve_agent_sandbox("opencode")
+    capsys.readouterr()

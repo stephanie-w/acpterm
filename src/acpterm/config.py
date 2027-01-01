@@ -8,9 +8,17 @@ import shutil
 from typing import Literal
 
 from acp import schema as acp_schema
-from pydantic import BaseModel, ConfigDict, Field, field_validator, PrivateAttr
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+    PrivateAttr,
+)
 
 from .hooks import HookDefinition
+from .sandbox import SandboxConfig, SandboxOverride
 
 
 CONFIG_FILE = Path.home() / ".acpterm" / "config.json"
@@ -108,6 +116,8 @@ class AgentDefinition(BaseModel):
     env_allow: list[str] | None = None
     env_block: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
+    sandbox_rw_paths: list[str] = Field(default_factory=list)
+    sandbox: SandboxOverride | None = None
 
     @field_validator("argv")
     @classmethod
@@ -160,6 +170,7 @@ class Config(BaseModel):
     max_prompt_chars: int = Field(default=100000)
     hooks: list[HookDefinition] = Field(default_factory=list)
     mcp_servers: list[McpServer] = Field(default_factory=list)
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     _load_failed: bool = PrivateAttr(default=False)
 
     @field_validator("mcp_servers", mode="before")
@@ -168,6 +179,12 @@ class Config(BaseModel):
         if isinstance(value, list):
             return parse_mcp_servers(value)
         return value
+
+    @model_validator(mode="after")
+    def _validate_agent_sandboxes(self) -> Config:
+        for agent_name in self.agents:
+            resolve_sandbox_config(self, agent_name)
+        return self
 
     def get_agent_command(self, agent_name: str) -> list[str]:
         """Validate and resolve the full spawn command for an agent.
@@ -316,6 +333,108 @@ class Config(BaseModel):
             ],
         }
         return defaults.get(agent_name, [])
+
+
+_SANDBOX_SCALAR_FIELDS: tuple[str, ...] = (
+    "backend",
+    "image",
+    "network",
+    "mask_env_file",
+    "use_default_agent_paths",
+    "bwrap_binary",
+    "podman_binary",
+)
+
+
+def _merge_sandbox_lists(*sources: list[str] | None) -> list[str]:
+    merged: list[str] = []
+    for source in sources:
+        if source:
+            merged.extend(source)
+    return list(dict.fromkeys(merged))
+
+
+def resolve_sandbox_config(
+    config: Config,
+    agent_name: str | None = None,
+    override: SandboxConfig | SandboxOverride | None = None,
+) -> SandboxConfig:
+    """Resolve effective sandbox settings with documented precedence.
+
+    Precedence is ``override > per-agent override > top-level default > none``.
+    Scalar fields replace lower-precedence values, while list fields merge in
+    precedence order with duplicates removed.
+
+    Raises:
+        ValidationError: If the merged configuration violates sandbox invariants.
+    """
+    top = config.sandbox
+    agent_override: SandboxOverride | None = None
+    agent_rw_paths: list[str] = []
+    if agent_name is not None and agent_name in config.agents:
+        entry = config.agents[agent_name]
+        if isinstance(entry, AgentDefinition):
+            agent_override = entry.sandbox
+            agent_rw_paths = list(entry.sandbox_rw_paths)
+
+    merged: dict[str, object] = {}
+    for field_name in _SANDBOX_SCALAR_FIELDS:
+        value = getattr(top, field_name)
+        if agent_override is not None and field_name in agent_override.model_fields_set:
+            candidate = getattr(agent_override, field_name)
+            if candidate is not None or field_name == "image":
+                value = candidate
+        if isinstance(override, SandboxOverride):
+            if field_name in override.model_fields_set:
+                candidate = getattr(override, field_name)
+                if candidate is not None or field_name == "image":
+                    value = candidate
+        elif isinstance(override, SandboxConfig):
+            value = getattr(override, field_name)
+        merged[field_name] = value
+
+    merged["masked_paths"] = _merge_sandbox_lists(
+        top.masked_paths,
+        agent_override.masked_paths if agent_override is not None else None,
+        override.masked_paths if override is not None else None,
+    )
+    merged["agent_rw_paths"] = _merge_sandbox_lists(
+        top.agent_rw_paths,
+        agent_override.agent_rw_paths if agent_override is not None else None,
+        agent_rw_paths,
+        override.agent_rw_paths if override is not None else None,
+    )
+    merged["extra_ro_paths"] = _merge_sandbox_lists(
+        top.extra_ro_paths,
+        agent_override.extra_ro_paths if agent_override is not None else None,
+        override.extra_ro_paths if override is not None else None,
+    )
+    merged["extra_rw_paths"] = _merge_sandbox_lists(
+        top.extra_rw_paths,
+        agent_override.extra_rw_paths if agent_override is not None else None,
+        override.extra_rw_paths if override is not None else None,
+    )
+    return SandboxConfig.model_validate(merged)
+
+
+def resolve_agent_sandbox(
+    agent_name: str,
+    override: SandboxConfig | SandboxOverride | None = None,
+) -> SandboxConfig:
+    """Resolve effective sandbox settings for an agent from loaded config.
+
+    Raises:
+        RuntimeError: If the configuration file failed to parse. Spawning must
+            fail closed instead of silently disabling the sandbox.
+    """
+    config = Config.load()
+    if config._load_failed:
+        msg = (
+            f"Refusing to resolve sandbox for agent '{agent_name}' because "
+            f"{CONFIG_FILE} could not be parsed. Fix the configuration file first."
+        )
+        raise RuntimeError(msg)
+    return resolve_sandbox_config(config, agent_name, override)
 
 
 def resolve_agent_command(agent_name: str) -> list[str]:

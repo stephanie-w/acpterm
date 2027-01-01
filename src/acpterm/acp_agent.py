@@ -10,6 +10,7 @@ from functools import partial
 import inspect
 import json
 import logging
+import os
 from pathlib import Path
 import shutil
 import stat
@@ -33,6 +34,7 @@ from .config import (
     NonInteractivePermissions,
     OutputFormat,
     PermissionMode,
+    resolve_agent_sandbox,
     resolve_agent_spawn,
 )
 from .hooks import HookDefinition, PermissionHookResult
@@ -46,6 +48,13 @@ from .output import (
     render_session_event,
     reset_state,
     SessionResponse,
+)
+from .sandbox import (
+    resolve_effective_masked_paths,
+    SandboxConfig,
+    SandboxContext,
+    SandboxOverride,
+    wrap_command,
 )
 from .session_events import (
     AvailableCommandsEvent,
@@ -1791,6 +1800,7 @@ class ACPAgent:
         cleanup_callbacks: Sequence[Callable[[], Awaitable[None] | None]] | None = None,
         cleanup_paths: Sequence[Path] | None = None,
         masked_paths: Sequence[Path] | None = None,
+        sandbox: SandboxConfig | SandboxOverride | None = None,
     ) -> None:
         if command is not None and len(command) == 0:
             raise ValueError("command must not be empty")
@@ -1833,6 +1843,7 @@ class ACPAgent:
                 (project_root / masked).resolve() for masked in (masked_paths or ())
             )
         )
+        self._sandbox = sandbox
 
         self._conn: ClientSideConnection | None = None
         self._client: AgentClient | None = None
@@ -1938,6 +1949,49 @@ class ACPAgent:
                 field_meta={},
             )
 
+            if self._command is not None:
+                cmd = list(self._command)
+                env = dict(self._env) if self._env is not None else None
+                if isinstance(self._sandbox, SandboxConfig):
+                    effective_sandbox = self._sandbox
+                elif isinstance(self._sandbox, SandboxOverride):
+                    effective_sandbox = resolve_agent_sandbox(
+                        self.agent_binary, override=self._sandbox
+                    )
+                else:
+                    effective_sandbox = SandboxConfig()
+            else:
+                cmd, resolved_env = resolve_agent_spawn(self.agent_binary)
+                env = dict(self._env) if self._env is not None else resolved_env
+                effective_sandbox = resolve_agent_sandbox(
+                    self.agent_binary, override=self._sandbox
+                )
+
+            effective_masked_paths = self._masked_paths
+            if effective_sandbox.backend != "none":
+                sandbox_context = SandboxContext(
+                    workspace=self.project_root_path,
+                    read_only_workspace=self._read_only,
+                    additional_directories=self._additional_directories,
+                    agent_name=self.agent_binary,
+                    env=env,
+                )
+                wrapped = wrap_command(cmd, effective_sandbox, sandbox_context)
+                self._cleanup_paths = (*self._cleanup_paths, *wrapped.cleanup_paths)
+                cmd = list(wrapped.command)
+                if wrapped.extra_env:
+                    merged_env = dict(os.environ) if env is None else dict(env)
+                    merged_env.update(wrapped.extra_env)
+                    env = merged_env
+                sandbox_masked = resolve_effective_masked_paths(
+                    effective_sandbox,
+                    self.project_root_path.resolve(),
+                    env=env,
+                )
+                effective_masked_paths = tuple(
+                    dict.fromkeys((*self._masked_paths, *sandbox_masked))
+                )
+
             client = AgentClient(
                 auto_approve=self._auto_approve,
                 permission_mode=self._permission_mode,
@@ -1958,16 +2012,10 @@ class ACPAgent:
                 enable_fs=self._enable_fs,
                 output_format=self._output_format,
                 json_strict=self._json_strict,
-                masked_paths=self._masked_paths,
+                masked_paths=effective_masked_paths,
             )
             self._client = client
 
-            if self._command is not None:
-                cmd = list(self._command)
-                env = dict(self._env) if self._env is not None else None
-            else:
-                cmd, resolved_env = resolve_agent_spawn(self.agent_binary)
-                env = dict(self._env) if self._env is not None else resolved_env
             self._transport_ctx = spawn_stdio_transport(
                 cmd[0],
                 *cmd[1:],
