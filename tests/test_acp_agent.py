@@ -53,7 +53,9 @@ from acpterm.acp_agent import (
     validate_config_option_value,
 )
 from acpterm.cli import _fetch_and_cache_agent_info
+from acpterm.config import Config
 from acpterm.hooks import HookDefinition, PermissionHookResult
+from acpterm.sandbox import SandboxConfig, SandboxOverride
 from acpterm.session_events import (
     AvailableCommandsEvent,
     CompactionUpdateEvent,
@@ -2674,6 +2676,7 @@ async def test_start_passes_project_root_as_cwd(
         "acpterm.acp_agent.resolve_agent_spawn",
         lambda _name: (["fake-agent"], {"FAKE": "1"}),
     )
+    monkeypatch.setattr("acpterm.config.Config.load", lambda: _NoConfig())
 
     agent = ACPAgent(project_root=tmp_path)
 
@@ -2698,6 +2701,7 @@ async def test_start_spawns_with_devnull_stderr(
         "acpterm.acp_agent.resolve_agent_spawn",
         lambda _name: (["fake-agent"], {"FAKE": "1"}),
     )
+    monkeypatch.setattr("acpterm.config.Config.load", lambda: _NoConfig())
 
     agent = ACPAgent(project_root=tmp_path, silent=True)
 
@@ -2726,6 +2730,7 @@ async def test_start_structured_agent_passes_argv_and_env_to_spawn(
             {"OPENAI_API_KEY": "ok", "PATH": "/bin"},
         ),
     )
+    monkeypatch.setattr("acpterm.config.Config.load", lambda: _NoConfig())
 
     agent = ACPAgent(project_root=tmp_path)
 
@@ -2810,6 +2815,7 @@ async def test_start_env_override_without_command_resolves_spawn(
 
     monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
     monkeypatch.setattr("acpterm.acp_agent.resolve_agent_spawn", fake_resolve)
+    monkeypatch.setattr("acpterm.config.Config.load", lambda: _NoConfig())
 
     agent = ACPAgent(
         project_root=tmp_path, agent_binary="custom", env={"OVERRIDE": "1"}
@@ -2841,6 +2847,7 @@ async def test_start_default_spawn_resolves_command_and_env(
 
     monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
     monkeypatch.setattr("acpterm.acp_agent.resolve_agent_spawn", fake_resolve)
+    monkeypatch.setattr("acpterm.config.Config.load", lambda: _NoConfig())
 
     agent = ACPAgent(project_root=tmp_path, agent_binary="custom")
 
@@ -3042,6 +3049,317 @@ async def test_start_forwards_masked_paths_to_client(
         await agent.stop()
 
 
+def _argv_contains_sequence(argv: tuple[str, ...], expected: tuple[str, ...]) -> bool:
+    return any(
+        argv[index : index + len(expected)] == expected
+        for index in range(len(argv) - len(expected) + 1)
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_sandbox_wraps_command_with_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    extra = tmp_path / "shared"
+    extra.mkdir()
+    captured: dict[str, object] = {}
+
+    def fake_spawn(*args: object, **kwargs: object) -> None:
+        captured["args"] = args
+        captured["env"] = kwargs["env"]
+        raise _SpawnShortCircuit
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
+    agent = ACPAgent(
+        project_root=workspace,
+        command=["fake-agent", "--acp"],
+        env={"PATH": "/bin"},
+        additional_directories=[extra],
+        sandbox=SandboxConfig(
+            backend="bwrap",
+            network="none",
+            bwrap_binary="fake-bwrap",
+            use_default_agent_paths=False,
+        ),
+    )
+
+    with pytest.raises(_SpawnShortCircuit):
+        await agent.start()
+
+    args = cast(tuple[str, ...], captured["args"])
+    assert args[0] == "fake-bwrap"
+    assert "--unshare-net" in args
+    assert _argv_contains_sequence(
+        args,
+        ("--ro-bind", str(extra.resolve()), str(extra.resolve())),
+    )
+    assert _argv_contains_sequence(
+        args,
+        ("--bind", str(workspace.resolve()), str(workspace.resolve())),
+    )
+    assert args[-3:] == ("--", "fake-agent", "--acp")
+    assert captured["env"] == {"PATH": "/bin"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("read_only", "expected_flag", "forbidden_flag"),
+    [(True, "--ro-bind", "--bind"), (False, "--bind", "--ro-bind")],
+    ids=["read_only", "writable"],
+)
+async def test_start_sandbox_maps_read_only_to_workspace_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    read_only: bool,
+    expected_flag: str,
+    forbidden_flag: str,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    captured: dict[str, object] = {}
+
+    def fake_spawn(*args: object, **_kwargs: object) -> None:
+        captured["args"] = args
+        raise _SpawnShortCircuit
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
+    agent = ACPAgent(
+        project_root=workspace,
+        command=["fake-agent"],
+        silent=True,
+        read_only=read_only,
+        sandbox=SandboxConfig(
+            backend="bwrap",
+            bwrap_binary="fake-bwrap",
+            use_default_agent_paths=False,
+        ),
+    )
+
+    with pytest.raises(_SpawnShortCircuit):
+        await agent.start()
+
+    args = cast(tuple[str, ...], captured["args"])
+    workspace_path = str(workspace.resolve())
+    assert _argv_contains_sequence(
+        args, (expected_flag, workspace_path, workspace_path)
+    )
+    assert not _argv_contains_sequence(
+        args, (forbidden_flag, workspace_path, workspace_path)
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_sandbox_resolves_config_with_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    captured: dict[str, object] = {}
+
+    def fake_spawn(*args: object, **_kwargs: object) -> None:
+        captured["args"] = args
+        raise _SpawnShortCircuit
+
+    def fake_resolve(_name: str) -> tuple[list[str], dict[str, str]]:
+        return ["resolved-agent"], {"RESOLVED": "1"}
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
+    monkeypatch.setattr("acpterm.acp_agent.resolve_agent_spawn", fake_resolve)
+    monkeypatch.setattr(
+        "acpterm.config.Config.load",
+        lambda: Config(
+            sandbox=SandboxConfig(
+                backend="bwrap",
+                bwrap_binary="config-bwrap",
+                use_default_agent_paths=False,
+            ),
+            agents={
+                "custom": {
+                    "argv": ["resolved-agent"],
+                    "sandbox": {"network": "none"},
+                }
+            },
+        ),
+    )
+    agent = ACPAgent(
+        project_root=workspace,
+        agent_binary="custom",
+        silent=True,
+        sandbox=SandboxOverride(network="host"),
+    )
+
+    with pytest.raises(_SpawnShortCircuit):
+        await agent.start()
+
+    args = cast(tuple[str, ...], captured["args"])
+    assert args[0] == "config-bwrap"
+    assert "--unshare-net" not in args
+    assert args[-2:] == ("--", "resolved-agent")
+
+
+@pytest.mark.asyncio
+async def test_start_sandbox_masks_env_and_configured_paths_for_fs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    custom = workspace / "secrets" / "token.txt"
+    custom.parent.mkdir()
+    custom.write_text("secret", encoding="utf-8")
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    agent = ACPAgent(
+        project_root=workspace,
+        silent=True,
+        command=["fake-agent"],
+        sandbox=SandboxConfig(
+            backend="bwrap",
+            bwrap_binary="fake-bwrap",
+            use_default_agent_paths=False,
+            mask_env_file=True,
+            masked_paths=["secrets/../secrets/token.txt"],
+        ),
+    )
+
+    await agent.start(load_existing=False)
+    try:
+        assert agent._client is not None
+        for path in (".env", "secrets/token.txt"):
+            with pytest.raises(RequestError) as read_info:
+                await agent._client.read_text_file(session_id="fresh", path=path)
+            assert read_info.value.data == {"path": path, "reason": "Path is masked"}
+            with pytest.raises(RequestError) as write_info:
+                await agent._client.write_text_file(
+                    session_id="fresh", path=path, content="overwritten"
+                )
+            assert write_info.value.data == {"path": path, "reason": "Path is masked"}
+        assert not (workspace / ".env").exists()
+        assert custom.read_text(encoding="utf-8") == "secret"
+    finally:
+        await agent.stop()
+
+
+@pytest.mark.asyncio
+async def test_start_sandbox_cleanup_removes_podman_env_file_on_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    captured: dict[str, object] = {}
+
+    def capture_spawn(*args: object, **_kwargs: object) -> _FakeTransport:
+        captured["args"] = args
+        return _FakeTransport()
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", capture_spawn)
+    agent = ACPAgent(
+        project_root=workspace,
+        silent=True,
+        command=["fake-agent"],
+        sandbox=SandboxConfig(
+            backend="podman",
+            image="localhost/agent:latest",
+            podman_binary="fake-podman",
+            use_default_agent_paths=False,
+        ),
+    )
+
+    await agent.start(load_existing=False)
+    try:
+        args = cast(tuple[str, ...], captured["args"])
+        assert args[0] == "fake-podman"
+        env_file = Path(args[args.index("--env-file") + 1])
+        assert env_file.exists()
+    finally:
+        await agent.stop()
+    assert not env_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_start_sandbox_cleanup_removes_podman_env_file_on_spawn_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    captured: dict[str, object] = {}
+
+    def fail_spawn(*args: object, **_kwargs: object) -> None:
+        captured["args"] = args
+        argv = cast(tuple[str, ...], args)
+        env_file = Path(argv[argv.index("--env-file") + 1])
+        captured["env_file_exists"] = env_file.exists()
+        raise RuntimeError("spawn failed")
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fail_spawn)
+    agent = ACPAgent(
+        project_root=workspace,
+        silent=True,
+        command=["fake-agent"],
+        sandbox=SandboxConfig(
+            backend="podman",
+            image="localhost/agent:latest",
+            podman_binary="fake-podman",
+            use_default_agent_paths=False,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="spawn failed"):
+        await agent.start(load_existing=False)
+
+    args = cast(tuple[str, ...], captured["args"])
+    env_file = Path(args[args.index("--env-file") + 1])
+    assert captured["env_file_exists"] is True
+    assert not env_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_start_sandbox_cleanup_removes_podman_env_file_on_init_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    conn = _FakeConnection()
+    conn.initialize.side_effect = RuntimeError("initialize failed")
+    _install_start_harness(monkeypatch, conn)
+    captured: dict[str, object] = {}
+
+    def capture_spawn(*args: object, **_kwargs: object) -> _FakeTransport:
+        captured["args"] = args
+        argv = cast(tuple[str, ...], args)
+        env_file = Path(argv[argv.index("--env-file") + 1])
+        captured["env_file_exists"] = env_file.exists()
+        return _FakeTransport()
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", capture_spawn)
+    agent = ACPAgent(
+        project_root=workspace,
+        silent=True,
+        command=["fake-agent"],
+        sandbox=SandboxConfig(
+            backend="podman",
+            image="localhost/agent:latest",
+            podman_binary="fake-podman",
+            use_default_agent_paths=False,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="initialize failed"):
+        await agent.start(load_existing=False)
+
+    args = cast(tuple[str, ...], captured["args"])
+    env_file = Path(args[args.index("--env-file") + 1])
+    assert captured["env_file_exists"] is True
+    assert not env_file.exists()
+
+
 class _FakeTransport:
     def __init__(self) -> None:
         self.exited = False
@@ -3076,6 +3394,10 @@ class _FakeConnection:
 
 
 class _NoConfig:
+    sandbox = SandboxConfig()
+    agents: dict[str, object] = {}
+    _load_failed = False
+
     def get_default_model(self, _binary: str | None = None) -> None:
         return None
 
@@ -3084,6 +3406,10 @@ class _NoConfig:
 
 
 class _DefaultsConfig:
+    sandbox = SandboxConfig()
+    agents: dict[str, object] = {}
+    _load_failed = False
+
     def __init__(self, model: str | None = None, mode: str | None = None) -> None:
         self._model = model
         self._mode = mode

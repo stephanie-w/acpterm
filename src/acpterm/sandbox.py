@@ -109,6 +109,37 @@ class SandboxConfig(BaseModel):
         return self
 
 
+class SandboxOverride(BaseModel):
+    """Partial sandbox configuration used for per-agent or CLI overrides."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    backend: SandboxBackend | None = None
+    image: str | None = None
+    network: SandboxNetwork | None = None
+    mask_env_file: bool | None = None
+    masked_paths: list[str] | None = None
+    use_default_agent_paths: bool | None = None
+    agent_rw_paths: list[str] | None = None
+    extra_ro_paths: list[str] | None = None
+    extra_rw_paths: list[str] | None = None
+    bwrap_binary: str | None = None
+    podman_binary: str | None = None
+
+    @field_validator("bwrap_binary", "podman_binary")
+    @classmethod
+    def _validate_binary(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            msg = "Sandbox binary must not be empty or whitespace-only"
+            raise ValueError(msg)
+        if "\x00" in value:
+            msg = "Sandbox binary must not contain NUL bytes"
+            raise ValueError(msg)
+        return value
+
+
 @dataclass(frozen=True)
 class SandboxContext:
     """Per-spawn host context used to plan sandbox mounts."""
@@ -571,6 +602,34 @@ def _masked_path(path: Path) -> Path | None:
     return None
 
 
+def resolve_effective_masked_paths(
+    config: SandboxConfig,
+    workspace: Path,
+    *,
+    home_dir: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[Path]:
+    """Return normalized paths to mask, including non-existent workspace ``.env``.
+
+    Unlike container bind-mount planning, this does not require targets to exist
+    so host-side filesystem operations can also reject writes to masked paths.
+    """
+    home = _resolve_home(home_dir)
+    effective_env: Mapping[str, str] = os.environ if env is None else env
+    masked: list[Path] = []
+    if config.mask_env_file:
+        masked.append(Path(os.path.normpath(workspace / ".env")))
+    for raw in config.masked_paths:
+        expanded = _expand_path(raw, home, effective_env)
+        if expanded is None:
+            continue
+        candidate = expanded if expanded.is_absolute() else workspace / expanded
+        normalized = Path(os.path.normpath(candidate))
+        if normalized not in masked:
+            masked.append(normalized)
+    return masked
+
+
 def _resolve_masked_paths(
     config: SandboxConfig,
     workspace: Path,
@@ -579,15 +638,9 @@ def _resolve_masked_paths(
 ) -> list[Path]:
     """Return existing non-directory paths whose contents must be masked."""
     masked: list[Path] = []
-    if config.mask_env_file:
-        env_file = _masked_path(workspace / ".env")
-        if env_file is not None:
-            masked.append(env_file)
-    for raw in config.masked_paths:
-        expanded = _expand_path(raw, home, effective_env)
-        if expanded is None:
-            continue
-        candidate = expanded if expanded.is_absolute() else workspace / expanded
+    for candidate in resolve_effective_masked_paths(
+        config, workspace, home_dir=home, env=effective_env
+    ):
         mask_path = _masked_path(candidate)
         if mask_path is not None and mask_path not in masked:
             masked.append(mask_path)

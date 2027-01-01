@@ -89,6 +89,118 @@ def test_config_allows_blank_image_for_non_podman() -> None:
     assert sb.SandboxConfig(backend="bwrap", image="  ").image == "  "
 
 
+def test_override_defaults_all_none() -> None:
+    override = sb.SandboxOverride()
+
+    assert override.model_dump() == {
+        "backend": None,
+        "image": None,
+        "network": None,
+        "mask_env_file": None,
+        "masked_paths": None,
+        "use_default_agent_paths": None,
+        "agent_rw_paths": None,
+        "extra_ro_paths": None,
+        "extra_rw_paths": None,
+        "bwrap_binary": None,
+        "podman_binary": None,
+    }
+
+
+def test_override_accepts_partial_fields() -> None:
+    override = sb.SandboxOverride(backend="none", extra_ro_paths=["/opt/x"])
+
+    assert override.backend == "none"
+    assert override.image is None
+    assert override.extra_ro_paths == ["/opt/x"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{"backnd": "bwrap"}, {"backend": "docker"}, {"network": "bridge"}],
+    ids=["unknown_key", "unknown_backend", "unknown_network"],
+)
+def test_override_rejects_unknown_keys_and_invalid_enums(
+    payload: dict[str, object],
+) -> None:
+    with pytest.raises(ValidationError):
+        sb.SandboxOverride.model_validate(payload)
+
+
+@pytest.mark.parametrize("binary", ["", "   ", "bwrap\x00"])
+def test_override_rejects_invalid_binaries(binary: str) -> None:
+    with pytest.raises(ValidationError):
+        sb.SandboxOverride(bwrap_binary=binary)
+    with pytest.raises(ValidationError):
+        sb.SandboxOverride(podman_binary=binary)
+
+
+def test_resolve_effective_masked_paths_includes_nonexistent_env(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    paths = sb.resolve_effective_masked_paths(
+        sb.SandboxConfig(mask_env_file=True), workspace
+    )
+
+    assert paths == [workspace / ".env"]
+    assert not (workspace / ".env").exists()
+
+
+def test_resolve_effective_masked_paths_skips_env_when_disabled(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / ".env").write_text("SECRET=1", encoding="utf-8")
+
+    paths = sb.resolve_effective_masked_paths(
+        sb.SandboxConfig(mask_env_file=False), workspace
+    )
+
+    assert paths == []
+
+
+def test_resolve_effective_masked_paths_expands_and_dedupes(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    env = {"SECRET_DIR": str(tmp_path / "from-env")}
+    config = sb.SandboxConfig(
+        mask_env_file=True,
+        masked_paths=[
+            "sub/../secret.txt",
+            str(workspace / "secret.txt"),
+            "~/token",
+            "$SECRET_DIR/key",
+            "${SECRET_DIR}/key",
+            "   ",
+            ".env",
+        ],
+    )
+
+    paths = sb.resolve_effective_masked_paths(config, workspace, home_dir=home, env=env)
+
+    assert paths == [
+        workspace / ".env",
+        workspace / "secret.txt",
+        home / "token",
+        tmp_path / "from-env" / "key",
+    ]
+
+
+def test_resolve_effective_masked_paths_rejects_nul(tmp_path: Path) -> None:
+    config = sb.SandboxConfig(masked_paths=["bad\x00path"])
+
+    with pytest.raises(ValueError, match="NUL"):
+        sb.resolve_effective_masked_paths(config, tmp_path)
+
+
 def test_dns_symlink_outside_system_dirs_is_mounted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
