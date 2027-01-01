@@ -475,6 +475,19 @@ agent = ACPAgent(
 )
 ```
 
+Library callers can override how the agent subprocess is spawned and register lifecycle cleanup. When `command` is omitted, `ACPAgent` resolves the command from `agent_binary` as usual; when `env` is omitted, the resolved spawn environment (or the process environment if `command` is injected without `env`) is used. `cleanup_callbacks` (sync or async zero-argument callables) and `cleanup_paths` (files, symlinks, or directories) run best-effort exactly once when the agent stops, including after a failed `start()`. Pass `masked_paths` (relative to `project_root` or absolute) to reject host-side `fs/read_text_file` and `fs/write_text_file` requests that target those paths, including through symlinks and descendants of masked directories:
+
+```python
+agent = ACPAgent(
+    project_root=Path("."),
+    command=["my-agent", "--acp"],
+    env={"MY_AGENT_TOKEN": "secret"},
+    cleanup_callbacks=[remove_temp_state],
+    cleanup_paths=[Path(".acp-tmp")],
+    masked_paths=[Path(".env"), Path("secrets")],
+)
+```
+
 ## Permission Modes
 
 Permission handling can be selected explicitly with mutually exclusive global flags:

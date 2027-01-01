@@ -376,6 +376,104 @@ async def test_file_rpc_rejects_symlink_that_escapes_workspace(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "write"])
+async def test_masked_paths_reject_direct_symlink_and_traversal(
+    tmp_path: Path, operation: str
+) -> None:
+    (tmp_path / ".env").write_text("SECRET=1")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "alias.txt").symlink_to(tmp_path / ".env")
+    recorder = TranscriptRecorder("prompt")
+    client = AgentClient(
+        project_root=tmp_path,
+        recorder=recorder,
+        masked_paths=[Path(".env"), tmp_path / ".env"],
+    )
+    paths = [
+        ".env",
+        "./.env",
+        "sub/../.env",
+        str(tmp_path / ".env"),
+        "alias.txt",
+    ]
+
+    for path in paths:
+        with pytest.raises(RequestError) as info:
+            if operation == "write":
+                await client.write_text_file(
+                    session_id="session", path=path, content="pwned"
+                )
+            else:
+                await client.read_text_file(session_id="session", path=path)
+
+        assert info.value.code == -32602
+        assert info.value.data == {"path": path, "reason": "Path is masked"}
+
+    assert (tmp_path / ".env").read_text() == "SECRET=1"
+    assert recorder.file_operations == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "write"])
+async def test_masked_paths_reject_nested_and_nonexistent_targets(
+    tmp_path: Path, operation: str
+) -> None:
+    secrets = tmp_path / "secrets"
+    secrets.mkdir()
+    target = secrets / "inner.txt"
+    target.write_text("secret")
+    client = AgentClient(
+        project_root=tmp_path,
+        masked_paths=[Path("secrets"), Path(".env.local")],
+    )
+
+    for path in ("secrets", "secrets/inner.txt", ".env.local"):
+        with pytest.raises(RequestError) as info:
+            if operation == "write":
+                await client.write_text_file(
+                    session_id="session", path=path, content="pwned"
+                )
+            else:
+                await client.read_text_file(session_id="session", path=path)
+
+        assert info.value.code == -32602
+        assert info.value.data == {"path": path, "reason": "Path is masked"}
+
+    assert target.read_text() == "secret"
+    assert not (tmp_path / ".env.local").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masked_paths", [None, []], ids=["default", "empty"])
+async def test_masked_paths_unset_preserves_behavior(
+    tmp_path: Path, masked_paths: list[Path] | None
+) -> None:
+    (tmp_path / ".env").write_text("SECRET=1")
+    (tmp_path / ".env.example").write_text("EXAMPLE=1")
+    client = AgentClient(project_root=tmp_path, masked_paths=masked_paths)
+
+    resp = await client.read_text_file(session_id="session", path=".env")
+    assert resp.content == "SECRET=1"
+    await client.write_text_file(session_id="session", path=".env", content="NEW=1")
+    assert (tmp_path / ".env").read_text() == "NEW=1"
+
+
+@pytest.mark.asyncio
+async def test_masked_paths_allow_prefix_sibling(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("SECRET=1")
+    (tmp_path / ".env.example").write_text("EXAMPLE=1")
+    client = AgentClient(project_root=tmp_path, masked_paths=[Path(".env")])
+
+    resp = await client.read_text_file(session_id="session", path=".env.example")
+    assert resp.content == "EXAMPLE=1"
+    await client.write_text_file(
+        session_id="session", path=".env.example", content="UPDATED=1"
+    )
+    assert (tmp_path / ".env.example").read_text() == "UPDATED=1"
+    assert (tmp_path / ".env").read_text() == "SECRET=1"
+
+
+@pytest.mark.asyncio
 async def test_read_text_file_missing_path_maps_to_resource_not_found(
     tmp_path: Path,
 ) -> None:
@@ -2636,6 +2734,312 @@ async def test_start_structured_agent_passes_argv_and_env_to_spawn(
 
     assert captured["args"] == ("opencode", "acp", "arg with space")
     assert captured["env"] == {"OPENAI_API_KEY": "ok", "PATH": "/bin"}
+
+
+@pytest.mark.asyncio
+async def test_start_command_override_skips_resolve_and_copies_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_spawn(*args: object, **kwargs: object) -> None:
+        captured["args"] = args
+        captured["env"] = kwargs["env"]
+        raise _SpawnShortCircuit
+
+    def fail_resolve(_name: str) -> tuple[list[str], dict[str, str]]:
+        raise AssertionError("resolve_agent_spawn should not be called")
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
+    monkeypatch.setattr("acpterm.acp_agent.resolve_agent_spawn", fail_resolve)
+
+    command = ["my-agent", "--flag"]
+    env = {"TOKEN": "abc"}
+    agent = ACPAgent(project_root=tmp_path, command=command, env=env)
+    command.append("mutated")
+    env["TOKEN"] = "mutated"
+
+    with pytest.raises(_SpawnShortCircuit):
+        await agent.start()
+
+    assert captured["args"] == ("my-agent", "--flag")
+    assert captured["env"] == {"TOKEN": "abc"}
+
+
+@pytest.mark.asyncio
+async def test_start_command_override_without_env_passes_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_spawn(*args: object, **kwargs: object) -> None:
+        captured["args"] = args
+        captured["env"] = kwargs["env"]
+        raise _SpawnShortCircuit
+
+    def fail_resolve(_name: str) -> tuple[list[str], dict[str, str]]:
+        raise AssertionError("resolve_agent_spawn should not be called")
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
+    monkeypatch.setattr("acpterm.acp_agent.resolve_agent_spawn", fail_resolve)
+
+    agent = ACPAgent(project_root=tmp_path, command=["my-agent"])
+
+    with pytest.raises(_SpawnShortCircuit):
+        await agent.start()
+
+    assert captured["args"] == ("my-agent",)
+    assert captured["env"] is None
+
+
+@pytest.mark.asyncio
+async def test_start_env_override_without_command_resolves_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+    resolve_calls: list[str] = []
+
+    def fake_spawn(*args: object, **kwargs: object) -> None:
+        captured["args"] = args
+        captured["env"] = kwargs["env"]
+        raise _SpawnShortCircuit
+
+    def fake_resolve(name: str) -> tuple[list[str], dict[str, str]]:
+        resolve_calls.append(name)
+        return ["resolved-agent"], {"ORIGINAL": "1"}
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
+    monkeypatch.setattr("acpterm.acp_agent.resolve_agent_spawn", fake_resolve)
+
+    agent = ACPAgent(
+        project_root=tmp_path, agent_binary="custom", env={"OVERRIDE": "1"}
+    )
+
+    with pytest.raises(_SpawnShortCircuit):
+        await agent.start()
+
+    assert resolve_calls == ["custom"]
+    assert captured["args"] == ("resolved-agent",)
+    assert captured["env"] == {"OVERRIDE": "1"}
+
+
+@pytest.mark.asyncio
+async def test_start_default_spawn_resolves_command_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+    resolve_calls: list[str] = []
+
+    def fake_spawn(*args: object, **kwargs: object) -> None:
+        captured["args"] = args
+        captured["env"] = kwargs["env"]
+        raise _SpawnShortCircuit
+
+    def fake_resolve(name: str) -> tuple[list[str], dict[str, str]]:
+        resolve_calls.append(name)
+        return ["resolved-agent", "--acp"], {"RESOLVED": "1"}
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fake_spawn)
+    monkeypatch.setattr("acpterm.acp_agent.resolve_agent_spawn", fake_resolve)
+
+    agent = ACPAgent(project_root=tmp_path, agent_binary="custom")
+
+    with pytest.raises(_SpawnShortCircuit):
+        await agent.start()
+
+    assert resolve_calls == ["custom"]
+    assert captured["args"] == ("resolved-agent", "--acp")
+    assert captured["env"] == {"RESOLVED": "1"}
+
+
+@pytest.mark.parametrize("command", [[], ()])
+def test_agent_rejects_empty_command(
+    tmp_path: Path, command: list[str] | tuple[str, ...]
+) -> None:
+    with pytest.raises(ValueError, match="command must not be empty"):
+        ACPAgent(project_root=tmp_path, command=command)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_callbacks_and_paths_run_once_on_stop(tmp_path: Path) -> None:
+    events: list[str] = []
+
+    def sync_callback() -> None:
+        events.append("sync")
+
+    async def async_callback() -> None:
+        events.append("async")
+
+    cleanup_file = tmp_path / "temp.txt"
+    cleanup_file.write_text("temp")
+    cleanup_dir = tmp_path / "temp-dir"
+    cleanup_dir.mkdir()
+    (cleanup_dir / "inner.txt").write_text("inner")
+    outside_file = tmp_path.parent / f"{tmp_path.name}-keep.txt"
+    outside_file.write_text("keep")
+    outside_dir = tmp_path.parent / f"{tmp_path.name}-keep-dir"
+    outside_dir.mkdir(exist_ok=True)
+    (outside_dir / "marker.txt").write_text("keep")
+    link_file = tmp_path / "link-file.txt"
+    link_file.symlink_to(outside_file)
+    link_dir = tmp_path / "link-dir"
+    link_dir.symlink_to(outside_dir)
+
+    agent = ACPAgent(
+        project_root=tmp_path,
+        cleanup_callbacks=[sync_callback, async_callback],
+        cleanup_paths=[cleanup_file, link_file, link_dir, cleanup_dir],
+    )
+
+    await agent.stop()
+    await agent.stop()
+
+    assert events == ["sync", "async"]
+    assert not cleanup_file.exists()
+    assert not cleanup_dir.exists()
+    assert not link_file.is_symlink()
+    assert not link_dir.is_symlink()
+    assert outside_file.read_text() == "keep"
+    assert (outside_dir / "marker.txt").read_text() == "keep"
+
+
+@pytest.mark.asyncio
+async def test_cleanup_continues_after_callback_and_path_errors(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    events: list[str] = []
+    blocker = tmp_path / "blocker"
+    blocker.mkdir()
+    (blocker / "child.txt").write_text("x")
+    missing = tmp_path / "missing.txt"
+
+    def failing_callback() -> None:
+        raise RuntimeError("callback boom")
+
+    def second_callback() -> None:
+        events.append("second")
+
+    agent = ACPAgent(
+        project_root=tmp_path,
+        cleanup_callbacks=[failing_callback, second_callback],
+        cleanup_paths=[missing, blocker],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="acpterm.acp_agent"):
+        await agent.stop()
+
+    assert events == ["second"]
+    assert not blocker.exists()
+    assert "callback boom" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cleanup_runs_on_spawn_failure_and_stays_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    cleanup_file = tmp_path / "temp.txt"
+    cleanup_file.write_text("temp")
+
+    def fail_spawn(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("spawn failed")
+
+    monkeypatch.setattr("acpterm.acp_agent.spawn_stdio_transport", fail_spawn)
+    agent = ACPAgent(
+        project_root=tmp_path,
+        command=["my-agent"],
+        cleanup_callbacks=[lambda: events.append("cleanup")],
+        cleanup_paths=[cleanup_file],
+    )
+
+    with pytest.raises(RuntimeError, match="spawn failed"):
+        await agent.start(load_existing=False)
+
+    assert events == ["cleanup"]
+    assert not cleanup_file.exists()
+    await agent.stop()
+    assert events == ["cleanup"]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_runs_when_transport_enter_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+
+    class _FailingTransport:
+        async def __aenter__(self) -> tuple[object, object, None]:
+            raise RuntimeError("enter failed")
+
+        async def __aexit__(self, *_exc: object) -> bool:
+            return False
+
+    monkeypatch.setattr(
+        "acpterm.acp_agent.spawn_stdio_transport",
+        lambda *_a, **_k: _FailingTransport(),
+    )
+    agent = ACPAgent(
+        project_root=tmp_path,
+        command=["my-agent"],
+        cleanup_callbacks=[lambda: events.append("cleanup")],
+    )
+
+    with pytest.raises(RuntimeError, match="enter failed"):
+        await agent.start(load_existing=False)
+
+    assert events == ["cleanup"]
+
+
+@pytest.mark.asyncio
+async def test_cleanup_runs_on_initialize_failure_and_stays_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    cleanup_file = tmp_path / "temp.txt"
+    cleanup_file.write_text("temp")
+    conn = _FakeConnection()
+    conn.initialize.side_effect = RuntimeError("initialize failed")
+    _install_start_harness(monkeypatch, conn)
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=True,
+        cleanup_callbacks=[lambda: events.append("cleanup")],
+        cleanup_paths=[cleanup_file],
+    )
+
+    with pytest.raises(RuntimeError, match="initialize failed"):
+        await agent.start(load_existing=False)
+
+    assert events == ["cleanup"]
+    assert not cleanup_file.exists()
+    await agent.stop()
+    assert events == ["cleanup"]
+
+
+@pytest.mark.asyncio
+async def test_start_forwards_masked_paths_to_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("SECRET=1")
+    conn = _FakeConnection()
+    conn.initialize.return_value = _init_response()
+    conn.new_session.return_value = _session_response("fresh")
+    _install_start_harness(monkeypatch, conn)
+    agent = ACPAgent(
+        project_root=tmp_path,
+        silent=True,
+        masked_paths=[Path(".env")],
+    )
+
+    await agent.start(load_existing=False)
+    try:
+        assert agent._client is not None
+        with pytest.raises(RequestError) as info:
+            await agent._client.read_text_file(session_id="fresh", path=".env")
+        assert info.value.code == -32602
+        assert info.value.data == {"path": ".env", "reason": "Path is masked"}
+    finally:
+        await agent.stop()
 
 
 class _FakeTransport:
