@@ -1,6 +1,6 @@
 # ADR-0001: Keep `acpterm`'s Permission Layer Thin; Defer Declarative Policy Engine and External Guardrails Library
 
-- **Status:** Accepted
+- **Status:** Accepted; OS-level sandboxing (`--sandbox`) is now implemented
 - **Date:** 2026-12-27
 
 ## Context
@@ -10,7 +10,7 @@
 1. Agent-native permission controls (opaque and inconsistent across ACP agents).
 2. `acpterm` built-in modes (`--read-only`, `--approve-reads`, `--approve-all` / `-y`, `--deny-all`) plus `--non-interactive-permissions` (`deny` | `fail`, exit code `5`).
 3. External `-p` / `--on-permission` hooks (e.g., `acp_factory.runner.guardrails`, which performs semantic checks on shell commands, writes, and allowed resource directories).
-4. Planned OS-level sandboxing (`--sandbox`), which enforces hard filesystem and network boundaries at the kernel/process level.
+4. OS-level sandboxing (`--sandbox none|bwrap|podman`), which enforces hard filesystem and network boundaries at the kernel/process level (implemented via `src/acpterm/sandbox.py`, config resolution, and CLI flags).
 
 Evaluating issue `#156` (adding an in-process declarative `--permission-policy` engine, ~650–800 lines across ~9 files) and considering whether to extract `acp-factory`'s guardrails into a shared Python library highlighted two risks:
 
@@ -46,9 +46,9 @@ Adopt **Option C**:
 
 ### Negative / Trade-offs
 - No built-in declarative way in `acpterm` to auto-approve `think`/`fetch` or hard-deny agent-specific tools like `task`/`subagent` without a `-p` hook.
-- Until OS sandboxing lands, autonomous workflows (such as `just.ai` and `acp-factory`) continue to rely on `-y` paired with `-p` guardrails hooks.
+- Autonomous workflows (such as `just.ai` and `acp-factory`) can now opt into OS-level sandboxing (`--sandbox bwrap|podman`) as the hard security boundary, while `-y` paired with `-p` guardrails hooks remains available for unsandboxed or fine-grained tool policy use cases.
 
 ## Related
 
-- Issues / PRs: `#109` (non-interactive permission policy & exit code 5), `#110` / `#156` (closed: declarative `--permission-policy`), `#154` (interactive permission prompt clarity), `#150` / `#151` (permission hook denial reasons & transcripts).
+- Issues / PRs: `#109` (non-interactive permission policy & exit code 5), `#110` / `#156` (closed: declarative `--permission-policy`), `#154` (interactive permission prompt clarity), `#150` / `#151` (permission hook denial reasons & transcripts), `#164` / `#167` (OS-level sandboxing implementation and `--sandbox*` CLI flags).
 - ADRs / Docs: [ADR Index](README.md)

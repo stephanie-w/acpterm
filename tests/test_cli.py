@@ -36,6 +36,8 @@ from acpterm.cli import (
     complete_session,
     ExitCode,
 )
+from acpterm.config import resolve_agent_sandbox
+from acpterm.sandbox import SandboxOverride, SandboxProbeResult
 
 
 @pytest.fixture
@@ -1317,6 +1319,8 @@ def test_models_set_forwards_cwd(
         False,
         additional_directories=None,
         mcp_servers=[],
+        sandbox_override=None,
+        quiet=False,
     )
 
 
@@ -1339,6 +1343,8 @@ def test_modes_set_forwards_cwd(
         False,
         additional_directories=None,
         mcp_servers=[],
+        sandbox_override=None,
+        quiet=False,
     )
 
 
@@ -1771,6 +1777,8 @@ def test_options_set_forwards_cwd_and_add_dir(
         False,
         additional_directories=[docs.resolve()],
         mcp_servers=[],
+        sandbox_override=None,
+        quiet=False,
     )
 
 
@@ -3377,7 +3385,11 @@ def test_add_dir_forwarded_to_model_and_mode_commands(
         *expected_args[2:],
     )
     forwarded.assert_awaited_once_with(
-        *resolved_args, additional_directories=[docs.resolve()], mcp_servers=[]
+        *resolved_args,
+        additional_directories=[docs.resolve()],
+        mcp_servers=[],
+        sandbox_override=None,
+        quiet=False,
     )
 
 
@@ -6144,6 +6156,7 @@ def test_doctor_probe_uses_strict_read_only_flags_and_stops(
         "verbose": False,
         "output_format": "text",
         "json_strict": False,
+        "sandbox": None,
     }
     assert created[0].start_kwargs == {
         "load_existing": False,
@@ -7182,3 +7195,351 @@ def test_non_git_subdir_cli_does_not_match_parent_session(
     )
 
     assert result.exit_code == ExitCode.SESSION_NOT_FOUND
+
+
+def test_sandbox_help_lists_flags(cli_env: Path) -> None:
+    result = _invoke(["--help"])
+
+    assert result.exit_code == 0
+    plain_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    for flag in (
+        "--sandbox",
+        "--sandbox-image",
+        "--sandbox-ro",
+        "--sandbox-rw",
+    ):
+        assert flag in plain_output
+
+
+def test_sandbox_invalid_backend_exits_2(cli_env: Path) -> None:
+    result = _invoke(["--sandbox", "docker", "config", "show"])
+
+    assert result.exit_code == ExitCode.USAGE_ERROR
+    assert "Invalid value" in result.output
+
+
+def test_sandbox_repeatable_mounts_append_to_config_in_order(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    (cli_env / "config.json").write_text(
+        json.dumps(
+            {
+                "sandbox": {
+                    "backend": "none",
+                    "extra_ro_paths": ["/opt/config-ro", "/opt/shared"],
+                    "extra_rw_paths": ["/var/config-rw", "/var/shared"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    created: list[dict[str, Any]] = []
+
+    def factory(**kwargs: Any) -> _FakePromptAgent:
+        created.append(kwargs)
+        return _FakePromptAgent()
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--sandbox-ro",
+            "/opt/cli-ro-1",
+            "--sandbox-ro",
+            "/opt/shared",
+            "--sandbox-ro",
+            "/opt/cli-ro-2",
+            "--sandbox-rw",
+            "/var/cli-rw-1",
+            "--sandbox-rw",
+            "/var/shared",
+            "prompt",
+            "-E",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == 0
+    override = created[0]["sandbox"]
+    assert isinstance(override, SandboxOverride)
+    assert override.model_fields_set == {"extra_ro_paths", "extra_rw_paths"}
+    resolved = resolve_agent_sandbox("fake-agent", override=override)
+    assert resolved.backend == "none"
+    assert resolved.extra_ro_paths == [
+        "/opt/config-ro",
+        "/opt/shared",
+        "/opt/cli-ro-1",
+        "/opt/cli-ro-2",
+    ]
+    assert resolved.extra_rw_paths == [
+        "/var/config-rw",
+        "/var/shared",
+        "/var/cli-rw-1",
+    ]
+
+
+def test_sandbox_precedence_overrides_per_agent_and_top_level(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    config_file = cli_env / "config.json"
+    config_file.write_text(
+        json.dumps(
+            {
+                "agents": {
+                    "fake-agent": {
+                        "argv": ["fake-agent"],
+                        "sandbox": {"backend": "none"},
+                    }
+                },
+                "sandbox": {
+                    "backend": "bwrap",
+                    "image": "localhost/old:latest",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    created: list[dict[str, Any]] = []
+
+    def factory(**kwargs: Any) -> _FakePromptAgent:
+        created.append(kwargs)
+        return _FakePromptAgent()
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+    probe = MagicMock(
+        side_effect=lambda cfg: SandboxProbeResult(
+            backend=cfg.backend, ok=True, detail="ok"
+        )
+    )
+    monkeypatch.setattr("acpterm.cli.probe_sandbox", probe)
+
+    override_agent = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--sandbox",
+            "bwrap",
+            "prompt",
+            "-E",
+            "hello",
+        ]
+    )
+    assert override_agent.exit_code == 0
+    resolved_agent = resolve_agent_sandbox("fake-agent", override=created[0]["sandbox"])
+    assert resolved_agent.backend == "bwrap"
+    assert resolved_agent.image == "localhost/old:latest"
+
+    override_podman = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--sandbox",
+            "podman",
+            "--sandbox-image",
+            "localhost/new:latest",
+            "prompt",
+            "-E",
+            "hello",
+        ]
+    )
+    assert override_podman.exit_code == 0
+    resolved_podman = resolve_agent_sandbox(
+        "fake-agent", override=created[1]["sandbox"]
+    )
+    assert resolved_podman.backend == "podman"
+    assert resolved_podman.image == "localhost/new:latest"
+
+    config_file.write_text(
+        json.dumps(
+            {
+                "agents": {"fake-agent": {"argv": ["fake-agent"]}},
+                "sandbox": {"backend": "bwrap"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    probe.reset_mock()
+    override_none = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--sandbox",
+            "none",
+            "prompt",
+            "-E",
+            "hello",
+        ]
+    )
+    assert override_none.exit_code == 0
+    resolved_none = resolve_agent_sandbox("fake-agent", override=created[2]["sandbox"])
+    assert resolved_none.backend == "none"
+    probe.assert_not_called()
+
+
+def test_sandbox_missing_image_exits_usage_error_without_spawning(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    (cli_env / "config.json").write_text("{}", encoding="utf-8")
+
+    def fail_factory(**_kwargs: Any) -> Any:
+        raise AssertionError("ACPAgent must not be instantiated")
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", fail_factory)
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--sandbox",
+            "podman",
+            "prompt",
+            "-E",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == ExitCode.USAGE_ERROR
+    assert "sandbox.image" in result.output
+
+
+def test_sandbox_probe_failure_reports_detail_and_remediation_without_spawning(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    (cli_env / "config.json").write_text("{}", encoding="utf-8")
+
+    def fail_factory(**_kwargs: Any) -> Any:
+        raise AssertionError("ACPAgent must not be instantiated")
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", fail_factory)
+    monkeypatch.setattr(
+        "acpterm.cli.probe_sandbox",
+        MagicMock(
+            return_value=SandboxProbeResult(
+                backend="bwrap",
+                ok=False,
+                detail="bwrap smoke probe failed",
+                remediation="Install bubblewrap or disable sandboxing",
+            )
+        ),
+    )
+
+    result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--sandbox",
+            "bwrap",
+            "prompt",
+            "-E",
+            "hello",
+        ]
+    )
+
+    assert result.exit_code == ExitCode.RUNTIME_ERROR
+    assert "bwrap smoke probe failed" in result.output
+    assert "Install bubblewrap or disable sandboxing" in result.output
+
+
+def test_sandbox_default_unchanged_passes_none_and_skips_probe(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    (cli_env / "config.json").write_text("{}", encoding="utf-8")
+    created: list[dict[str, Any]] = []
+
+    def factory(**kwargs: Any) -> _FakePromptAgent:
+        created.append(kwargs)
+        return _FakePromptAgent()
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", factory)
+    probe = MagicMock()
+    monkeypatch.setattr("acpterm.cli.probe_sandbox", probe)
+
+    result = _invoke(["-a", "fake-agent", "-C", str(target), "prompt", "-E", "hello"])
+
+    assert result.exit_code == 0
+    assert created[0]["sandbox"] is None
+    probe.assert_not_called()
+
+
+def test_sandbox_validation_applies_to_doctor_and_agent_sessions_list(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    (cli_env / "config.json").write_text("{}", encoding="utf-8")
+
+    def fail_factory(**_kwargs: Any) -> Any:
+        raise AssertionError("ACPAgent must not be instantiated")
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", fail_factory)
+
+    doctor_result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--sandbox",
+            "podman",
+            "doctor",
+        ]
+    )
+    list_result = _invoke(
+        [
+            "-a",
+            "fake-agent",
+            "-C",
+            str(target),
+            "--sandbox",
+            "podman",
+            "sessions",
+            "list",
+        ]
+    )
+
+    assert doctor_result.exit_code == ExitCode.USAGE_ERROR
+    assert "sandbox.image" in doctor_result.output
+    assert list_result.exit_code == ExitCode.USAGE_ERROR
+    assert "sandbox.image" in list_result.output
+
+
+def test_sandbox_corrupt_config_fails_closed_without_spawning(
+    cli_env: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "target-repo"
+    target.mkdir()
+    (cli_env / "config.json").write_text("{broken", encoding="utf-8")
+
+    def fail_factory(**_kwargs: Any) -> Any:
+        raise AssertionError("ACPAgent must not be instantiated")
+
+    monkeypatch.setattr("acpterm.cli.ACPAgent", fail_factory)
+
+    result = _invoke(["-a", "fake-agent", "-C", str(target), "prompt", "-E", "hello"])
+
+    assert result.exit_code == ExitCode.RUNTIME_ERROR
+    assert "Refusing to resolve sandbox" in result.output

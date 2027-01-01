@@ -66,6 +66,10 @@ acpterm [OPTIONS] COMMAND [ARGS]...
 | `--approve-reads` | Auto-approve read/search permission requests without prompting |
 | `--deny-all` | Deny all permission requests without prompting |
 | `--read-only` | Run the agent in read-only mode (disables file modifications); cannot be combined with permission mode flags |
+| `--sandbox <none\|bwrap\|podman>` | Opt in to OS-level sandboxing (overrides per-agent and top-level `sandbox` config; default: `none`) |
+| `--sandbox-image <image>` | Container image for the `podman` backend (overrides `sandbox.image`; required for `podman` unless configured) |
+| `--sandbox-ro <path>` | Additional read-only mount path for the OS sandbox; repeat the flag to append multiple paths |
+| `--sandbox-rw <path>` | Additional read-write mount path for the OS sandbox; repeat the flag to append multiple paths |
 | `--no-fs` | Disable client filesystem capabilities (`fs/read_text_file` and `fs/write_text_file`) |
 | `--format <text\|quiet\|json>` | Output format for `prompt`, `doctor`, and management list/show commands (`sessions list`, `sessions show`, `sessions prune`, `models list`, `modes list`, `options list`, `commands list`) (default: `text`; falls back to `format` in config) |
 | `--json-strict` | Suppress non-error informational stderr output in `json` mode (requires effective format `json`; exits with code `2` otherwise) |
@@ -118,6 +122,55 @@ least one valid MCP server entry:
 ```bash
 acpterm -a opencode -C . --mcp-config ./mcp.json prompt "list available tools"
 ```
+
+### OS Sandboxing
+
+`acpterm` can run the agent inside an OS-level sandbox using bubblewrap (`bwrap`) or Podman (`podman`). Sandboxing is opt-in and disabled (`none`) by default. Enable it per invocation with the top-level CLI flags:
+
+```bash
+acpterm -a opencode --sandbox bwrap prompt "run the test suite"
+acpterm -a opencode --sandbox podman --sandbox-image localhost/opencode:latest prompt "review this diff"
+acpterm -a opencode --sandbox bwrap --sandbox-ro /opt/shared-read --sandbox-rw /tmp/cache prompt "build the project"
+```
+
+- `--sandbox <none|bwrap|podman>` selects the backend for this invocation.
+- `--sandbox-image <image>` overrides `sandbox.image` for the `podman` backend. `--sandbox podman` fails with a usage error (exit code `2`) when no image is supplied by the flag or config.
+- Repeatable `--sandbox-ro <path>` and `--sandbox-rw <path>` flags append read-only or read-write mounts to the configured `extra_ro_paths` / `extra_rw_paths` (duplicates are removed in precedence order). Paths may use `~` and `$VAR` expansion.
+
+Precedence is `CLI --sandbox* > per-agent sandbox override > top-level sandbox default > none`. For example, `--sandbox bwrap` overrides a per-agent `"backend": "none"`, and `--sandbox none` disables a configured top-level or per-agent sandbox. Before spawning an agent, `acpterm` validates the effective sandbox configuration and probes the selected backend; configuration errors exit with code `2`, while backend probe failures exit with code `1` and include remediation guidance. Commands that do not spawn an agent (such as `config show`, `config init`, or cache-only `models list`) do not run the sandbox preflight.
+
+Configure defaults and per-agent overrides in `~/.acpterm/config.json`:
+
+```json
+{
+  "agents": {
+    "opencode": {
+      "argv": ["opencode", "acp"],
+      "sandbox_rw_paths": ["~/.cache/opencode"],
+      "sandbox": {
+        "backend": "none"
+      }
+    }
+  },
+  "sandbox": {
+    "backend": "bwrap",
+    "image": "localhost/opencode:latest",
+    "network": "host",
+    "mask_env_file": true,
+    "masked_paths": [".env"],
+    "use_default_agent_paths": true,
+    "agent_rw_paths": ["~/.local/share/opencode"],
+    "extra_ro_paths": ["/opt/shared-ro"],
+    "extra_rw_paths": ["/var/cache/opencode"],
+    "bwrap_binary": "bwrap",
+    "podman_binary": "podman"
+  }
+}
+```
+
+Top-level `sandbox` supports `backend` (`none`, `bwrap`, or `podman`), `image`, `network` (`host` or `none`), `mask_env_file`, `masked_paths`, `use_default_agent_paths`, `agent_rw_paths`, `extra_ro_paths`, `extra_rw_paths`, `bwrap_binary`, and `podman_binary`. Structured per-agent definitions accept `sandbox` (partial overrides such as `backend`, `image`, `network`, or mount lists) and `sandbox_rw_paths` (read-write paths merged with `agent_rw_paths`).
+
+Combining OS sandboxing with `--read-only` strengthens the boundary: in addition to protocol-level `writeTextFile: false` and permission filtering, the workspace (and linked git common directory) is mounted read-only inside `bwrap` / `podman`, enforcing kernel-level `EROFS` on any write attempt, including shell commands that bypass ACP tool permissions.
 
 ### Commands
 
