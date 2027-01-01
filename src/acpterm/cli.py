@@ -20,7 +20,12 @@ from rich.markup import escape
 from rich.table import Table
 import typer
 
-from . import agent_cache, session_store
+from . import (
+    agent_cache,
+    config as config_module,
+    sandbox as sandbox_module,
+    session_store,
+)
 from .acp_agent import (
     _is_method_not_found,
     _sanitize_terminal_text,
@@ -43,8 +48,15 @@ from .config import (
     OutputFormat,
     parse_mcp_servers,
     PermissionMode,
+    resolve_agent_sandbox,
 )
 from .output import SessionUpdate
+from .sandbox import (
+    probe_sandbox,
+    SandboxBackend,
+    SandboxConfig,
+    SandboxOverride,
+)
 from .transcript import TranscriptRecorder
 
 
@@ -199,6 +211,85 @@ def _resolve_suppress_reads(
     if cli_value is not None:
         return cli_value
     return config_default
+
+
+_DEFAULT_RESOLVE_AGENT_SANDBOX = resolve_agent_sandbox
+_DEFAULT_PROBE_SANDBOX = probe_sandbox
+
+
+def _build_sandbox_override(
+    sandbox: SandboxBackend | None = None,
+    sandbox_image: str | None = None,
+    sandbox_ro: list[str] | None = None,
+    sandbox_rw: list[str] | None = None,
+) -> SandboxOverride | None:
+    """Build a sparse CLI sandbox override, omitting unset fields."""
+    fields: dict[str, object] = {}
+    if sandbox is not None:
+        fields["backend"] = sandbox
+    if sandbox_image is not None:
+        fields["image"] = sandbox_image
+    if sandbox_ro:
+        fields["extra_ro_paths"] = list(sandbox_ro)
+    if sandbox_rw:
+        fields["extra_rw_paths"] = list(sandbox_rw)
+    if not fields:
+        return None
+    return SandboxOverride.model_validate(fields)
+
+
+def _validate_effective_sandbox(effective: SandboxConfig) -> None:
+    if effective.image is not None and "\x00" in effective.image:
+        msg = "sandbox.image must not contain NUL bytes"
+        raise ValueError(msg)
+    for field_name in (
+        "masked_paths",
+        "agent_rw_paths",
+        "extra_ro_paths",
+        "extra_rw_paths",
+    ):
+        if any("\x00" in raw for raw in getattr(effective, field_name)):
+            msg = f"sandbox.{field_name} entries must not contain NUL bytes"
+            raise ValueError(msg)
+
+
+def _preflight_sandbox(
+    agent_binary: str,
+    sandbox_override: SandboxOverride | None,
+    *,
+    quiet: bool = False,
+) -> None:
+    """Validate effective sandbox settings and probe the backend before spawning."""
+    resolver = resolve_agent_sandbox
+    if resolver is _DEFAULT_RESOLVE_AGENT_SANDBOX:
+        resolver = config_module.resolve_agent_sandbox
+    try:
+        effective = resolver(agent_binary, override=sandbox_override)
+        _validate_effective_sandbox(effective)
+    except ValueError as exc:
+        _emit_error(exc, quiet=quiet)
+        raise typer.Exit(code=ExitCode.USAGE_ERROR) from None
+    except RuntimeError as exc:
+        _emit_error(exc, quiet=quiet)
+        raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from None
+    if effective.backend == "none":
+        return
+    probe_fn = probe_sandbox
+    if probe_fn is _DEFAULT_PROBE_SANDBOX:
+        probe_fn = sandbox_module.probe_sandbox
+    try:
+        probe = probe_fn(effective)
+    except ValueError as exc:
+        _emit_error(exc, quiet=quiet)
+        raise typer.Exit(code=ExitCode.USAGE_ERROR) from None
+    if not probe.ok:
+        message = (
+            f"{probe.detail}\n{probe.remediation}"
+            if probe.remediation
+            else probe.detail
+        )
+        _emit_error(message, quiet=quiet)
+        raise typer.Exit(code=ExitCode.RUNTIME_ERROR)
 
 
 def _effective_output_format(ctx: typer.Context) -> OutputFormat:
@@ -468,6 +559,34 @@ def callback(
             help="Policy when interactive permission prompting is unavailable (deny or fail)",
         ),
     ] = None,
+    sandbox: Annotated[
+        Literal["none", "bwrap", "podman"] | None,
+        typer.Option(
+            "--sandbox",
+            help="OS sandbox backend (none, bwrap, or podman); overrides config.json",
+        ),
+    ] = None,
+    sandbox_image: Annotated[
+        str | None,
+        typer.Option(
+            "--sandbox-image",
+            help="Container image for the podman backend (overrides sandbox.image)",
+        ),
+    ] = None,
+    sandbox_ro: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--sandbox-ro",
+            help="Additional read-only mount path for OS sandboxing (repeatable)",
+        ),
+    ] = None,
+    sandbox_rw: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--sandbox-rw",
+            help="Additional read-write mount path for OS sandboxing (repeatable)",
+        ),
+    ] = None,
 ) -> None:
     selected_permission_flags = [
         label
@@ -550,6 +669,12 @@ def callback(
     ctx.obj["json_strict"] = json_strict
     ctx.obj["suppress_reads"] = suppress_reads
     ctx.obj["non_interactive_permissions"] = effective_non_interactive_permissions
+    ctx.obj["sandbox_override"] = _build_sandbox_override(
+        sandbox=sandbox,
+        sandbox_image=sandbox_image,
+        sandbox_ro=sandbox_ro,
+        sandbox_rw=sandbox_rw,
+    )
 
 
 def _export_transcript(
@@ -614,6 +739,7 @@ async def _run_prompt(
     json_strict: bool = False,
     suppress_reads: bool | None = None,
     non_interactive_permissions: NonInteractivePermissions | None = None,
+    sandbox_override: SandboxOverride | None = None,
 ) -> None:
     from .config import Config
     from .hooks import HookDefinition, HookEvent, run_hooks
@@ -657,6 +783,7 @@ async def _run_prompt(
         config_default=config.default_permissions,
     )
 
+    _preflight_sandbox(agent_binary, sandbox_override, quiet=quiet)
     agent = ACPAgent(
         project_root=project_root,
         agent_binary=agent_binary,
@@ -675,6 +802,7 @@ async def _run_prompt(
         output_format=effective_format,
         json_strict=json_strict,
         suppress_reads=effective_suppress_reads,
+        sandbox=sandbox_override,
     )
     sigterm = getattr(signal, "SIGTERM", None)
     sigterm_loop: asyncio.AbstractEventLoop | None = None
@@ -1037,6 +1165,8 @@ async def _set_config_option_on_agent(
     verbose: bool = False,
     additional_directories: list[Path] | None = None,
     mcp_servers: list[McpServer] | None = None,
+    sandbox_override: SandboxOverride | None = None,
+    quiet: bool = False,
 ) -> _SetConfigOptionResult | None:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
@@ -1048,6 +1178,7 @@ async def _set_config_option_on_agent(
     if not isinstance(entry_cwd, str) or not entry_cwd:
         entry_cwd = cwd
 
+    _preflight_sandbox(agent_binary, sandbox_override, quiet=quiet)
     agent_obj = ACPAgent(
         project_root=Path(cwd),
         agent_binary=agent_binary,
@@ -1056,6 +1187,7 @@ async def _set_config_option_on_agent(
         silent=True,
         additional_directories=additional_directories,
         mcp_servers=mcp_servers,
+        sandbox=sandbox_override,
     )
     try:
         await agent_obj.start(target=session_id, load_existing=True)
@@ -1105,6 +1237,7 @@ def set_option(
     session_name = ctx.obj["session_name"]
     cwd = str(ctx.obj["cwd"].absolute())
     verbose = ctx.obj.get("verbose", False)
+    quiet = _effective_output_format(ctx) != "text"
 
     result: _SetConfigOptionResult | None = None
 
@@ -1119,6 +1252,8 @@ def set_option(
             verbose,
             additional_directories=ctx.obj.get("additional_directories"),
             mcp_servers=ctx.obj.get("mcp_servers"),
+            sandbox_override=ctx.obj.get("sandbox_override"),
+            quiet=quiet,
         )
 
     _run_async(run())
@@ -1236,6 +1371,8 @@ async def _set_model_on_agent(
     verbose: bool = False,
     additional_directories: list[Path] | None = None,
     mcp_servers: list[McpServer] | None = None,
+    sandbox_override: SandboxOverride | None = None,
+    quiet: bool = False,
 ) -> bool | None:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
@@ -1247,6 +1384,7 @@ async def _set_model_on_agent(
     if not isinstance(entry_cwd, str) or not entry_cwd:
         entry_cwd = cwd
 
+    _preflight_sandbox(agent_binary, sandbox_override, quiet=quiet)
     agent_obj = ACPAgent(
         project_root=Path(cwd),
         agent_binary=agent_binary,
@@ -1255,6 +1393,7 @@ async def _set_model_on_agent(
         silent=True,
         additional_directories=additional_directories,
         mcp_servers=mcp_servers,
+        sandbox=sandbox_override,
     )
     try:
         await agent_obj.start(target=session_id, load_existing=True)
@@ -1289,6 +1428,7 @@ def set_model(
     session_name = ctx.obj["session_name"]
     cwd = str(ctx.obj["cwd"].absolute())
     verbose = ctx.obj.get("verbose", False)
+    quiet = _effective_output_format(ctx) != "text"
 
     success: bool | None = None
 
@@ -1302,6 +1442,8 @@ def set_model(
             verbose,
             additional_directories=ctx.obj.get("additional_directories"),
             mcp_servers=ctx.obj.get("mcp_servers"),
+            sandbox_override=ctx.obj.get("sandbox_override"),
+            quiet=quiet,
         )
 
     _run_async(run())
@@ -1417,6 +1559,8 @@ async def _set_mode_on_agent(
     verbose: bool = False,
     additional_directories: list[Path] | None = None,
     mcp_servers: list[McpServer] | None = None,
+    sandbox_override: SandboxOverride | None = None,
+    quiet: bool = False,
 ) -> bool | None:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
@@ -1428,6 +1572,7 @@ async def _set_mode_on_agent(
     if not isinstance(entry_cwd, str) or not entry_cwd:
         entry_cwd = cwd
 
+    _preflight_sandbox(agent_binary, sandbox_override, quiet=quiet)
     agent_obj = ACPAgent(
         project_root=Path(cwd),
         agent_binary=agent_binary,
@@ -1436,6 +1581,7 @@ async def _set_mode_on_agent(
         silent=True,
         additional_directories=additional_directories,
         mcp_servers=mcp_servers,
+        sandbox=sandbox_override,
     )
     try:
         await agent_obj.start(target=session_id, load_existing=True)
@@ -1470,6 +1616,7 @@ def set_mode(
     session_name = ctx.obj["session_name"]
     cwd = str(ctx.obj["cwd"].absolute())
     verbose = ctx.obj.get("verbose", False)
+    quiet = _effective_output_format(ctx) != "text"
 
     success: bool | None = None
 
@@ -1483,6 +1630,8 @@ def set_mode(
             verbose,
             additional_directories=ctx.obj.get("additional_directories"),
             mcp_servers=ctx.obj.get("mcp_servers"),
+            sandbox_override=ctx.obj.get("sandbox_override"),
+            quiet=quiet,
         )
 
     _run_async(run())
@@ -1764,12 +1913,16 @@ async def _list_sessions_on_agent(
     *,
     filter_cwd: str | None,
     cursor: str | None,
+    sandbox_override: SandboxOverride | None = None,
+    quiet: bool = False,
 ) -> acp_schema.ListSessionsResponse | None:
     """Query agent-side sessions, returning ``None`` when unsupported."""
+    _preflight_sandbox(agent_binary, sandbox_override, quiet=quiet)
     agent_obj = ACPAgent(
         project_root=project_root,
         agent_binary=agent_binary,
         silent=True,
+        sandbox=sandbox_override,
     )
     try:
         await agent_obj.start(load_existing=False, create_if_missing=False)
@@ -1836,8 +1989,12 @@ def list_sessions(
                 effective_cwd,
                 filter_cwd=resolved_filter_cwd,
                 cursor=cursor,
+                sandbox_override=ctx.obj.get("sandbox_override"),
+                quiet=effective_format != "text",
             )
         )
+    except typer.Exit:
+        raise
     except (RequestError, RuntimeError, OSError) as exc:
         _emit_error(exc, quiet=effective_format != "text")
         raise typer.Exit(code=ExitCode.RUNTIME_ERROR) from exc
@@ -1909,6 +2066,7 @@ async def _close_session_on_agent(
     additional_directories: list[Path] | None = None,
     mcp_servers: list[McpServer] | None = None,
     delete: bool = False,
+    sandbox_override: SandboxOverride | None = None,
 ) -> Literal["deleted", "closed", "local_only", "stale", "missing"]:
     entry = session_store.get_entry(agent_binary, cwd, session_name)
     if not entry:
@@ -1929,6 +2087,7 @@ async def _close_session_on_agent(
             silent=True,
             additional_directories=additional_directories,
             mcp_servers=mcp_servers,
+            sandbox=sandbox_override,
         )
         try:
             with contextlib.suppress(Exception):
@@ -1990,6 +2149,7 @@ def close_session(
             additional_directories=ctx.obj.get("additional_directories"),
             mcp_servers=ctx.obj.get("mcp_servers"),
             delete=delete,
+            sandbox_override=ctx.obj.get("sandbox_override"),
         )
 
     _run_async(run())
@@ -2181,8 +2341,10 @@ async def _probe_agent_handshake(
     verbose: bool = False,
     output_format: OutputFormat = "text",
     json_strict: bool = False,
+    sandbox_override: SandboxOverride | None = None,
 ) -> acp_schema.InitializeResponse:
     """Start an agent read-only and return its ``initialize`` handshake."""
+    _preflight_sandbox(agent_binary, sandbox_override, quiet=output_format != "text")
     agent_obj = ACPAgent(
         project_root=project_root,
         agent_binary=agent_binary,
@@ -2194,6 +2356,7 @@ async def _probe_agent_handshake(
         verbose=verbose,
         output_format=output_format,
         json_strict=json_strict,
+        sandbox=sandbox_override,
     )
     try:
         await agent_obj.start(load_existing=False, create_if_missing=False)
@@ -2370,8 +2533,11 @@ def doctor(ctx: typer.Context) -> None:
                 verbose=ctx.obj.get("verbose", False),
                 output_format=effective_format,
                 json_strict=ctx.obj.get("json_strict", False),
+                sandbox_override=ctx.obj.get("sandbox_override"),
             )
         )
+    except typer.Exit:
+        raise
     except (RequestError, RuntimeError, OSError, ValueError) as exc:
         _emit_error(
             f"Failed to initialize agent '{agent_binary}': {exc}",
@@ -2586,6 +2752,7 @@ def prompt(
             json_strict=ctx.obj.get("json_strict", False),
             suppress_reads=ctx.obj.get("suppress_reads"),
             non_interactive_permissions=ctx.obj.get("non_interactive_permissions"),
+            sandbox_override=ctx.obj.get("sandbox_override"),
         )
     )
 
